@@ -1,0 +1,128 @@
+{
+  "name": "nexora",
+  "id": "nexora",
+  "description": "Build Nexora Android v0.1: a read-only dashboard for one Arch Linux home server, backed by Bash telemetry, a versioned JSON contract, and a small authenticated API. Capture CPU, RAM, mounted filesystem usage and free space first; add temperatures and disk health afterward, and defer disk changes.",
+  "captainSessionId": "session-501ba98c-65e0-472f-93bd-328080cb092a",
+  "createdAt": 1796742525958,
+  "phase": "staged",
+  "planReviewState": "awaiting_review",
+  "members": [
+    {
+      "id": "",
+      "name": "api-architect",
+      "role": "Telemetry contract and authenticated API engineer",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
+      "reasoningEffort": "high",
+      "executionPrompt": "Own contracts/ and backend/ only. Favor the smallest design; no remote shell, client-supplied commands, write operations, broad device privileges, or public exposure. Document actual evidence and blockers.",
+      "joinedAt": 1796742525958,
+      "status": "idle"
+    },
+    {
+      "id": "",
+      "name": "linux-collector",
+      "role": "Bash and Linux telemetry engineer",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
+      "reasoningEffort": "medium",
+      "executionPrompt": "Own collector/ only. Use the agreed JSON contract, unprivileged collection, native Linux sources, bounded collection, and deterministic tests. Do not modify host services or disks.",
+      "joinedAt": 1796742525958,
+      "status": "idle"
+    },
+    {
+      "id": "",
+      "name": "android-client",
+      "role": "Native Android engineer",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
+      "reasoningEffort": "medium",
+      "executionPrompt": "Own android/ only. Use Kotlin and Jetpack Compose as planned. Start with shared fixtures, report SDK/toolchain limits honestly, and do not install a system SDK without user approval.",
+      "joinedAt": 1796742525958,
+      "status": "idle"
+    },
+    {
+      "id": "",
+      "name": "qa-support",
+      "role": "Fixture, checklist, and smoke-test support",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
+      "reasoningEffort": "low",
+      "executionPrompt": "Own qa/ only. Follow the contract and run documented checks. Record results precisely; escalate environment blockers and unresolved technical issues to the captain. Do not deploy or edit implementation files.",
+      "joinedAt": 1796742525958,
+      "status": "idle"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "t1",
+      "profileSeedId": "contract",
+      "subject": "Define the v0.1 JSON contract and test fixtures",
+      "description": "Own contracts/. Define one versioned snapshot with UTC timestamp, declared CPU sampling window, CPU percent, RAM bytes based on total/available, and per-mount filesystem total/used/available bytes and usage percent. Define unavailable fields, partial failures and freshness; provide deterministic normal and partial example payloads plus validation instructions. Distinguish filesystems from physical drives. Specify a configurable server URL and GET /v1/metrics with authentication and verified HTTPS for real Android connections. Freeze the contract before parallel work.",
+      "status": "pending",
+      "assignee": "api-architect",
+      "dependencies": [],
+      "attempt": 0,
+      "createdAt": 1796742525958,
+      "updatedAt": 1796742525958
+    },
+    {
+      "id": "t2",
+      "profileSeedId": "collector",
+      "subject": "Build the Arch Bash telemetry collector",
+      "description": "Own collector/. Sample /proc/stat twice, read /proc/meminfo, gather usage for configured local mounts with an explicit pseudo-filesystem policy and per-probe bounds; emit one JSON snapshot with robust escaping. No sudo or hardware/host changes. Include deterministic fixtures/tests for counter deltas, missing inputs and escaped mount paths, Bash syntax checks, and an unprivileged live smoke check where possible.",
+      "status": "pending",
+      "assignee": "linux-collector",
+      "dependencies": [
+        "t1"
+      ],
+      "attempt": 0,
+      "createdAt": 1796742525958,
+      "updatedAt": 1796742525958
+    },
+    {
+      "id": "t3",
+      "profileSeedId": "api",
+      "subject": "Build the read-only Nexora metrics API",
+      "description": "Own backend/. Build and test GET /v1/metrics against fixtures first; consume a snapshot refreshed out of band (plan a systemd service/timer and atomic publication, no shell execution per HTTP request). Keep the service unprivileged. Require app authentication and verified HTTPS for real devices, restrict reachability to intended LAN/mesh access, bound resource use, and make stale/no data explicit. Provide deployment templates/instructions only; do not deploy.",
+      "status": "pending",
+      "assignee": "api-architect",
+      "dependencies": [
+        "t1"
+      ],
+      "attempt": 0,
+      "createdAt": 1796742525958,
+      "updatedAt": 1796742525958
+    },
+    {
+      "id": "t4",
+      "profileSeedId": "android",
+      "subject": "Build the Nexora Android read-only dashboard",
+      "description": "Own android/. Kotlin + Jetpack Compose. One server, configurable endpoint, CPU/RAM/filesystem capacity views, refresh, update time, and loading/unreachable/stale/partial states. Use versioned fixtures for local development, then an authenticated verified-HTTPS client against the agreed contract. Protect stored credentials, avoid logging them, and document build instructions and any missing prerequisites. No desktop, disk actions, Podman controls or package updates.",
+      "status": "pending",
+      "assignee": "android-client",
+      "dependencies": [
+        "t1"
+      ],
+      "attempt": 0,
+      "createdAt": 1796742525958,
+      "updatedAt": 1796742525958
+    },
+    {
+      "id": "t5",
+      "profileSeedId": "verify",
+      "subject": "Verify the collector-to-Android path and document gaps",
+      "description": "Own qa/. Run documented fixture/contract and collector smoke checks. Check that a real snapshot passes through the API to the app; check missing/expired data and unauthorized requests. Record actual emulator/device testing separately from fixture checks; if the SDK, Arch target or Android device is unavailable, mark that verification blocked rather than claiming a release-ready build. Deliver a concise startup and verification checklist to the captain.",
+      "status": "pending",
+      "assignee": "qa-support",
+      "dependencies": [
+        "t2",
+        "t3",
+        "t4"
+      ],
+      "attempt": 0,
+      "createdAt": 1796742525958,
+      "updatedAt": 1796742525958
+    }
+  ],
+  "taskSeq": 5
+}
