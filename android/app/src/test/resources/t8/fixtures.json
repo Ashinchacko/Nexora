@@ -1,0 +1,925 @@
+{
+  "fixture_version": 1,
+  "contract_major": 1,
+  "description": "Synthetic HTTP exchanges. Evaluate observation ages against served_at, and use placeholders only in offline tests.",
+  "cases": [
+    {
+      "id": "discovery_supported",
+      "request": {
+        "method": "GET",
+        "target": "/api/info",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-001",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "server_id": "00000000-0000-4000-8000-000000000001",
+          "api_versions": [
+            1
+          ]
+        }
+      },
+      "expected": "Compatible after verified TLS and identity comparison."
+    },
+    {
+      "id": "discovery_unsupported_major",
+      "request": {
+        "method": "GET",
+        "target": "/api/info",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-002",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "server_id": "00000000-0000-4000-8000-000000000001",
+          "api_versions": [
+            2
+          ]
+        }
+      },
+      "expected": "Show incompatible API. Never send sign-in credentials."
+    },
+    {
+      "id": "sign_in",
+      "request": {
+        "method": "POST",
+        "target": "/api/v1/session",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "username": "fixture-admin",
+          "password": "<fixture-password>"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-003",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "access_token": "<fixture-bearer>",
+          "token_type": "Bearer",
+          "session": {
+            "id": "fixture-session-1",
+            "server_id": "00000000-0000-4000-8000-000000000001",
+            "issued_at": "2030-01-01T11:50:00Z",
+            "expires_at": "2030-01-01T12:20:00Z",
+            "administrator": {
+              "id": "fixture-admin-1",
+              "username": "fixture-admin",
+              "display_name": "Fixture Admin"
+            }
+          }
+        }
+      },
+      "expected": "Accept the session for this verified server and operator only."
+    },
+    {
+      "id": "invalid_credentials",
+      "request": {
+        "method": "POST",
+        "target": "/api/v1/session",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "username": "fixture-admin",
+          "password": "<fixture-password>"
+        }
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-004",
+          "WWW-Authenticate": "Bearer realm=\"nexora\"",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "error": {
+            "code": "INVALID_CREDENTIALS",
+            "message": "Sign-in failed.",
+            "request_id": "fixture-004"
+          }
+        }
+      },
+      "expected": "Show a generic sign-in failure."
+    },
+    {
+      "id": "sign_in_rate_limited",
+      "request": {
+        "method": "POST",
+        "target": "/api/v1/session",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "username": "fixture-admin",
+          "password": "<fixture-password>"
+        }
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-005",
+          "Retry-After": "30",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "error": {
+            "code": "RATE_LIMITED",
+            "message": "Too many attempts.",
+            "request_id": "fixture-005"
+          }
+        }
+      },
+      "expected": "Wait for the specified retry interval."
+    },
+    {
+      "id": "session_active",
+      "request": {
+        "method": "GET",
+        "target": "/api/v1/session",
+        "headers": {
+          "Authorization": "Bearer <fixture-bearer>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-006",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "session": {
+            "id": "fixture-session-1",
+            "server_id": "00000000-0000-4000-8000-000000000001",
+            "issued_at": "2030-01-01T11:50:00Z",
+            "expires_at": "2030-01-01T12:20:00Z",
+            "administrator": {
+              "id": "fixture-admin-1",
+              "username": "fixture-admin",
+              "display_name": "Fixture Admin"
+            }
+          }
+        }
+      },
+      "expected": "Reuse validated metadata without receiving another token."
+    },
+    {
+      "id": "session_expired",
+      "request": {
+        "method": "GET",
+        "target": "/api/v1/session",
+        "headers": {
+          "Authorization": "Bearer <fixture-expired-bearer>"
+        }
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-007",
+          "WWW-Authenticate": "Bearer realm=\"nexora\", error=\"invalid_token\"",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "error": {
+            "code": "UNAUTHENTICATED",
+            "message": "Sign-in required.",
+            "request_id": "fixture-007"
+          }
+        }
+      },
+      "expected": "Clear the expired session and return to sign-in."
+    },
+    {
+      "id": "sign_out",
+      "request": {
+        "method": "DELETE",
+        "target": "/api/v1/session",
+        "headers": {
+          "Authorization": "Bearer <fixture-bearer>"
+        }
+      },
+      "response": {
+        "status": 204,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-008"
+        }
+      },
+      "expected": "Empty response. Clear the local session."
+    },
+    {
+      "id": "sign_out_already_revoked",
+      "request": {
+        "method": "DELETE",
+        "target": "/api/v1/session",
+        "headers": {
+          "Authorization": "Bearer <fixture-revoked-bearer>"
+        }
+      },
+      "response": {
+        "status": 204,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-009"
+        }
+      },
+      "expected": "Repeated sign-out has the same result."
+    },
+    {
+      "id": "capabilities_partial",
+      "request": {
+        "method": "GET",
+        "target": "/api/v1/capabilities",
+        "headers": {
+          "Authorization": "Bearer <fixture-bearer>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-010",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "server_id": "00000000-0000-4000-8000-000000000001",
+          "metrics": {
+            "cpu": {
+              "state": "available",
+              "reason": null,
+              "target_interval_seconds": 5,
+              "stale_after_seconds": 15
+            },
+            "memory": {
+              "state": "available",
+              "reason": null,
+              "target_interval_seconds": 5,
+              "stale_after_seconds": 15
+            },
+            "swap": {
+              "state": "available",
+              "reason": null,
+              "target_interval_seconds": 5,
+              "stale_after_seconds": 15
+            },
+            "temperature": {
+              "state": "unsupported",
+              "reason": "unsupported",
+              "target_interval_seconds": null,
+              "stale_after_seconds": null
+            },
+            "network": {
+              "state": "available",
+              "reason": null,
+              "target_interval_seconds": 5,
+              "stale_after_seconds": 15
+            },
+            "storage": {
+              "state": "available",
+              "reason": null,
+              "target_interval_seconds": 60,
+              "stale_after_seconds": 180
+            },
+            "disk_io": {
+              "state": "denied",
+              "reason": "permission_denied",
+              "target_interval_seconds": null,
+              "stale_after_seconds": null
+            }
+          }
+        }
+      },
+      "expected": "Temperature and disk I/O are explicitly unavailable; other families remain selectable."
+    },
+    {
+      "id": "latest_healthy",
+      "request": {
+        "method": "GET",
+        "target": "/api/v1/metrics/latest",
+        "headers": {
+          "Authorization": "Bearer <fixture-bearer>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-011",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "server_id": "00000000-0000-4000-8000-000000000001",
+          "boot_id": "fixture-boot-a",
+          "served_at": "2030-01-01T12:00:00Z",
+          "host": {
+            "name": "arch-fixture",
+            "os": "Arch Linux",
+            "kernel_release": "fixture-kernel",
+            "cpu_model": "Fixture CPU",
+            "physical_cores": 2,
+            "logical_cpus": 2,
+            "booted_at": "2030-01-01T11:00:00Z",
+            "uptime_seconds": 3600
+          },
+          "metrics": {
+            "cpu": {
+              "state": "fresh",
+              "reason": null,
+              "observed_at": "2030-01-01T11:59:55Z",
+              "value": {
+                "utilization_percent": 25.0,
+                "window_seconds": 5.0,
+                "logical_cpus": [
+                  {
+                    "id": "core-0-a",
+                    "utilization_percent": 0.0
+                  },
+                  {
+                    "id": "core-1-a",
+                    "utilization_percent": 50.0
+                  }
+                ],
+                "frequency_mhz": 2200.0,
+                "load_average": {
+                  "one_minute": 0.41,
+                  "five_minutes": 0.24,
+                  "fifteen_minutes": 0.13
+                }
+              }
+            },
+            "memory": {
+              "state": "fresh",
+              "reason": null,
+              "observed_at": "2030-01-01T11:59:55Z",
+              "value": {
+                "total_bytes": 17179869184,
+                "used_bytes": 6442450944,
+                "available_bytes": 10737418240,
+                "free_bytes": 4294967296,
+                "cache_bytes": 4294967296,
+                "buffers_bytes": 134217728
+              }
+            },
+            "swap": {
+              "state": "fresh",
+              "reason": null,
+              "observed_at": "2030-01-01T11:59:55Z",
+              "value": {
+                "total_bytes": 0,
+                "used_bytes": 0
+              }
+            },
+            "temperature": {
+              "state": "fresh",
+              "reason": null,
+              "observed_at": "2030-01-01T11:59:45Z",
+              "value": {
+                "sensors": [
+                  {
+                    "id": "temp-package-a",
+                    "label": "CPU package",
+                    "celsius": 46.2,
+                    "is_primary": true
+                  }
+                ]
+              }
+            },
+            "network": {
+              "state": "fresh",
+              "reason": null,
+              "observed_at": "2030-01-01T11:59:55Z",
+              "value": {
+                "interfaces": [
+                  {
+                    "id": "if-eth-a",
+                    "name": "enp1s0",
+                    "kind": "ethernet",
+                    "up": true,
+                    "addresses": [
+                      "192.0.2.12/24"
+                    ],
+                    "speed_mbps": 1000,
+                    "rx_total_bytes": 2150000,
+                    "tx_total_bytes": 550000,
+                    "rx_bytes_per_second": 16000.0,
+                    "tx_bytes_per_second": 0.0,
+                    "window_seconds": 5.0
+                  }
+                ]
+              }
+            },
+            "storage": {
+              "state": "fresh",
+              "reason": null,
+              "observed_at": "2030-01-01T11:59:20Z",
+              "value": {
+                "volumes": [
+                  {
+                    "id": "vol-system-a",
+                    "label": "System",
+                    "filesystem_type": "btrfs",
+                    "total_bytes": 107374182400,
+                    "used_bytes": 21474836480,
+                    "available_bytes": 83751862272,
+                    "reserved_bytes": 2147483648
+                  }
+                ],
+                "unallocated_bytes": null
+              }
+            },
+            "disk_io": {
+              "state": "fresh",
+              "reason": null,
+              "observed_at": "2030-01-01T11:59:55Z",
+              "value": {
+                "devices": [
+                  {
+                    "id": "disk-system-a",
+                    "label": "System drive",
+                    "read_bytes_per_second": 4096.0,
+                    "write_bytes_per_second": 1280.0,
+                    "window_seconds": 5.0
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expected": "Render CPU, memory, network, temperature and capacity. Zero swap and zero network TX are genuine observations."
+    },
+    {
+      "id": "latest_partial_stale",
+      "request": {
+        "method": "GET",
+        "target": "/api/v1/metrics/latest",
+        "headers": {
+          "Authorization": "Bearer <fixture-bearer>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-012",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "server_id": "00000000-0000-4000-8000-000000000001",
+          "boot_id": "fixture-boot-a",
+          "served_at": "2030-01-01T12:00:00Z",
+          "host": {
+            "name": "arch-fixture",
+            "os": "Arch Linux",
+            "kernel_release": "fixture-kernel",
+            "cpu_model": "Fixture CPU",
+            "physical_cores": 2,
+            "logical_cpus": 2,
+            "booted_at": "2030-01-01T11:00:00Z",
+            "uptime_seconds": 3600
+          },
+          "metrics": {
+            "cpu": {
+              "state": "stale",
+              "reason": "sample_too_old",
+              "observed_at": "2030-01-01T11:59:30Z",
+              "value": {
+                "utilization_percent": 25.0,
+                "window_seconds": 5.0,
+                "logical_cpus": [
+                  {
+                    "id": "core-0-a",
+                    "utilization_percent": 0.0
+                  },
+                  {
+                    "id": "core-1-a",
+                    "utilization_percent": 50.0
+                  }
+                ],
+                "frequency_mhz": 2200.0,
+                "load_average": {
+                  "one_minute": 0.41,
+                  "five_minutes": 0.24,
+                  "fifteen_minutes": 0.13
+                }
+              }
+            },
+            "memory": {
+              "state": "fresh",
+              "reason": null,
+              "observed_at": "2030-01-01T11:59:55Z",
+              "value": {
+                "total_bytes": 17179869184,
+                "used_bytes": 6442450944,
+                "available_bytes": 10737418240,
+                "free_bytes": 4294967296,
+                "cache_bytes": 4294967296,
+                "buffers_bytes": 134217728
+              }
+            },
+            "swap": {
+              "state": "fresh",
+              "reason": null,
+              "observed_at": "2030-01-01T11:59:55Z",
+              "value": {
+                "total_bytes": 0,
+                "used_bytes": 0
+              }
+            },
+            "temperature": {
+              "state": "unavailable",
+              "reason": "unsupported",
+              "observed_at": null,
+              "value": null
+            },
+            "network": {
+              "state": "fresh",
+              "reason": null,
+              "observed_at": "2030-01-01T11:59:55Z",
+              "value": {
+                "interfaces": [
+                  {
+                    "id": "if-eth-a",
+                    "name": "enp1s0",
+                    "kind": "ethernet",
+                    "up": true,
+                    "addresses": [
+                      "192.0.2.12/24"
+                    ],
+                    "speed_mbps": 1000,
+                    "rx_total_bytes": 2150000,
+                    "tx_total_bytes": 550000,
+                    "rx_bytes_per_second": null,
+                    "tx_bytes_per_second": null,
+                    "window_seconds": null
+                  }
+                ]
+              }
+            },
+            "storage": {
+              "state": "fresh",
+              "reason": null,
+              "observed_at": "2030-01-01T11:59:20Z",
+              "value": {
+                "volumes": [
+                  {
+                    "id": "vol-system-a",
+                    "label": "System",
+                    "filesystem_type": "btrfs",
+                    "total_bytes": 107374182400,
+                    "used_bytes": 21474836480,
+                    "available_bytes": 83751862272,
+                    "reserved_bytes": 2147483648
+                  }
+                ],
+                "unallocated_bytes": null
+              }
+            },
+            "disk_io": {
+              "state": "unavailable",
+              "reason": "permission_denied",
+              "observed_at": null,
+              "value": null
+            }
+          }
+        }
+      },
+      "expected": "Label the CPU reading stale, distinguish unavailable temperature and disk I/O, preserve memory, and leave rates without an interval unavailable."
+    },
+    {
+      "id": "latest_no_observation",
+      "request": {
+        "method": "GET",
+        "target": "/api/v1/metrics/latest",
+        "headers": {
+          "Authorization": "Bearer <fixture-bearer>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-013",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "server_id": "00000000-0000-4000-8000-000000000001",
+          "boot_id": "fixture-boot-b",
+          "served_at": "2030-01-01T12:00:00Z",
+          "host": {
+            "name": "arch-fixture",
+            "os": "Arch Linux",
+            "kernel_release": "fixture-kernel",
+            "cpu_model": "Fixture CPU",
+            "physical_cores": 2,
+            "logical_cpus": 2,
+            "booted_at": "2030-01-01T11:59:58Z",
+            "uptime_seconds": 2
+          },
+          "metrics": {
+            "cpu": {
+              "state": "unavailable",
+              "reason": "warming_up",
+              "observed_at": null,
+              "value": null
+            },
+            "memory": {
+              "state": "unavailable",
+              "reason": "no_observation",
+              "observed_at": null,
+              "value": null
+            },
+            "swap": {
+              "state": "unavailable",
+              "reason": "no_observation",
+              "observed_at": null,
+              "value": null
+            },
+            "temperature": {
+              "state": "unavailable",
+              "reason": "no_observation",
+              "observed_at": null,
+              "value": null
+            },
+            "network": {
+              "state": "unavailable",
+              "reason": "warming_up",
+              "observed_at": null,
+              "value": null
+            },
+            "storage": {
+              "state": "unavailable",
+              "reason": "no_observation",
+              "observed_at": null,
+              "value": null
+            },
+            "disk_io": {
+              "state": "unavailable",
+              "reason": "warming_up",
+              "observed_at": null,
+              "value": null
+            }
+          }
+        }
+      },
+      "expected": "Discard previous-boot live state. Show warm-up or unavailable without numeric placeholders."
+    },
+    {
+      "id": "latest_service_unavailable",
+      "request": {
+        "method": "GET",
+        "target": "/api/v1/metrics/latest",
+        "headers": {
+          "Authorization": "Bearer <fixture-bearer>"
+        }
+      },
+      "response": {
+        "status": 503,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-014",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "error": {
+            "code": "SERVICE_UNAVAILABLE",
+            "message": "Overview temporarily unavailable.",
+            "request_id": "fixture-014"
+          }
+        }
+      },
+      "expected": "Back off and keep cached live data visibly stale."
+    },
+    {
+      "id": "latest_missing_session",
+      "request": {
+        "method": "GET",
+        "target": "/api/v1/metrics/latest",
+        "headers": {}
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-015",
+          "WWW-Authenticate": "Bearer realm=\"nexora\"",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "error": {
+            "code": "UNAUTHENTICATED",
+            "message": "Sign-in required.",
+            "request_id": "fixture-015"
+          }
+        }
+      },
+      "expected": "Return to sign-in without revealing telemetry."
+    },
+    {
+      "id": "history_network_with_gap",
+      "request": {
+        "method": "GET",
+        "target": "/api/v1/metrics/history?from=2030-01-01T11:59:45Z&to=2030-01-01T12:00:00Z&step_seconds=5&series=network.rx_bytes_per_second,network.tx_bytes_per_second&resource_id=if-eth-a",
+        "headers": {
+          "Authorization": "Bearer <fixture-bearer>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-016",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "server_id": "00000000-0000-4000-8000-000000000001",
+          "boot_id": "fixture-boot-a",
+          "served_at": "2030-01-01T12:00:00Z",
+          "from": "2030-01-01T11:59:45Z",
+          "to": "2030-01-01T12:00:00Z",
+          "step_seconds": 5,
+          "series": [
+            {
+              "name": "network.rx_bytes_per_second",
+              "resource_id": "if-eth-a",
+              "unit": "bytes_per_second",
+              "points": [
+                {
+                  "bucket_start": "2030-01-01T11:59:45Z",
+                  "sample_count": 1,
+                  "min": 24000.0,
+                  "max": 24000.0,
+                  "mean": 24000.0,
+                  "reason": null
+                },
+                {
+                  "bucket_start": "2030-01-01T11:59:50Z",
+                  "sample_count": 0,
+                  "min": null,
+                  "max": null,
+                  "mean": null,
+                  "reason": "no_observation"
+                },
+                {
+                  "bucket_start": "2030-01-01T11:59:55Z",
+                  "sample_count": 1,
+                  "min": 16000.0,
+                  "max": 16000.0,
+                  "mean": 16000.0,
+                  "reason": null
+                }
+              ]
+            },
+            {
+              "name": "network.tx_bytes_per_second",
+              "resource_id": "if-eth-a",
+              "unit": "bytes_per_second",
+              "points": [
+                {
+                  "bucket_start": "2030-01-01T11:59:45Z",
+                  "sample_count": 1,
+                  "min": 5000.0,
+                  "max": 5000.0,
+                  "mean": 5000.0,
+                  "reason": null
+                },
+                {
+                  "bucket_start": "2030-01-01T11:59:50Z",
+                  "sample_count": 0,
+                  "min": null,
+                  "max": null,
+                  "mean": null,
+                  "reason": "no_observation"
+                },
+                {
+                  "bucket_start": "2030-01-01T11:59:55Z",
+                  "sample_count": 1,
+                  "min": 0.0,
+                  "max": 0.0,
+                  "mean": 0.0,
+                  "reason": null
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": "Preserve UTC order, the middle gap and the observed zero TX in the final bucket."
+    },
+    {
+      "id": "history_cpu_extrema",
+      "request": {
+        "method": "GET",
+        "target": "/api/v1/metrics/history?from=2030-01-01T11:59:45Z&to=2030-01-01T12:00:00Z&step_seconds=15&series=cpu.utilization_percent",
+        "headers": {
+          "Authorization": "Bearer <fixture-bearer>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-017",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "server_id": "00000000-0000-4000-8000-000000000001",
+          "boot_id": "fixture-boot-a",
+          "served_at": "2030-01-01T12:00:00Z",
+          "from": "2030-01-01T11:59:45Z",
+          "to": "2030-01-01T12:00:00Z",
+          "step_seconds": 15,
+          "series": [
+            {
+              "name": "cpu.utilization_percent",
+              "resource_id": null,
+              "unit": "percent",
+              "points": [
+                {
+                  "bucket_start": "2030-01-01T11:59:45Z",
+                  "sample_count": 3,
+                  "min": 0.0,
+                  "max": 51.0,
+                  "mean": 25.0,
+                  "reason": null
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": "Keep the mean and the distinct observed min and max."
+    },
+    {
+      "id": "history_unknown_device",
+      "request": {
+        "method": "GET",
+        "target": "/api/v1/metrics/history?from=2030-01-01T11:59:45Z&to=2030-01-01T12:00:00Z&step_seconds=5&series=network.rx_bytes_per_second,network.tx_bytes_per_second&resource_id=unknown-fixture",
+        "headers": {
+          "Authorization": "Bearer <fixture-bearer>"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-018",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "error": {
+            "code": "RESOURCE_NOT_FOUND",
+            "message": "Resource unavailable.",
+            "request_id": "fixture-018"
+          }
+        }
+      },
+      "expected": "Refetch available resource IDs without trying another device automatically."
+    },
+    {
+      "id": "history_invalid_query",
+      "request": {
+        "method": "GET",
+        "target": "/api/v1/metrics/history?from=2030-01-01T11:59:45Z&to=2030-01-01T12:00:00Z&step_seconds=3&series=network.rx_bytes_per_second,network.tx_bytes_per_second&resource_id=if-eth-a",
+        "headers": {
+          "Authorization": "Bearer <fixture-bearer>"
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "Cache-Control": "no-store",
+          "X-Request-Id": "fixture-019",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "error": {
+            "code": "INVALID_REQUEST",
+            "message": "Unsupported aggregation step.",
+            "request_id": "fixture-019"
+          }
+        }
+      },
+      "expected": "Validate the requested step and avoid retrying the same query."
+    }
+  ]
+}

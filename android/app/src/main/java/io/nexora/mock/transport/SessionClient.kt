@@ -8,6 +8,8 @@ import java.time.Instant
 import java.util.UUID
 import javax.net.ssl.SSLException
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONException
 import org.json.JSONObject
 
@@ -32,7 +34,7 @@ internal data class AdminSession(
 
 internal enum class Failure {
     TLS, WRONG_SERVER, INCOMPATIBLE, INVALID_CREDENTIALS, SIGN_IN_REQUIRED,
-    LOCAL_ACTION, FORBIDDEN, RATE_LIMITED, UNAVAILABLE, INVALID_RESPONSE, STORAGE
+    LOCAL_ACTION, FORBIDDEN, RATE_LIMITED, UNAVAILABLE, INVALID_RESPONSE, STORAGE, RESOURCE_NOT_FOUND, INVALID_REQUEST
 }
 
 internal class SessionFailure(val reason: Failure, val retryAfterSeconds: Long? = null) :
@@ -87,19 +89,24 @@ internal class SessionClient internal constructor(
     private val serverId: UUID,
     private val vault: Vault,
     private val now: () -> Instant = Instant::now,
-    private val pause: suspend (Long) -> Unit = { delay(it) }
+    private val pause: suspend (Long) -> Unit = { delay(it) },
+    val profile: String = "test"
 ) {
     companion object {
         fun paired(context: Context, profile: String, origin: String, expected: UUID,
                    ca: X509Certificate? = null, fingerprint: String? = null): SessionClient {
             require(profile.isNotBlank())
             val https = HttpsTransport(origin, ca, fingerprint)
-            return SessionClient(https, expected, AndroidVault(context, profile, https.origin, expected.toString()))
+            return SessionClient(https, expected, AndroidVault(context, profile, https.origin, expected.toString()), profile = profile)
         }
     }
 
     private val lock = Any()
-    private var generation = 0L
+    private val epoch = MutableStateFlow(0L)
+    val generations = epoch.asStateFlow()
+    private var generation: Long
+        get() = epoch.value
+        set(value) { epoch.value = value }
     private var retryAt: Instant? = null
 
     fun invalidate() { synchronized(lock) { generation++ } }
@@ -170,6 +177,8 @@ internal class SessionClient internal constructor(
             }
             val code = parse { JSONObject(reply.body).getJSONObject("error").field("code") }
             fail(when (reply.status to code) {
+                400 to "INVALID_REQUEST" -> Failure.INVALID_REQUEST
+                404 to "RESOURCE_NOT_FOUND" -> Failure.RESOURCE_NOT_FOUND
                 401 to "INVALID_CREDENTIALS" -> Failure.INVALID_CREDENTIALS
                 403 to "ACCOUNT_REQUIRES_LOCAL_ACTION" -> Failure.LOCAL_ACTION
                 403 to "FORBIDDEN" -> Failure.FORBIDDEN
@@ -214,8 +223,9 @@ internal class SessionClient internal constructor(
         session
     }
 
-    suspend fun current(): AdminSession = withContext(Dispatchers.IO) {
-        val ticket = synchronized(lock) { generation }
+    suspend fun current(): AdminSession = validated(generations.value).first
+
+    private suspend fun validated(ticket: Long): Pair<AdminSession, String> = withContext(Dispatchers.IO) {
         val raw = local(ticket) { vault.read() } ?: fail(Failure.SIGN_IN_REQUIRED)
         val (session, token) = parse {
             val json = JSONObject(raw)
@@ -234,7 +244,23 @@ internal class SessionClient internal constructor(
             fail(Failure.SIGN_IN_REQUIRED)
         }
         synchronized(lock) { checkGeneration(ticket) }
-        checked
+        checked to token
+    }
+
+    /** Revalidate this exact login before reading. The bearer never enters telemetry state. */
+    suspend fun readTelemetry(ticket: Long, expected: AdminSession?, path: String): Pair<AdminSession, String> {
+        require(path == "/api/v1/capabilities" || path == "/api/v1/metrics/latest" ||
+            path.startsWith("/api/v1/metrics/history?"))
+        val (session, token) = validated(ticket)
+        if (expected != null && (expected.id != session.id || expected.adminId != session.adminId ||
+                expected.serverId != session.serverId || expected.issued != session.issued)) {
+            fail(Failure.SIGN_IN_REQUIRED)
+        }
+        val result = exchange(ticket, Request("GET", path, token = token), 200, session.expires)
+        if (now() >= session.expires) fail(Failure.SIGN_IN_REQUIRED)
+        parse { if (JSONObject(result.body).identity() != serverId) fail(Failure.WRONG_SERVER) }
+        synchronized(lock) { checkGeneration(ticket) }
+        return session to result.body
     }
 
     /** Clear locally before any network operation. Only a 204 confirms remote revocation. */
