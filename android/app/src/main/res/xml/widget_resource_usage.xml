@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:configure="io.nexora.mock.widgets.WidgetConfigurationActivity"
+    android:description="@string/widget_resource_usage_description"
+    android:initialLayout="@layout/glance_default_loading_layout"
+    android:minWidth="240dp"
+    android:minHeight="100dp"
+    android:minResizeWidth="200dp"
+    android:minResizeHeight="92dp"
+    android:previewImage="@drawable/widget_preview_resource_usage"
+    android:previewLayout="@layout/widget_preview_resource_usage"
+    android:resizeMode="horizontal|vertical"
+    android:targetCellWidth="4"
+    android:targetCellHeight="2"
+    android:updatePeriodMillis="0"
+    android:widgetCategory="home_screen"
+    android:widgetFeatures="configuration_optional|reconfigurable" />

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Native window animations give dismissal motion even when the Compose dialog is removed. -->
+    <style name="NexoraDialogMotion">
+        <item name="android:windowEnterAnimation">@anim/nexora_dialog_enter</item>
+        <item name="android:windowExitAnimation">@anim/nexora_dialog_exit</item>
+    </style>
+</resources>

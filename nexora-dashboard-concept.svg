@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="712" viewBox="0 0 400 712" role="img" aria-labelledby="title desc">
+  <title id="title">Nexora dashboard concept — Catppuccin Mocha</title>
+  <desc id="desc">Bundled sample dashboard showing an 18-minute-old partial snapshot, zero CPU usage, memory used and available, and two mounted filesystems.</desc>
+  <rect x="1" y="1" width="398" height="710" rx="28" fill="#1E1E2E" stroke="#585B70"/>
+  <path d="M29 2h342a27 27 0 0 1 27 27v46H2V29A27 27 0 0 1 29 2Z" fill="#181825"/>
+  <g font-family="Roboto, system-ui, sans-serif" fill="#CDD6F4">
+    <g fill="none" stroke="#CBA6F7" stroke-width="1.7">
+      <rect x="24" y="31" width="22" height="12" rx="4"/><rect x="24" y="45" width="22" height="12" rx="4"/>
+      <path d="M29 37h2m-2 14h2m4-14h5m-5 14h5" stroke-linecap="round"/>
+    </g>
+    <text x="58" y="53" font-size="24" font-weight="650">Nexora</text>
+    <text x="20" y="117" font-size="24" font-weight="650">arch-home</text>
+    <rect x="244" y="94" width="136" height="30" rx="15" fill="#313244"/>
+    <text x="312" y="114" text-anchor="middle" font-size="13" fill="#CBA6F7">Bundled sample</text>
+    <text x="20" y="146" font-size="13" fill="#BAC2DE">Collected 08 Dec 2026 · 14:32 UTC</text>
+    <rect x="20" y="161" width="174" height="32" rx="16" fill="#313244"/>
+    <circle cx="36" cy="177" r="6" fill="none" stroke="#F9E2AF" stroke-width="1.5"/>
+    <path d="M36 173v4l3 1" fill="none" stroke="#F9E2AF" stroke-width="1.5" stroke-linecap="round"/>
+    <text x="50" y="182" font-size="13" fill="#F9E2AF">Stale · sample age 18 min</text>
+    <rect x="202" y="161" width="178" height="32" rx="16" fill="#313244"/>
+    <text x="215" y="182" font-size="13">Partial · 1 value missing</text>
+    <text x="20" y="233" font-size="18" font-weight="650">Host resources</text>
+    <rect x="20" y="248" width="174" height="128" rx="18" fill="#313244"/>
+    <rect x="206" y="248" width="174" height="128" rx="18" fill="#313244"/>
+    <text x="36" y="274" font-size="14" fill="#BAC2DE">CPU utilization</text>
+    <text x="36" y="321" font-size="38" font-weight="650">0%</text>
+    <rect x="36" y="348" width="142" height="5" rx="2.5" fill="#585B70"/>
+    <text x="222" y="274" font-size="14" fill="#BAC2DE">Memory</text>
+    <text x="222" y="319" font-size="27" font-weight="650">6.2 GiB</text>
+    <text x="222" y="348" font-size="13" fill="#BAC2DE">Used · 9.8 GiB available</text>
+    <text x="20" y="416" font-size="18" font-weight="650">Mounted filesystems</text>
+    <rect x="20" y="432" width="360" height="109" rx="18" fill="#313244"/>
+    <text x="36" y="461" font-size="19" font-weight="650">/</text>
+    <text x="364" y="460" text-anchor="end" font-size="13" fill="#BAC2DE">ext4 · 40% used</text>
+    <rect x="36" y="480" width="328" height="6" rx="3" fill="#585B70"/>
+    <rect x="36" y="480" width="131.2" height="6" rx="3" fill="#CBA6F7"/>
+    <text x="36" y="516" font-size="13">100 GiB total · 40 GiB used · 55 GiB available</text>
+    <rect x="20" y="553" width="360" height="119" rx="18" fill="#313244"/>
+    <text x="36" y="582" font-size="19" font-weight="650">/srv</text>
+    <text x="364" y="581" text-anchor="end" font-size="13" fill="#BAC2DE">xfs · 25% used</text>
+    <rect x="36" y="601" width="328" height="6" rx="3" fill="#585B70"/>
+    <rect x="36" y="601" width="82" height="6" rx="3" fill="#CBA6F7"/>
+    <text x="36" y="630" font-size="13">2 TiB total · 512 GiB used</text>
+    <text x="36" y="651" font-size="13" fill="#BAC2DE">Available: Unavailable</text>
+  </g>
+</svg>

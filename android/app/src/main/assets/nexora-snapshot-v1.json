@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "collectedAt": "2026-12-08T14:32:00Z",
+  "hostName": "arch-home",
+  "cpuUsagePercent": 0,
+  "ram": {
+    "usedBytes": 6657199309,
+    "availableBytes": 10522669875
+  },
+  "updates": { "available": 7, "security": 2 },
+  "services": [
+    { "name": "sshd.service", "description": "Secure shell", "status": "Running" },
+    { "name": "nginx.service", "description": "Web server", "status": "Running" },
+    { "name": "systemd-journald.service", "description": "System journal", "status": "Running" },
+    { "name": "backup.service", "description": "Scheduled backup", "status": "Failed" },
+    { "name": "cups.service", "description": "Printing", "status": "Stopped" }
+  ],
+  "filesystems": [
+    {
+      "mountPath": "/",
+      "filesystemType": "ext4",
+      "totalBytes": 107374182400,
+      "usedBytes": 42949672960,
+      "availableBytes": 59055800320
+    },
+    {
+      "mountPath": "/srv",
+      "filesystemType": "xfs",
+      "totalBytes": 2199023255552,
+      "usedBytes": 549755813888,
+      "availableBytes": null
+    }
+  ]
+}

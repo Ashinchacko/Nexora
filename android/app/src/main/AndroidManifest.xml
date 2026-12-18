@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <application android:allowBackup="false" android:label="Nexora" android:icon="@drawable/nexora_icon" android:theme="@style/Theme.Nexora">
+        <activity android:name=".MainActivity" android:enableOnBackInvokedCallback="true" android:exported="true" android:theme="@style/Theme.Nexora.Starting">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".widgets.WidgetConfigurationActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+        <receiver android:name=".widgets.ServerStatusWidgetReceiver" android:label="@string/widget_server_status" android:exported="false">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_server_status" />
+        </receiver>
+        <receiver android:name=".widgets.ResourceUsageWidgetReceiver" android:label="@string/widget_resource_usage" android:exported="false">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_resource_usage" />
+        </receiver>
+        <receiver android:name=".widgets.StorageRaidWidgetReceiver" android:label="@string/widget_storage_raid" android:exported="false">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_storage_raid" />
+        </receiver>
+        <receiver android:name=".widgets.SystemHealthWidgetReceiver" android:label="@string/widget_system_health" android:exported="false">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_system_health" />
+        </receiver>
+        <receiver android:name=".widgets.NetworkUsageWidgetReceiver" android:label="@string/widget_network_usage" android:exported="false">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_network_usage" />
+        </receiver>
+    </application>
+</manifest>

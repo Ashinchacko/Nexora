@@ -1,0 +1,241 @@
+package io.nexora.mock.home
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import io.nexora.mock.R
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import io.nexora.mock.demo.*
+import io.nexora.mock.design.*
+import io.nexora.mock.monitoring.*
+import java.time.Duration
+import io.nexora.mock.raid.data.*
+import io.nexora.mock.raid.ui.owner
+import io.nexora.mock.raid.ui.bytes
+
+internal enum class HomeAction { Services, Processes, Apps, Logs, Terminal, Files, Power, Storage, Backup, Updates, FailedServices, Host }
+
+@Composable
+internal fun HomeScreen(state: DemoState, profileName: String, nicId: String, storageId: String,
+                       onStorageId: (String) -> Unit, onResource: (MonitorResource) -> Unit,
+                       onAction: (HomeAction) -> Unit, modifier: Modifier = Modifier, raid: RaidState?, inspectStorage: (String) -> Unit) {
+    val spaces = remember(state.drives, state.partitions, state.filesystems, raid) { raid?.let { dashboardSpaces(state, it) }.orEmpty() }
+    val space = raid?.let { dashboardSelection(state, it, spaces, storageId) }
+    val nic = state.interfaces.find { it.id == nicId } ?: state.interfaces.firstOrNull()
+    val samples = remember(state.history) { state.history.window(state.now, 900) }
+    BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
+        val single = maxWidth < 300.dp || LocalDensity.current.fontScale > 1.6f
+        Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            HostCard(state, profileName, onClick = { onAction(HomeAction.Host) })
+            Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { SectionTitle("Resources") }; MetricLabel("15 min trend")
+            }
+            // Storage is a physical allocation, not a time-series estimate.
+            listOf(MonitorResource.Cpu, MonitorResource.Ram, MonitorResource.Network, null, MonitorResource.Swap, MonitorResource.Temperature)
+                .chunked(if (single) 1 else 2).forEach { pair ->
+                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        pair.forEach { resource ->
+                            val cell = Modifier.weight(1f).fillMaxHeight()
+                            if (resource != null) ResourceTile(state, samples, resource, nic?.id.orEmpty(), cell) { onResource(resource) }
+                            else if (space != null) StorageTile(space, spaces, cell, onStorageId, { inspectStorage(space.id) })
+                            else Tile(cell, { onAction(HomeAction.Storage) }) { MetricLabel("Storage"); Text("No volumes") }
+                        }
+                    }
+                }
+            SectionTitle("Quick actions")
+            val columns = if (single || LocalDensity.current.fontScale > 1.15f) 2 else 4
+            ActionGrid(
+                listOf(HomeAction.Terminal to DashGlyph.Terminal, HomeAction.Services to DashGlyph.Services,
+                    HomeAction.Apps to DashGlyph.Apps, HomeAction.Files to DashGlyph.Files),
+                columns, onAction,
+            )
+            SectionTitle("Needs attention")
+            val storageAlerts = raid?.arrays.orEmpty().filter { raid!!.status(it) in setOf(RaidArrayStatus.Degraded, RaidArrayStatus.Failed, RaidArrayStatus.Rebuilding) }
+            storageAlerts.forEach { a -> val status = raid!!.status(a); AlertRow("${a.name} · ${status.name}", raid.activeJob(a.id)?.let { "${it.progressPercent}% · ${it.etaSeconds ?: 0}s left" } ?: if (status == RaidArrayStatus.Failed) "Volume unavailable" else "Inspect failed members", DashGlyph.Storage, attentionColor(status == RaidArrayStatus.Failed)) { inspectStorage(a.id) } }
+            val diskAlerts = raid?.drives.orEmpty().filter { it.connected && it.health == RaidDriveHealth.Failed && raid!!.owner(it.id) == null }
+            diskAlerts.forEach { d -> AlertRow("${d.model} failed", d.serial, DashGlyph.Storage, attentionColor(true)) { inspectStorage(d.id) } }
+            val failed = state.services.count { it.status == ServiceStatus.Failed }
+            if (failed > 0) AlertRow(if (failed == 1) state.services.first { it.status == ServiceStatus.Failed }.id + " failed" else "$failed failed services", "Inspect services and logs", DashGlyph.Alert, attentionColor(true)) { onAction(HomeAction.FailedServices) }
+            if (state.backup.status == "Failed") AlertRow("Last backup failed", "Review restore point and retry", DashGlyph.Storage, attentionColor()) { onAction(HomeAction.Backup) }
+            if ((state.updates.available ?: 0) > 0) AlertRow("${state.updates.available} updates available", "${state.updates.security?.let { "$it security updates" } ?: "Security count unavailable"}", DashGlyph.Shield, MaterialTheme.colorScheme.primary) { onAction(HomeAction.Updates) }
+            if (state.powerState == "Off") AlertRow("Host offline", "Open simulated power controls", DashGlyph.Power, attentionColor()) { onAction(HomeAction.Power) }
+            if (storageAlerts.isEmpty() && diskAlerts.isEmpty() && failed == 0 && state.backup.status != "Failed" && state.updates.available == 0 && state.powerState != "Off") MetricLabel("No active alerts")
+            SectionTitle("Server tools")
+            ActionGrid(
+                listOf(HomeAction.Processes to DashGlyph.Processes, HomeAction.Logs to DashGlyph.Logs,
+                    HomeAction.Storage to DashGlyph.Storage, HomeAction.Power to DashGlyph.Power),
+                columns, onAction,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int, onAction: (HomeAction) -> Unit) {
+    actions.chunked(columns).forEach { group ->
+        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            group.forEach { (action, glyph) ->
+                val emphasized = action == HomeAction.Terminal
+                val shape = NexoraShape.Small
+                val fill = if (emphasized) actionBrush() else surfaceBrush()
+                val tint = if (emphasized) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+                val interaction = remember { MutableInteractionSource() }
+                Surface(
+                    onClick = { onAction(action) }, modifier = Modifier.weight(1f).motionPress(interaction),
+                    interactionSource = interaction,
+                    shape = shape, color = Color.Transparent, contentColor = tint,
+                ) {
+                    Column(
+                        Modifier.fillMaxWidth().background(fill).padding(vertical = 9.dp, horizontal = 2.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        DashIcon(glyph, tint, Modifier.size(21.dp))
+                        Text(action.name, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun HostCard(state: DemoState, profileName: String, onClick: () -> Unit) {
+    val online = state.powerState == "Running"
+    val uptime = Duration.between(state.host.bootedAt, state.now).toMinutes().coerceAtLeast(0)
+    val statusColor = if (online) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+    ShadedCard(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(Modifier.size(40.dp).shadedSurface(NexoraShape.Small, elevated = true), contentAlignment = Alignment.Center) {
+                    DashIcon(DashGlyph.Host, MaterialTheme.colorScheme.primary, Modifier.size(28.dp))
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(state.host.name.ifBlank { profileName }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    MetricLabel("${state.host.os} · ${state.interfaces.firstOrNull { it.up && it.address != null }?.address?.substringBefore('/') ?: "No address"}")
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(Modifier.size(6.dp).background(statusColor, CircleShape)); Text(if (online) "Online" else "Offline", color = statusColor, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .6f))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(1f)) { MetricLabel("Uptime"); Text(if (online) "${uptime / 1440}d ${uptime / 60 % 24}h ${uptime % 60}m" else "Offline", style = MaterialTheme.typography.labelLarge) }
+                Column(Modifier.weight(1.35f)) { MetricLabel("Processor"); Text(state.host.cpu.removePrefix("AMD "), style = MaterialTheme.typography.labelLarge) }
+            }
+        }
+    }
+}
+
+@Composable private fun ResourceTile(state: DemoState, samples: List<MetricSample>, resource: MonitorResource, nicId: String, modifier: Modifier, onClick: () -> Unit) {
+    val tint = MaterialTheme.colorScheme.primary
+    val second = MaterialTheme.colorScheme.tertiary
+    val lines = remember(samples, nicId, resource, tint, second) { telemetryLines(samples, resource, nicId, tint, second) }
+    val bounds = remember(lines) {
+        val values = lines.flatMap { line -> line.points.mapNotNull { it.value } }
+        val lo = values.minOrNull() ?: 0.0; val hi = values.maxOrNull() ?: 1.0
+        val pad = ((hi - lo) * .12).coerceAtLeast(.02)
+        (lo - pad).coerceAtLeast(0.0) to (hi + pad)
+    }
+    val s = state.current
+    val (value, label) = when (resource) {
+        MonitorResource.Cpu -> percent(s.cpuPercent) to "${state.host.cores}C / ${state.host.threads}T · ${temperature(s.temperatureC)}"
+        MonitorResource.Ram -> percent(percentOf(s.memoryUsedBytes, state.host.ramBytes)) to "${formatBytes(s.memoryUsedBytes)} / ${formatBytes(state.host.ramBytes)}"
+        MonitorResource.Network -> "↓ ${rate(s.network[nicId]?.readBytesPerSecond)}" to "↑ ${rate(s.network[nicId]?.writeBytesPerSecond)} · $nicId"
+        MonitorResource.Swap -> percent(percentOf(s.swapUsedBytes, state.host.swapBytes)) to "${formatBytes(s.swapUsedBytes)} / ${formatBytes(state.host.swapBytes)}"
+        MonitorResource.Temperature -> temperature(s.temperatureC) to if (isCriticalTemperature(s.temperatureC)) "Critical temperature" else "CPU package"
+    }
+    Tile(modifier, onClick) {
+        MetricLabel(resource.title)
+        val critical = resource == MonitorResource.Temperature && isCriticalTemperature(s.temperatureC)
+        MotionValue(value, animate = !critical && value != "Unavailable", enter = true) { reading ->
+            Text(
+                reading, style = if (resource == MonitorResource.Network) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = if (critical) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+            )
+        }
+        TelemetryChart(lines, bounds.first, bounds.second, "${resource.title}, last 15 minutes. Current $value.",
+            Modifier.fillMaxWidth().height(24.dp), windowKey = if (resource == MonitorResource.Network) nicId else resource)
+        if (critical) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                DashIcon(DashGlyph.Alert, MaterialTheme.colorScheme.error, Modifier.size(14.dp))
+                Text(label, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        } else if (resource == MonitorResource.Network) {
+            MotionValue(label, animate = !label.contains("Unavailable")) { MetricLabel(it) }
+        } else MetricLabel(label)
+    }
+}
+@Composable private fun StorageTile(space: Space, spaces: List<Space>, modifier: Modifier, onSelection: (String) -> Unit, onOpen: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val haptic = rememberNexoraHaptics()
+    val select: (String) -> Unit = { id ->
+        if (id != space.id) {
+            onSelection(id)
+            haptic(HapticFeedbackType.SegmentTick)
+        }
+    }
+    ShadedCard(modifier = modifier, shape = NexoraShape.Small) {
+        Column(Modifier.padding(horizontal = 11.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            MotionValue(if (space.id.startsWith("array-")) "Storage · RAID" else "Storage", duration = NexoraMotion.Smooth) { MetricLabel(it) }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    Modifier.size(44.dp).motionPress(interaction, enabled = spaces.size > 1)
+                        .clickable(interactionSource = interaction, indication = ripple(), enabled = spaces.size > 1,
+                            role = Role.Button, onClickLabel = "Next storage item") {
+                        val index = spaces.indexOfFirst { it.id == space.id }
+                        select(spaces[(index + 1) % spaces.size].id)
+                    }, contentAlignment = Alignment.Center,
+                ) {
+                    SpaceDonut(space, Modifier.size(32.dp))
+                }
+                MotionValue(if (space.usedComplete) percent(percentOf(space.used, space.total)) else "—", duration = NexoraMotion.Smooth) {
+                    Text(it, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                StorageSelector(spaces, space, select, Modifier.weight(1f))
+                MotionIconButton(onClick = onOpen) {
+                    Icon(painterResource(R.drawable.ic_storage_details), "Storage details", Modifier.size(20.dp))
+                }
+            }
+            val capacity = if (space.total <= 0L) null else if (space.used == null) "${bytes(space.total)} capacity"
+                else "${bytes(space.used)} / ${bytes(space.total)}"
+            MotionValue(space.detail to capacity, duration = NexoraMotion.Smooth) { (detail, reading) ->
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    MetricLabel(detail)
+                    if (reading != null) MetricLabel(reading)
+                }
+            }
+        }
+    }
+}
+@Composable private fun Tile(modifier: Modifier, onClick: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    ShadedCard(onClick = onClick, modifier = modifier, shape = NexoraShape.Small) {
+        Column(Modifier.padding(horizontal = 11.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
+    }
+}
+@Composable private fun AlertRow(title: String, detail: String, glyph: DashGlyph, tint: Color, click: () -> Unit) {
+    ShadedCard(onClick = click, shape = NexoraShape.Small) {
+        Row(Modifier.fillMaxWidth().padding(11.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            DashIcon(glyph, tint, Modifier.size(22.dp)); Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.labelLarge); MetricLabel(detail)
+            }; DashIcon(DashGlyph.Arrow, tint, Modifier.size(15.dp))
+        }
+    }
+}
