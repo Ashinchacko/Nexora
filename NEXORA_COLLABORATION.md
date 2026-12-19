@@ -24,7 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto | Read-only disk RAID and IO monitoring (2026-12-19 14:35:45 UTC) | server/, android/app/src/ and deploy/ including descendants, install.sh, docs/backend-api.md, README.md, android/README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/storage-monitoring | In progress, transferred at owner request after Codex/ship stopped | 2026-12-19 14:35:45 UTC |
+| Codex/ship | Read-only disk RAID and IO monitoring (2026-12-19 20:34:46 UTC) | server/, android/app/src/ including descendants, docs/backend-api.md, README.md, android/README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/storage-monitoring | Owner reassigned completion and master publication from Rinto to ship, owner notifying Rinto | 2026-12-19 20:34:46 UTC |
 
 ## Handle conflicts
 
