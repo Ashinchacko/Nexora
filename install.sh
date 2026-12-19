@@ -62,9 +62,43 @@ arch_linux() {
 
 verify_dependencies() {
     local tool
-    for tool in curl jq; do
+    for tool in curl jq flock; do
         if ! command -v "$tool" >/dev/null; then
             error "$tool is required. Install the missing package with pacman and rerun."
+            return 1
+        fi
+    done
+}
+
+verify_tls_dependencies() {
+    local tool
+    local -a missing=()
+    for tool in openssl qrencode; do
+        if ! command -v "$tool" >/dev/null; then
+            missing+=("$tool")
+        fi
+    done
+    if (("${#missing[@]}" == 0)); then
+        return 0
+    fi
+    if ! command -v pacman >/dev/null; then
+        error "Required packages are missing: ${missing[*]}. Install them and rerun."
+        return 1
+    fi
+
+    printf 'Required Arch packages: %s\n' "${missing[*]}"
+    if ! confirm 'Install these packages with pacman -S --needed?'; then
+        error 'OpenSSL and qrencode are required to continue.'
+        return 1
+    fi
+    if ! as_root pacman -S --needed "${missing[@]}" <&3; then
+        error 'Could not install the required packages. Check pacman and the current Arch package state.'
+        return 1
+    fi
+    hash -r
+    for tool in "${missing[@]}"; do
+        if ! command -v "$tool" >/dev/null; then
+            error "$tool is unavailable after installation."
             return 1
         fi
     done
@@ -505,11 +539,235 @@ show_summary() {
     fi
 }
 
+# This worker runs as root with fixed production paths. Tests supply owned
+# temporary directories. Its stdout contains only public certificate metadata.
+prepare_tls_material() (
+    set -euo pipefail
+    umask 077
+    export LC_ALL=C
+    local ip=$1 fqdn=$2 tls_dir=$3 pki_dir=$4
+    local ca_cert="$tls_dir/ca.crt" ca_key="$pki_dir/ca.key" serial="$pki_dir/ca.srl"
+    local leaf_cert="$tls_dir/server.crt" leaf_key="$tls_dir/server.key"
+    local tls_stage='' pki_stage='' ca_state=Reused new_leaf=no new_key=no
+    local path mode group lock_fd dates_ca dates_leaf fingerprint san common_name
+
+    tls_fail() {
+        printf 'Error: %s\n' "$1" >&2
+        exit 1
+    }
+
+    key_matches_cert() {
+        local certificate_public key_public
+        certificate_public=$(openssl x509 -in "$1" -noout -pubkey) &&
+            key_public=$(openssl pkey -in "$2" -passin pass: -pubout) &&
+            [[ -n $certificate_public && $certificate_public == "$key_public" ]]
+    }
+
+    group=$(id -g) || tls_fail 'Could not determine TLS file ownership.'
+    for path in "${tls_dir%/*}" "$tls_dir" "${pki_dir%/*}" "$pki_dir"; do
+        if [[ ! -e $path && ! -L $path ]]; then
+            mkdir -m 0700 -- "$path" || tls_fail "Could not create $path."
+        fi
+        [[ ! -L $path && -d $path && $(stat -c '%u:%g' -- "$path") == "$EUID:$group" ]] ||
+            tls_fail "Unexpected directory or ownership at $path."
+        mode=$(stat -c '%a' -- "$path") || tls_fail "Could not read permissions at $path."
+        (( (8#$mode & 022) == 0 )) || tls_fail "Group or other users can write to $path."
+    done
+
+    exec {lock_fd}< "$pki_dir" || tls_fail 'Could not open the PKI directory lock.'
+    flock -n "$lock_fd" || tls_fail 'Another Nexora certificate setup is in progress.'
+
+    for path in "$ca_cert" "$ca_key" "$serial" "$leaf_cert" "$leaf_key"; do
+        [[ -e $path || -L $path ]] || continue
+        [[ ! -L $path && -f $path && $(stat -c '%u:%g' -- "$path") == "$EUID:$group" ]] ||
+            tls_fail "Unexpected file or ownership at $path."
+        mode=$(stat -c '%a' -- "$path") || tls_fail "Could not read permissions at $path."
+        (( (8#$mode & 022) == 0 )) || tls_fail "Group or other users can write to $path."
+        case "$path" in
+            *.key) [[ $mode == 600 ]] || tls_fail "Private key $path must have mode 600." ;;
+        esac
+    done
+
+    trap '[[ -z $tls_stage ]] || rm -rf -- "$tls_stage"; [[ -z $pki_stage ]] || rm -rf -- "$pki_stage"' EXIT
+    trap 'exit 1' HUP INT TERM
+
+    if [[ ! -e $ca_cert && ! -e $ca_key ]]; then
+        [[ ! -e $leaf_cert && ! -e $leaf_key && ! -e $serial ]] ||
+            tls_fail 'The existing TLS files have no CA pair. Restore the original CA certificate and key.'
+        pki_stage=$(mktemp -d "$pki_dir/.nexora-pki.XXXXXXXX") ||
+            tls_fail 'Could not stage the local CA.'
+        ca_key="$pki_stage/ca.key"
+        ca_cert="$pki_stage/ca.crt"
+        openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$ca_key" ||
+            tls_fail 'Could not generate the local CA key.'
+        openssl req -new -x509 -key "$ca_key" -sha256 -days 1825 -out "$ca_cert" \
+            -subj '/CN=Nexora Local CA' \
+            -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+            -addext 'keyUsage=critical,keyCertSign,cRLSign' ||
+            tls_fail 'Could not generate the local CA certificate.'
+        ca_state=Generated
+    fi
+
+    [[ -f $ca_cert && -f $ca_key ]] ||
+        tls_fail 'The local CA is incomplete. Restore the original certificate and key.'
+    [[ $(grep -c '^-----BEGIN CERTIFICATE-----$' "$ca_cert") == 1 ]] ||
+        tls_fail 'The local CA file must contain a single PEM certificate.'
+    san=$(openssl x509 -in "$ca_cert" -noout -ext basicConstraints) ||
+        tls_fail 'Could not read the local CA certificate.'
+    if [[ $san != *CA:TRUE* ]] || ! key_matches_cert "$ca_cert" "$ca_key" ||
+        ! openssl verify -no-CApath -no-CAstore -check_ss_sig -CAfile "$ca_cert" "$ca_cert" >/dev/null; then
+        tls_fail 'The local CA certificate or signing key failed validation. Restore the original CA files.'
+    fi
+
+    if [[ ! -e $leaf_cert ]]; then
+        tls_stage=$(mktemp -d "$tls_dir/.nexora-tls.XXXXXXXX") ||
+            tls_fail 'Could not stage the server certificate.'
+        if [[ -z $pki_stage ]]; then
+            pki_stage=$(mktemp -d "$pki_dir/.nexora-pki.XXXXXXXX") ||
+                tls_fail 'Could not stage the CA serial.'
+        fi
+        if [[ -e $serial ]]; then
+            cp -- "$serial" "$pki_stage/ca.srl" || tls_fail 'Could not stage the CA serial.'
+        fi
+        if [[ ! -e $leaf_key ]]; then
+            leaf_key="$tls_stage/server.key"
+            openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$leaf_key" ||
+                tls_fail 'Could not generate the server key.'
+            new_key=yes
+        fi
+        # OpenSSL limits CN to 64 characters. The complete DNS identity stays in the SAN.
+        common_name=$ip
+        if [[ -n $fqdn ]] && ((${#fqdn} <= 64)); then
+            common_name=$fqdn
+        fi
+        openssl req -new -key "$leaf_key" -passin pass: -out "$pki_stage/server.csr" \
+            -subj "/CN=$common_name" || tls_fail 'Could not generate the server certificate request.'
+        san="IP:$ip"
+        if [[ -n $fqdn ]]; then
+            san+=",DNS:$fqdn"
+        fi
+        printf '%s\n' \
+            'basicConstraints=critical,CA:FALSE' \
+            'keyUsage=critical,digitalSignature' \
+            'extendedKeyUsage=serverAuth' \
+            "subjectAltName=$san" \
+            'subjectKeyIdentifier=hash' \
+            'authorityKeyIdentifier=keyid,issuer' > "$pki_stage/server.ext" ||
+            tls_fail 'Could not stage the server extensions.'
+        leaf_cert="$tls_stage/server.crt"
+        openssl x509 -req -in "$pki_stage/server.csr" -CA "$ca_cert" -CAkey "$ca_key" -passin pass: \
+            -CAserial "$pki_stage/ca.srl" -CAcreateserial -out "$leaf_cert" -days 90 \
+            -sha256 -extfile "$pki_stage/server.ext" || tls_fail 'Could not sign the server certificate.'
+        new_leaf=yes
+    fi
+
+    [[ -f $leaf_key ]] || tls_fail 'The server certificate has no matching key. Restore the original server key.'
+    if ! key_matches_cert "$leaf_cert" "$leaf_key" ||
+        ! openssl verify -no-CApath -no-CAstore -CAfile "$ca_cert" -purpose sslserver \
+            -verify_ip "$ip" "$leaf_cert" >/dev/null; then
+        tls_fail 'The server certificate failed key, chain, validity, purpose, or IP verification.'
+    fi
+    if [[ -n $fqdn ]]; then
+        san=$(openssl x509 -in "$leaf_cert" -noout -ext subjectAltName) ||
+            tls_fail 'Could not read the server certificate SAN.'
+        # Require a DNS SAN even when OpenSSL could match the common name.
+        if ! grep -Eiq "(^|,)[[:blank:]]*DNS:${fqdn//./\\.}([[:blank:]]*,|[[:blank:]]*$)" <<< "$san" ||
+            ! openssl verify -no-CApath -no-CAstore -CAfile "$ca_cert" -purpose sslserver \
+                -verify_hostname "$fqdn" "$leaf_cert" >/dev/null; then
+            tls_fail 'The server certificate failed FQDN verification.'
+        fi
+    fi
+
+    dates_ca=$(openssl x509 -in "$ca_cert" -noout -dates) || tls_fail 'Could not read the CA expiration.'
+    dates_leaf=$(openssl x509 -in "$leaf_cert" -noout -dates) ||
+        tls_fail 'Could not read the server certificate expiration.'
+    fingerprint=$(openssl x509 -in "$ca_cert" -noout -fingerprint -sha256) ||
+        tls_fail 'Could not read the local CA fingerprint.'
+    fingerprint=${fingerprint#*=}
+    fingerprint=${fingerprint//:/}
+    fingerprint=${fingerprint^^}
+    [[ $fingerprint =~ ^[0-9A-F]{64}$ ]] || tls_fail 'Unexpected SHA-256 CA fingerprint format.'
+    [[ $dates_ca == *notAfter=* && $dates_leaf == *notAfter=* ]] ||
+        tls_fail 'Certificate expiration dates are unavailable.'
+
+    # Publish only validated material, with each rename on its destination filesystem.
+    if [[ $ca_state == Generated ]]; then
+        if ! install -m 644 -- "$ca_cert" "$tls_stage/ca.crt" ||
+            ! chmod 600 -- "$ca_key" || ! mv -T -- "$ca_key" "$pki_dir/ca.key" ||
+            ! mv -T -- "$tls_stage/ca.crt" "$tls_dir/ca.crt"; then
+            tls_fail 'Could not publish the local CA.'
+        fi
+    fi
+    if [[ $new_leaf == yes ]]; then
+        if ! chmod 600 -- "$pki_stage/ca.srl" || ! mv -T -- "$pki_stage/ca.srl" "$serial"; then
+            tls_fail 'Could not publish the CA serial.'
+        fi
+        if [[ $new_key == yes ]] &&
+            { ! chmod 600 -- "$leaf_key" || ! mv -T -- "$leaf_key" "$tls_dir/server.key"; }; then
+            tls_fail 'Could not publish the server key.'
+        fi
+        if ! chmod 644 -- "$leaf_cert" || ! mv -T -- "$leaf_cert" "$tls_dir/server.crt"; then
+            tls_fail 'Could not publish the server certificate.'
+        fi
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$ca_state" "${dates_ca##*notAfter=}" "${dates_leaf##*notAfter=}" "$fingerprint"
+)
+
+show_pairing() {
+    local ip=$1 fingerprint=$2 address payload format qr
+    address="https://$ip:8443"
+    printf 'Server HTTPS address: %s\nCA fingerprint: SHA256:%s\n' "$address" "$fingerprint"
+    printf 'Certificates and pairing information are ready. The HTTPS backend and Android pairing are future stages.\n'
+    printf -v payload '{"version":1,"address":"%s","ca_fingerprint":"SHA256:%s"}' "$address" "$fingerprint"
+    format=ANSIUTF8
+    if [[ ${NEXORA_QR_FORMAT:-} == UTF8 || ${TERM:-} == dumb || -n ${NO_COLOR:-} ]]; then
+        format=UTF8
+    fi
+    if ! qr=$(printf '%s' "$payload" | qrencode -t "$format" -m 4) || [[ -z $qr ]]; then
+        if [[ $format == UTF8 ]] || ! qr=$(printf '%s' "$payload" | qrencode -t UTF8 -m 4) || [[ -z $qr ]]; then
+            error 'Could not render the pairing QR. The address and fingerprint above are available for manual pairing.'
+            return 1
+        fi
+    fi
+    printf '\n%s\n' "$qr"
+}
+
+setup_tls() {
+    local ip fqdn label writer metadata ca_state ca_expiry server_expiry fingerprint
+    ip=$(jq -er '.ip | select(split(".") | length == 4 and
+        all(.[]; test("^[0-9]{1,3}$") and (tonumber <= 255)))' <<< "$nb_status") ||
+        { error 'NetBird did not report a valid IPv4 address for TLS.'; return 1; }
+    fqdn=$(jq -er '.fqdn' <<< "$nb_status") || return 1
+    if [[ -n $fqdn ]]; then
+        fqdn=${fqdn%.}
+        label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+        if ((${#fqdn} > 253)) || [[ ! $fqdn =~ ^($label\.)+$label$ ]]; then
+            error 'NetBird reported an invalid FQDN for TLS.'
+            return 1
+        fi
+    fi
+
+    heading 'TLS and pairing'
+    writer=$(declare -f prepare_tls_material) || return 1
+    writer+=$'\nprepare_tls_material "$@"'
+    metadata=$(as_root bash -c "$writer" nexora-tls "$ip" "$fqdn" /etc/nexora/tls /var/lib/nexora/pki) ||
+        return 1
+    if ! IFS=$'\t' read -r ca_state ca_expiry server_expiry fingerprint <<< "$metadata" ||
+        [[ ( $ca_state != Generated && $ca_state != Reused ) || -z $ca_expiry ||
+           -z $server_expiry || ! $fingerprint =~ ^[0-9A-F]{64}$ ]]; then
+        error 'Could not read verified certificate metadata.'
+        return 1
+    fi
+    printf 'Local CA: %s\nCA expiration: %s\nServer certificate: server.crt: OK\nServer expiration: %s\n' \
+        "$ca_state" "$ca_expiry" "$server_expiry"
+    show_pairing "$ip" "$fingerprint"
+}
+
 main() {
     local result=0
     case "${1:-}" in
         -h|--help)
-            printf 'Usage: bash install.sh\nInteractive stage 1 setup for Arch Linux. Set NEXORA_SSH_DOC_URL to supply the SSH guide link.\n'
+            printf 'Usage: bash install.sh\nInteractive server setup for Arch Linux. Set NEXORA_SSH_DOC_URL for the SSH guide or NEXORA_QR_FORMAT=UTF8 for a plain terminal QR.\n'
             return 0
             ;;
         '') ;;
@@ -521,8 +779,8 @@ main() {
         return 1
     fi
     heading 'NEXORA'
-    printf '%s\n' 'Server setup · Stage 1' \
-        'Nexora is a home server manager. This wizard verifies Arch Linux, connects NetBird, and offers optional Cloud API and server session setup.' \
+    printf '%s\n' 'Server setup' \
+        'Nexora is a home server manager. This wizard connects NetBird and prepares local TLS and pairing information.' \
         "Run this over SSH from a PC on the server's local network so you can open the NetBird sign-in link in its browser." \
         'A local terminal also works. SSH settings stay under your control.' \
         "Nexora SSH guide: ${NEXORA_SSH_DOC_URL:-[link pending]}"
@@ -534,6 +792,7 @@ main() {
     clear_netbird_overrides
     heading 'System verification'
     verify_system || return 1
+    verify_tls_dependencies || return 1
     umask 077
     work_dir=$(mktemp -d /tmp/nexora-install.XXXXXXXX) || return 1
     trap cleanup EXIT
@@ -546,9 +805,12 @@ main() {
     authenticate_netbird || return 1
     configure_management || result=1
     if ! read_status || ! is_connected; then
-        error 'The final NetBird connection could not be verified.' || result=1
+        show_summary
+        error 'The final NetBird connection could not be verified.'
+        return 1
     fi
     show_summary
+    setup_tls || return 1
     return "$result"
 }
 
