@@ -44,7 +44,7 @@ internal fun HomeScreen(snapshot: Snapshot, name: String, onServices: () -> Unit
             MotionOutlinedButton(onClick = onServices, modifier = Modifier.fillMaxWidth()) { Text("Inspect failed services ($failed)") }
             SummaryRow(R.drawable.ic_storage, "Mounted filesystems", "${snapshot.filesystems.size} mounts · ${snapshot.filesystems.count { it.availableBytes == null }} free-space readings unavailable")
             MotionOutlinedButton(onClick = onStorage, modifier = Modifier.fillMaxWidth()) { Text("Inspect mount capacities") }
-            SummaryRow(R.drawable.ic_attention, "Updates · demo notice", "${snapshot.updates.available ?: "Unavailable"} available · ${snapshot.updates.security ?: "Unavailable"} security. Update actions are not supported in this offline demo.", attention = (snapshot.updates.security ?: 0) > 0)
+            SummaryRow(R.drawable.ic_attention, "Updates · preview notice", "${snapshot.updates.available ?: "Unavailable"} available · ${snapshot.updates.security ?: "Unavailable"} security. This preview shows sample update counts.", attention = (snapshot.updates.security ?: 0) > 0)
         }
     }
 }

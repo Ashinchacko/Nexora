@@ -13,7 +13,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import io.nexora.mock.NexoraLinks
 import io.nexora.mock.R
-import io.nexora.mock.auth.MockAuthRepository
+import io.nexora.mock.auth.PairedAuthRepository
 import java.security.MessageDigest
 
 internal enum class NexoraNotificationChannel(val id: String, val label: String, val description: String, val importance: Int) {
@@ -42,7 +42,7 @@ internal fun ServerEvent.notificationChannel(): NexoraNotificationChannel {
 
 class NotificationDispatcher(context: Context) : NotificationPublisher {
     private val app = context.applicationContext
-    private val auth = MockAuthRepository.forContext(app)
+    private val auth = PairedAuthRepository.forContext(app)
     private val platform = requireNotNull(app.getSystemService(NotificationManager::class.java))
     private val manager = NotificationManagerCompat.from(app)
 

@@ -14,7 +14,9 @@ The terminal QR payload has three fields.
 }
 ```
 
-Obtain the QR or manual values directly from the server owner's terminal. The server presents its leaf and public CA in the TLS handshake. Android compares the SHA-256 hash of the CA's DER encoding to the QR fingerprint, checks CA validity, uses that CA as the trust anchor for platform chain validation, and checks the paired IPv4 SAN. HTTPS hostname verification remains enabled. Pairing sends only a health request. Each API connection reuses the same CA fingerprint and IP validation. Removing a pairing or explicitly verifying new pairing details is required to change the trusted CA.
+Obtain the QR or manual values directly from the server owner's terminal. The server presents its leaf and public CA in the TLS handshake. Android compares the SHA-256 hash of the CA's DER encoding to the QR fingerprint, checks CA validity, uses that CA as the trust anchor for platform chain validation, and checks the paired IPv4 SAN. HTTPS hostname verification remains enabled. Pairing checks health and then retrieves the public CA over the verified HTTPS connection. Android saves the CA only after checking its fingerprint. Each later API connection checks the stored CA and the paired IP. A changed CA requires explicit pairing.
+
+At startup Android verifies health before validating a remembered token through `/api/v1/auth/me`. A successful login uses `/api/v1/server` to retrieve the verified name and platform. The dashboard stays locked while connectivity or trust verification is pending. Active sessions are revalidated in the foreground and logout revokes the current session when the server is reachable.
 
 A CLI client can use the CA certificate from the server owner's terminal with curl.
 

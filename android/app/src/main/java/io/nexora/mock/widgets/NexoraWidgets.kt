@@ -40,7 +40,7 @@ import androidx.glance.layout.width
 import io.nexora.mock.NexoraLinks
 import io.nexora.mock.R
 import io.nexora.mock.auth.AuthState
-import io.nexora.mock.auth.MockAuthRepository
+import io.nexora.mock.auth.PairedAuthRepository
 
 internal object ServerStatusWidget : NexoraWidget(WidgetKind.ServerStatus)
 internal object ResourceUsageWidget : NexoraWidget(WidgetKind.ResourceUsage)
@@ -117,8 +117,8 @@ internal abstract class NexoraWidget(private val kind: WidgetKind) : GlanceAppWi
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
         val store = WidgetStore(context)
-        val auth = MockAuthRepository.forContext(context)
-        val access = auth.refresh()
+        val auth = PairedAuthRepository.forContext(context)
+        val access = auth.state.value
         if (access is AuthState.SignedIn) {
             WidgetRefresh.scheduleAccessExpiry(context, access.session.expiresAt)
             WidgetRefresh.initialSnapshot(context)

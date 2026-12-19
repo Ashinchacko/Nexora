@@ -47,7 +47,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import io.nexora.mock.NexoraLinks
 import io.nexora.mock.R
 import io.nexora.mock.auth.AuthState
-import io.nexora.mock.auth.MockAuthRepository
+import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.design.NexoraTheme
 import io.nexora.mock.design.ProvideNexoraMotion
 import io.nexora.mock.design.MotionTextButton
@@ -62,7 +62,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class WidgetConfigurationActivity : ComponentActivity() {
-    private val auth by lazy { MockAuthRepository.forContext(applicationContext) }
+    private val auth by lazy { PairedAuthRepository.forContext(applicationContext) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -106,14 +106,15 @@ class WidgetConfigurationActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                auth.beginChecking()
                 auth.refresh()
                 auth.state.collectLatest { access ->
                     if (access is AuthState.SignedIn) {
                         WidgetRefresh.scheduleAccessExpiry(applicationContext, access.session.expiresAt)
                         while (auth.hasCurrentAccess()) {
-                            delay((access.session.expiresAt - System.currentTimeMillis()).coerceIn(1, 5_000))
+                            delay((access.session.expiresAt - System.currentTimeMillis()).coerceIn(100L, 10_000L))
+                            auth.refresh()
                         }
-                        auth.refresh()
                     } else {
                         WidgetRefresh.accessChanged(applicationContext)
                     }
@@ -155,7 +156,7 @@ class WidgetConfigurationActivity : ComponentActivity() {
                     saving = true
                     savingFailed = false
                     lifecycleScope.launch {
-                        val saved = withContext(Dispatchers.IO) { auth.hasAccess() && store.saveConfig(id, config) }
+                        val saved = withContext(Dispatchers.IO) { auth.hasCurrentAccess() && store.saveConfig(id, config) }
                         if (saved && auth.hasCurrentAccess()) {
                             WidgetRefresh.configurationChanged(applicationContext, id)
                             if (auth.hasCurrentAccess()) {

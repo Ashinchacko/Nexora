@@ -1,7 +1,7 @@
 package io.nexora.mock.widgets
 
 import android.content.Context
-import io.nexora.mock.auth.MockAuthRepository
+import io.nexora.mock.auth.PairedAuthRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -10,7 +10,7 @@ import org.json.JSONObject
 
 internal class WidgetStore(context: Context) {
     private val preferences = context.getSharedPreferences("nexora_widgets", Context.MODE_PRIVATE)
-    private val auth = MockAuthRepository.forContext(context)
+    private val auth = PairedAuthRepository.forContext(context)
 
     fun readSnapshot(): WidgetSnapshot? {
         if (!auth.hasCurrentAccess()) return null

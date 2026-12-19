@@ -1,6 +1,5 @@
 package io.nexora.mock.auth.ui
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.fadeIn
@@ -38,7 +37,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -84,8 +82,6 @@ import io.nexora.mock.design.shadedSurface
 import io.nexora.mock.home.DashGlyph
 import io.nexora.mock.home.DashIcon
 
-internal data class DemoSignInAccount(val username: String, val password: String)
-
 @Composable
 internal fun SignInScreen(
     serverName: String,
@@ -95,22 +91,16 @@ internal fun SignInScreen(
     initialRemember: Boolean,
     error: String?,
     busy: Boolean,
-    demoAccounts: List<DemoSignInAccount>,
     onSignIn: (String, String, Boolean) -> Unit,
-    onConfigureServer: (String, String) -> String?,
     showBrand: Boolean = true,
-    demoServerAvailable: Boolean = true,
-    onDemoServerAvailableChange: (Boolean) -> Unit = {},
-    onPairServer: (() -> Unit)? = null,
-    paired: Boolean = false,
+    onChangeServer: () -> Unit,
+    onForgetServer: () -> Unit,
 ) {
     var username by rememberSaveable(initialUsername) { mutableStateOf(initialUsername) }
     var password by remember { mutableStateOf("") }
     var remembered by rememberSaveable(initialRemember) { mutableStateOf(initialRemember) }
     var serverMenu by remember { mutableStateOf(false) }
-    var configure by rememberSaveable { mutableStateOf(false) }
     var recovery by rememberSaveable { mutableStateOf(false) }
-    var showDemoAccounts by rememberSaveable { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     val canSubmit = !busy && username.isNotBlank() && password.isNotEmpty()
     val submit = {
@@ -122,10 +112,6 @@ internal fun SignInScreen(
         }
     }
     NexoraTheme {
-        if (configure) {
-            ConfigureServerScreen(serverName, serverAddress, onConfigureServer) { configure = false }
-            return@NexoraTheme
-        }
         val scheme = MaterialTheme.colorScheme
         Box(Modifier.fillMaxSize().background(scheme.background)) {
             AuthBackdrop(Modifier.fillMaxSize())
@@ -179,13 +165,13 @@ internal fun SignInScreen(
                         }
                         DropdownMenu(expanded = serverMenu, onDismissRequest = { serverMenu = false },
                             containerColor = scheme.surfaceContainerHigh) {
-                            if (!paired) DropdownMenuItem(
-                                text = { Text("Configure server") },
-                                onClick = { serverMenu = false; configure = true },
+                            DropdownMenuItem(
+                                text = { Text("Change server") },
+                                onClick = { serverMenu = false; onChangeServer() },
                             )
-                            if (paired && onPairServer != null) DropdownMenuItem(
-                                text = { Text("Manage pairing") },
-                                onClick = { serverMenu = false; onPairServer() },
+                            DropdownMenuItem(
+                                text = { Text("Forget server") },
+                                onClick = { serverMenu = false; onForgetServer() },
                             )
                         }
                     }
@@ -244,12 +230,6 @@ internal fun SignInScreen(
                     MotionTextButton(onClick = { recovery = true }, enabled = !busy) {
                         Text("Forgot password?", color = scheme.onSurfaceVariant)
                     }
-                    if (demoAccounts.isNotEmpty()) {
-                        MotionTextButton(onClick = { showDemoAccounts = true }, enabled = !busy) { Text("Demo accounts") }
-                    }
-                    if (!paired && onPairServer != null) {
-                        MotionTextButton(onClick = onPairServer, enabled = !busy) { Text("Pair a Nexora server") }
-                    }
                 }
             }
         }
@@ -258,91 +238,9 @@ internal fun SignInScreen(
             NexoraDialog(
                 onDismissRequest = { recovery = false },
                 title = { Text("Forgot password?") },
-                text = { Text(if (paired) "Contact the server owner for local administrator recovery."
-                    else "Ask another administrator to reset your password, or follow your server’s secure recovery procedure.") },
+                text = { Text("Contact the server owner for local administrator recovery.") },
                 confirmButton = { MotionTextButton(onClick = { recovery = false }) { Text("Done") } },
             )
-        }
-        if (showDemoAccounts && demoAccounts.isNotEmpty()) {
-            NexoraDialog(
-                onDismissRequest = { showDemoAccounts = false },
-                title = { Text("Demo accounts") },
-                text = {
-                    Column(Modifier.verticalScroll(rememberScrollState())) {
-                        demoAccounts.forEach { account ->
-                            MotionTextButton(onClick = {
-                                username = account.username
-                                password = account.password
-                                showDemoAccounts = false
-                            }) { Text("Use " + account.username) }
-                        }
-                        Row(
-                            Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                .toggleable(
-                                    value = demoServerAvailable, role = Role.Switch,
-                                    onValueChange = onDemoServerAvailableChange,
-                                ),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("Demo server available", Modifier.weight(1f))
-                            Switch(checked = demoServerAvailable, onCheckedChange = null)
-                        }
-                        if (!demoServerAvailable) {
-                            Text(
-                                "The demo server is unavailable.",
-                                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                    }
-                },
-                confirmButton = { MotionTextButton(onClick = { showDemoAccounts = false }) { Text("Done") } },
-            )
-        }
-    }
-}
-
-@Composable
-private fun ConfigureServerScreen(
-    currentName: String,
-    currentAddress: String,
-    onSave: (String, String) -> String?,
-    onBack: () -> Unit,
-) {
-    var name by rememberSaveable { mutableStateOf(currentName) }
-    var address by rememberSaveable { mutableStateOf(currentAddress) }
-    var error by rememberSaveable { mutableStateOf<String?>(null) }
-    val valid = name.isNotBlank() && address.isNotBlank()
-    val submit = {
-        if (valid) {
-            val failure = onSave(name, address)
-            if (failure == null) onBack() else error = failure
-        }
-    }
-    BackHandler(onBack = onBack)
-    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        AuthBackdrop(Modifier.fillMaxSize())
-        Column(
-            Modifier.align(Alignment.TopCenter).widthIn(max = 460.dp).fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.safeDrawing).imePadding()
-                .verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                MotionIconButton(onClick = onBack, modifier = Modifier.semantics { contentDescription = "Back" }) {
-                    DashIcon(DashGlyph.Arrow, MaterialTheme.colorScheme.onSurface, Modifier.size(22.dp).rotate(180f))
-                }
-                Text("Configure server", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
-            }
-            Text("Edit the name and address for this offline demo profile.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            SignInField(name, { name = it; error = null }, "Server name",
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next))
-            SignInField(address, { address = it; error = null }, "Server address",
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { submit() }))
-            FieldError(error)
-            PrimaryButton(submit, Modifier.fillMaxWidth(), enabled = valid, shape = NexoraShape.Small) { Text("Save server") }
         }
     }
 }

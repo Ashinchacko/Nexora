@@ -120,8 +120,8 @@ object StoreProjection {
                 else -> "Local app"
             },
             catalog?.description ?: when (app.localMetadata?.type) {
-                io.nexora.mock.apps.data.LocalAppType.ArchPackage -> "An Arch package reference saved in Demo Mode. Nothing is extracted, installed, or run."
-                else -> "A local app reference saved in Demo Mode. No package is installed."
+                io.nexora.mock.apps.data.LocalAppType.ArchPackage -> "An Arch package reference saved for preview. Nothing is extracted, installed, or run."
+                else -> "A local app reference saved for preview. No package is installed."
             },
             catalog?.category ?: AppCategory.Utilities, app.iconKey ?: catalog?.iconKey.orEmpty(),
             catalog?.website.orEmpty(), catalog?.license.orEmpty(), app.kind,

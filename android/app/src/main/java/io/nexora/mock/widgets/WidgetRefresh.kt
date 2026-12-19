@@ -15,18 +15,16 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import io.nexora.mock.DashboardViewModel
-import io.nexora.mock.DemoProfileStore
 import io.nexora.mock.ProfileStorage
 import io.nexora.mock.R
-import io.nexora.mock.ServerProfile
 import io.nexora.mock.apps.data.PreferencesAppsStore
 import io.nexora.mock.auth.AuthState
-import io.nexora.mock.auth.MockAuthRepository
+import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.demo.InMemoryDemoRepository
 import io.nexora.mock.files.data.PreferencesFilesStore
 import io.nexora.mock.notifications.data.NotificationDispatcher
 import io.nexora.mock.raid.data.PreferencesRaidStore
-import io.nexora.mock.settings.DisplayPreferenceStore
+import io.nexora.mock.previewPreferences
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -42,15 +40,15 @@ internal object WidgetRefresh {
     private val seedLock = Mutex()
 
     suspend fun initialSnapshot(context: Context): WidgetSnapshot? = withContext(Dispatchers.IO) {
-        val auth = MockAuthRepository.forContext(context)
-        if (!auth.hasAccess()) return@withContext null
+        val auth = PairedAuthRepository.forContext(context)
+        if (!auth.hasCurrentAccess()) return@withContext null
         val store = WidgetStore(context)
         store.readSnapshot()?.let { return@withContext it }
         seedLock.withLock {
             store.readSnapshot()?.let { return@withLock it }
-            val profile = DemoProfileStore(context.getSharedPreferences("demo_server", Context.MODE_PRIVATE)).read()
-            val id = profile?.id ?: ServerProfile.DEMO_ID
-            val nic = DisplayPreferenceStore(context.getSharedPreferences("demo_ui_preferences", Context.MODE_PRIVATE)).read(id).nicId
+            val (profiles, display, defaultId) = previewPreferences(context)
+            val id = profiles.read()?.id ?: defaultId
+            val nic = display.read(id).nicId
             val storage = ProfileStorage(id, PreferencesRaidStore(context), PreferencesFilesStore(context),
                 development = false, appsStore = PreferencesAppsStore(context))
             val snapshot = projectWidgetSnapshot(InMemoryDemoRepository().state.value,
@@ -60,7 +58,7 @@ internal object WidgetRefresh {
     }
 
     fun widgetsChanged(context: Context) {
-        val auth = MockAuthRepository.forContext(context)
+        val auth = PairedAuthRepository.forContext(context)
         val android = AppWidgetManager.getInstance(context)
         val store = WidgetStore(context)
         val work = WorkManager.getInstance(context)
@@ -82,8 +80,8 @@ internal object WidgetRefresh {
         .flatMap { android.getAppWidgetIds(it.provider).asList() }
 
     suspend fun accessChanged(context: Context) = withContext(Dispatchers.IO) {
-        val auth = MockAuthRepository.forContext(context)
-        val state = auth.refresh()
+        val auth = PairedAuthRepository.forContext(context)
+        val state = auth.state.value
         if (state is AuthState.SignedIn && auth.hasCurrentAccess()) {
             scheduleAccessExpiry(context, state.session.expiresAt)
             widgetsChanged(context)
@@ -120,14 +118,14 @@ internal object WidgetRefresh {
     }
 
     fun linkedInterface(context: Context, appWidgetId: Int?): String? {
-        if (appWidgetId == null || !MockAuthRepository.forContext(context).hasCurrentAccess()) return null
+        if (appWidgetId == null || !PairedAuthRepository.forContext(context).hasCurrentAccess()) return null
         val provider = AppWidgetManager.getInstance(context).getAppWidgetInfo(appWidgetId)?.provider ?: return null
         if (provider.packageName != context.packageName || widgetKindFor(provider.className)?.hasInterface != true) return null
         return WidgetStore(context).readConfig(appWidgetId).interfaceId
     }
 
     suspend fun refresh(context: Context, appWidgetId: Int) {
-        if (!MockAuthRepository.forContext(context).hasAccess()) {
+        if (!PairedAuthRepository.forContext(context).hasCurrentAccess()) {
             accessChanged(context)
             return
         }
@@ -169,7 +167,7 @@ class WidgetRefreshWorker(context: Context, parameters: WorkerParameters) : Coro
 }
 
 internal suspend fun observeWidgetSnapshots(context: Context, model: DashboardViewModel) {
-    val auth = MockAuthRepository.forContext(context)
+    val auth = PairedAuthRepository.forContext(context)
     val store = WidgetStore(context)
     model.state.map { it.profile?.id to it.display.nicId }.distinctUntilChanged().collectLatest { (profileId, nic) ->
         if (profileId == null) return@collectLatest

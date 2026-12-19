@@ -1,6 +1,6 @@
 # Nexora Android
 
-A native Jetpack Compose and Material 3 dashboard for an Arch Linux server. Install the [Nexora Go service](../README.md#permanent-deployment), connect the phone to NetBird, then use **Pair a Nexora server** to scan the installer QR or enter its HTTPS address and fingerprint. Verify the pairing and sign in with the administrator created during server setup. In a debug build, **Demo accounts** opens the original offline demo before pairing. The application ID is `io.nexora.mock`.
+A native Jetpack Compose and Material 3 dashboard for an Arch Linux server. Install the [Nexora Go service](../README.md#permanent-deployment), connect the phone to NetBird, then use **Connect Server** to scan the installer QR or enter its HTTPS address and fingerprint. A valid scan starts verification automatically. Sign in with the administrator created during server setup. The application ID is `io.nexora.mock`.
 
 ## Try it
 
@@ -13,11 +13,11 @@ A native Jetpack Compose and Material 3 dashboard for an Arch Linux server. Inst
 
 ## Data and safety
 
-Paired mode uses the server for identity and administrator sessions. The paired dashboard labels its telemetry and operations as simulated. It uses a separate simulation profile from the offline demo. Its account data stays on the server, and widgets and notification deep links retain the offline demo's authorization rules.
+The existing dashboard opens after the paired server validates the administrator. Its graphs, placeholder values, and local operations are labeled **Preview data**. Existing preview profiles remain readable. **Settings → Account & server connection** shows verified identity, trust status, and the current session. If verification fails, Nexora locks protected screens and offers Retry, Change Server, and Forget Server. Administration shows the signed-in administrator. Account management happens on Arch.
 
 The activity-scoped ViewModel owns the shared host simulation and loads the persistent virtual filesystem for the stable profile ID. The host simulation has deterministic telemetry and advances every five foreground seconds. Host runtime mutations reset on process recreation. Profile labels, drive/NIC/range/theme preferences and virtual filesystem changes survive restarts. File operations are separate from the terminal’s fixed demo fixture. Transfer progress advances once per second while the activity is started, including on other tabs. It pauses in the background and resumes from the saved state, not from elapsed wall-clock time.
 
-The app requests network access for the paired HTTPS API and camera access when scanning a QR code. Manual pairing works without the camera. The CA fingerprint binds the connection to the paired server, and remembered sessions are encrypted with Android Keystore. Terminal commands and virtual file operations stay within the simulation. See the [API contract](../docs/backend-api.md) and [project handoff](../NEXORA_CONTEXT.md).
+The app requests network access for the paired HTTPS API and camera permission when the scanner opens. Manual pairing works without the camera. Nexora saves the verified public CA, address and fingerprint, server identity, and last verification time. Android Keystore protects the saved configuration and any remembered session token. Terminal commands and virtual file operations stay within the preview. See the [API contract](../docs/backend-api.md) and [project handoff](../NEXORA_CONTEXT.md).
 
 ## Build and verification
 

@@ -24,8 +24,7 @@ import io.nexora.mock.monitoring.*
 @Composable internal fun SettingsScreen(profile: ServerProfile, appearance: Appearance, onTheme: (Appearance) -> Unit,
                                     onOpen: (String) -> Unit, onPower: () -> Unit, modifier: Modifier) {
     Column(modifier.verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SettingRow("Account", "Password, active sessions and sign out", { SettingIcon(DashGlyph.Account) }) { onOpen("Account") }
-        SettingRow("Server profile", profile.name, { SettingIcon(DashGlyph.Host) }) { onOpen("Edit profile") }
+        SettingRow("Account & server connection", profile.name, { SettingIcon(DashGlyph.Account) }) { onOpen("Account") }
         SettingRow("Notifications", "Choose which server alerts Nexora can send", {
             Icon(painterResource(R.drawable.ic_notification_bell), null, Modifier.size(22.dp))
         }) { onOpen("Notification Settings") }

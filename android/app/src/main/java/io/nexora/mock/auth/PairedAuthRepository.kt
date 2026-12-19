@@ -1,6 +1,11 @@
 package io.nexora.mock.auth
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
@@ -15,6 +20,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
 import java.security.KeyStore
+import java.security.cert.CertificateException
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -22,220 +28,385 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 internal data class PairedServer(val name: String, val platform: String)
-private data class PairedRecord(val pairing: Pairing, val rememberedToken: String?)
 
-internal class PairedAuthRepository(context: Context) : AuthRepository {
-    private val vault = PairingVault(context)
-    private val api = PairedApi(context)
+internal data class PairedConnection(
+    val pairing: Pairing,
+    val ca: String? = null,
+    val server: PairedServer? = null,
+    val lastVerifiedAt: Long = 0L,
+)
+
+internal data class PairedRecord(val connection: PairedConnection, val rememberedToken: String?)
+
+internal interface PairingStorage {
+    fun read(): PairedRecord?
+    fun write(record: PairedRecord)
+    fun clear()
+}
+
+internal class PairedAuthRepository(
+    private val api: PairedTransport,
+    private val vault: PairingStorage,
+    private val elapsedMillis: () -> Long,
+    private val now: () -> Long = System::currentTimeMillis,
+) : AuthRepository {
     private val mutex = Mutex()
+    private val accessLock = Any()
     private val mutableState = MutableStateFlow<AuthState>(AuthState.Restoring)
     override val state = mutableState.asStateFlow()
-    private val mutablePairing = MutableStateFlow<Pairing?>(null)
-    val pairing = mutablePairing.asStateFlow()
-    private val mutableServer = MutableStateFlow<PairedServer?>(null)
-    val server = mutableServer.asStateFlow()
+    private val mutableConnection = MutableStateFlow<PairedConnection?>(null)
+    val connection = mutableConnection.asStateFlow()
+
+    private var generation = 0L
+    private var verifiedUntil = 0L
     private var loaded = false
     private var token: String? = null
-    private var session: AuthSession? = null
     private var remembered = false
-    private val tokenPattern = Regex("[A-Za-z0-9_-]{43}")
+    private var session: AuthSession? = null
 
-    suspend fun pair(candidate: Pairing): AuthResult = serialized {
-        if (token != null) return@serialized AuthResult(false, "End the current session before re-pairing.")
-        attempt {
-            val health = api.request(candidate, "health")
-            if (health.optString("service") != "nexora" || health.optString("status") != "online") {
-                throw ApiFailure(0, "The verified endpoint did not report a healthy Nexora server.")
-            }
-            vault.write(PairedRecord(candidate, null))
-            mutablePairing.value = candidate
-            mutableState.value = AuthState.SignedOut()
-            AuthResult(true, "")
+    fun hasCurrentAccess(): Boolean = synchronized(accessLock) {
+        val signedIn = state.value as? AuthState.SignedIn
+        signedIn != null && signedIn.session.expiresAt > now() && elapsedMillis() < verifiedUntil
+    }
+
+    fun networkChanged() {
+        synchronized(accessLock) {
+            if (connection.value == null) return
+            generation++
+            verifiedUntil = 0
+            mutableState.value = AuthState.ConnectionLost("The NetBird connection changed. Retry to verify the server.")
         }
     }
 
-    suspend fun forget(): AuthResult = serialized {
-        attempt {
-            val current = token
-            val pairing = mutablePairing.value
-            if (pairing != null && current != null) {
-                runCatching { api.request(pairing, "auth/logout", current) }
-            }
-            vault.clear()
+    fun beginChecking() {
+        synchronized(accessLock) {
+            if (connection.value == null || state.value is AuthState.Restoring) return
+            generation++
+            verifiedUntil = 0
+            mutableState.value = AuthState.Restoring
+        }
+    }
+
+    suspend fun pair(candidate: Pairing): AuthResult = serialized {
+        val epoch = currentGeneration()
+        try {
+            load()
+        } catch (_: Exception) {
+            // An explicit pairing can replace an unreadable local record.
+        }
+        val previous = connection.value
+        val currentToken = token
+        try {
+            val verified = verifyHealth(PairedConnection(candidate))
+            requireCurrent(epoch)
+            vault.write(PairedRecord(verified, null))
             token = null
-            session = null
             remembered = false
-            mutablePairing.value = null
-            mutableServer.value = null
-            mutableState.value = AuthState.SignedOut()
+            session = null
+            mutableConnection.value = verified
+            if (previous?.ca != null && currentToken != null) revoke(previous, currentToken)
+            grant(epoch, AuthState.SignedOut())
             AuthResult(true, "")
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            AuthResult(false, message(failure))
         }
     }
 
     override suspend fun refresh(): AuthState = serialized {
+        val epoch = currentGeneration()
         try {
-            if (!loaded) {
-                loaded = true
-                vault.read()?.let {
-                    mutablePairing.value = it.pairing
-                    token = it.rememberedToken
-                    remembered = token != null
-                }
-            }
-            val pairing = mutablePairing.value
+            load()
+            val stored = connection.value ?: return@serialized publish(AuthState.Unpaired())
+            val hadActiveSession = state.value is AuthState.SignedIn && token != null && stored.ca != null
+            var verified = if (hadActiveSession) stored else verifyHealth(stored)
+            requireCurrent(epoch)
             val current = token
-            if (pairing != null && current != null) {
-                if (session?.expiresAt?.let { it <= System.currentTimeMillis() } == true) {
-                    clearSession(pairing)
-                    mutableState.value = AuthState.SignedOut("Your session has expired. Sign in again.")
-                } else {
-                    val account = api.request(pairing, "auth/me", current)
-                    val identity = mutableServer.value ?: serverIdentity(pairing, current)
-                    enter(account, identity)
+            if (current == null) {
+                saveVerified(verified)
+                val existingReason = (state.value as? AuthState.SignedOut)?.reason
+                grant(epoch, AuthState.SignedOut(existingReason))
+            } else {
+                try {
+                    val account = api.request(verified, "auth/me", current)
+                    val active = asSession(account, remembered)
+                    verified = verified.copy(lastVerifiedAt = now())
+                    if (session == null || verified.server == null || state.value !is AuthState.SignedIn) {
+                        verified = verified.copy(server = identity(verified, current))
+                    }
+                    requireCurrent(epoch)
+                    saveVerified(verified)
+                    enter(epoch, active)
+                } catch (failure: ApiFailure) {
+                    if (failure.status != 401) throw failure
+                    clearSession(verified)
+                    grant(epoch, AuthState.SignedOut(failure.message))
                 }
-            } else if (mutableState.value is AuthState.Restoring) {
-                mutableState.value = AuthState.SignedOut()
             }
-        } catch (failure: CancellationException) {
-            throw failure
         } catch (failure: Exception) {
-            if (failure is ApiFailure && failure.status == 401) {
-                mutablePairing.value?.let { runCatching { clearSession(it) } }
-            }
-            mutableState.value = AuthState.SignedOut(message(failure))
+            if (failure is CancellationException) throw failure
+            if (connection.value == null) publish(AuthState.Unpaired(message(failure)))
+            else loseAccess(epoch, message(failure))
         }
-        mutableState.value
+        state.value
     }
 
-    override suspend fun signIn(
-        username: String, password: String, remember: Boolean, serverAvailable: Boolean,
-    ): AuthResult = serialized {
-        val pairing = mutablePairing.value ?: return@serialized AuthResult(false, "Pair the server first.")
-        if (token != null) return@serialized AuthResult(false, "Reconnect to NetBird to resume or end your session.")
+    override suspend fun signIn(username: String, password: String, remember: Boolean): AuthResult = serialized {
+        val stored = connection.value
+        if (stored == null || state.value !is AuthState.SignedOut || token != null) {
+            return@serialized AuthResult(false, "Verify the paired server before signing in.")
+        }
         if (username.trim().length !in 3..32 || password.toByteArray().size !in 1..512) {
             return@serialized AuthResult(false, "Check the administrator username and password.")
         }
-        attempt {
-            val account = api.request(pairing, "auth/login", payload = JSONObject()
+        val epoch = currentGeneration()
+        try {
+            val verified = verifyHealth(stored)
+            requireCurrent(epoch)
+            val account = api.request(verified, "auth/login", payload = JSONObject()
                 .put("username", username.trim()).put("password", password))
-            val issuedToken = account.getString("token").also { require(tokenPattern.matches(it)) }
+            val issued = account.getString("token").also { require(tokenPattern.matches(it)) }
             try {
-                val identity = serverIdentity(pairing, issuedToken)
-                val verified = asSession(account, remember)
-                if (remember) vault.write(PairedRecord(pairing, issuedToken))
-                token = issuedToken
+                val active = asSession(account, remember)
+                val identity = identity(verified, issued)
+                val updated = verified.copy(server = identity)
+                requireCurrent(epoch)
+                vault.write(PairedRecord(updated, issued.takeIf { remember }))
+                mutableConnection.value = updated
+                token = issued
                 remembered = remember
-                enter(account, identity, verified)
+                enter(epoch, active)
             } catch (failure: Exception) {
-                runCatching { api.request(pairing, "auth/logout", issuedToken) }
+                revoke(verified, issued)
+                if (token == issued) clearSession(verified)
                 throw failure
             }
             AuthResult(true, "")
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            if (failure !is ApiFailure || failure.status !in setOf(401, 429)) loseAccess(epoch, message(failure))
+            AuthResult(false, message(failure))
         }
     }
 
     override suspend fun signOut(sessionId: String): AuthResult = serialized {
-        val pairing = mutablePairing.value ?: return@serialized AuthResult(false, "No paired server.")
-        val current = token ?: return@serialized AuthResult(true, "")
+        val stored = connection.value ?: return@serialized AuthResult(false, "No paired server.")
         if (sessionId.isNotEmpty() && session?.id != sessionId) {
             return@serialized AuthResult(false, "The session has already changed.")
         }
-        attempt {
-            try {
-                api.request(pairing, "auth/logout", current)
-            } catch (failure: ApiFailure) {
-                if (failure.status != 401) throw failure
-            }
-            clearSession(pairing)
-            mutableState.value = AuthState.SignedOut()
+        val current = token
+        val epoch = currentGeneration()
+        publish(AuthState.Restoring)
+        try {
+            clearSession(stored)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            publish(AuthState.Unpaired(message(failure)))
+            return@serialized AuthResult(false, message(failure))
+        }
+        val revoked = current == null || revoke(stored, current)
+        if (revoked) grant(epoch, AuthState.SignedOut())
+        else loseAccess(epoch, "Signed out on this phone. The server session expires automatically.")
+        AuthResult(true, "")
+    }
+
+    suspend fun forget(): AuthResult = serialized {
+        val old = connection.value
+        val current = token
+        publish(AuthState.Restoring)
+        try {
+            vault.clear()
+            mutableConnection.value = null
+            token = null
+            session = null
+            remembered = false
+            loaded = true
+            if (old?.ca != null && current != null) revoke(old, current)
+            publish(AuthState.Unpaired())
             AuthResult(true, "")
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            publish(AuthState.ConnectionLost(message(failure)))
+            AuthResult(false, message(failure))
         }
     }
 
-    override suspend fun switchAccount(sessionId: String): AuthResult = signOut(sessionId)
+    private fun load() {
+        if (loaded) return
+        loaded = true
+        vault.read()?.let {
+            mutableConnection.value = it.connection
+            token = it.rememberedToken
+            remembered = token != null
+        }
+    }
 
-    override suspend fun changePassword(actorSessionId: String, currentPassword: String, newPassword: String) =
-        AuthResult(false, "Manage the administrator on the Arch server.")
+    private fun verifyHealth(stored: PairedConnection): PairedConnection {
+        val health = api.request(stored, "health")
+        if (health.optString("service") != "nexora" || health.optString("status") != "online") {
+            throw ApiFailure(0, "The verified endpoint did not report a healthy Nexora server.")
+        }
+        val ca = stored.ca ?: api.retrieveCa(stored)
+        return stored.copy(ca = ca, lastVerifiedAt = now())
+    }
 
-    private fun clearSession(pairing: Pairing) {
+    private fun saveVerified(verified: PairedConnection) {
+        vault.write(PairedRecord(verified, token.takeIf { remembered }))
+        mutableConnection.value = verified
+    }
+
+    private fun clearSession(stored: PairedConnection) {
         session = null
         token = null
         remembered = false
-        mutableServer.value = null
-        mutableState.value = AuthState.SignedOut()
-        vault.write(PairedRecord(pairing, null))
+        try {
+            vault.write(PairedRecord(stored, null))
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            vault.clear()
+            mutableConnection.value = null
+            throw failure
+        }
     }
 
     private fun asSession(account: JSONObject, remember: Boolean): AuthSession {
-        val expiresSeconds = account.getLong("expires_at")
-        val now = System.currentTimeMillis()
-        if (expiresSeconds <= now / 1000 || expiresSeconds > now / 1000 + 86_700) {
+        val seconds = account.getLong("expires_at")
+        val current = now()
+        if (seconds <= current / 1000 || seconds > current / 1000 + 86_700) {
             throw ApiFailure(401, "Your session has expired. Check the phone's clock and sign in again.")
         }
-        return AuthSession(session?.id ?: UUID.randomUUID().toString(), account.getString("username"),
-            expiresSeconds * 1000, remember)
+        val username = account.getString("username")
+        require(username.matches(Regex("[a-z0-9][a-z0-9_.-]{2,31}")))
+        return AuthSession(session?.id ?: UUID.randomUUID().toString(), username, seconds * 1000, remember)
     }
 
-    private fun enter(account: JSONObject, identity: PairedServer, verified: AuthSession = asSession(account, remembered)) {
-        session = verified
-        mutableServer.value = identity
-        val username = verified.accountId
-        mutableState.value = AuthState.SignedIn(AdministratorAccount(username, username, username, true, false), verified)
+    private fun enter(epoch: Long, active: AuthSession) {
+        val username = active.accountId
+        grant(epoch, AuthState.SignedIn(AdministratorAccount(username, username, username, true, false), active))
+        session = active
     }
 
-    private fun serverIdentity(pairing: Pairing, token: String): PairedServer {
-        val identity = api.request(pairing, "server", token)
+    private fun identity(connection: PairedConnection, token: String): PairedServer {
+        val identity = api.request(connection, "server", token)
         val name = identity.getString("name")
         val platform = identity.getString("platform")
-        require(name.length in 1..253 && platform.length in 1..80 &&
-            (name + platform).none(Char::isISOControl))
+        require(name.length in 1..253 && platform.length in 1..80 && (name + platform).none(Char::isISOControl))
         return PairedServer(name, platform)
+    }
+
+    private fun revoke(connection: PairedConnection, token: String): Boolean = try {
+        api.request(connection, "auth/logout", token)
+        true
+    } catch (failure: ApiFailure) {
+        failure.status == 401
+    } catch (failure: Exception) {
+        if (failure is CancellationException) throw failure
+        false
+    }
+
+    private fun currentGeneration() = synchronized(accessLock) { generation }
+
+    private fun requireCurrent(epoch: Long) {
+        if (currentGeneration() != epoch) throw ApiFailure(0, "The NetBird connection changed. Retry to verify the server.")
+    }
+
+    private fun grant(epoch: Long, access: AuthState) = synchronized(accessLock) {
+        requireCurrent(epoch)
+        verifiedUntil = elapsedMillis() + 20_000L
+        mutableState.value = access
+    }
+
+    private fun publish(access: AuthState): AuthState = synchronized(accessLock) {
+        verifiedUntil = 0
+        mutableState.value = access
+        access
+    }
+
+    private fun loseAccess(epoch: Long, reason: String) = synchronized(accessLock) {
+        if (epoch == generation) publish(AuthState.ConnectionLost(reason))
     }
 
     private suspend fun <T> serialized(block: () -> T): T = mutex.withLock {
         withContext(Dispatchers.IO) { block() }
     }
 
-    private fun attempt(block: () -> AuthResult): AuthResult = try {
-        block()
-    } catch (failure: CancellationException) {
-        throw failure
-    } catch (failure: Exception) {
-        AuthResult(false, message(failure))
+    private fun message(failure: Exception): String = when (failure) {
+        is CertificateException -> "The retrieved server CA did not match the pairing."
+        is ApiFailure -> failure.message.orEmpty()
+        else -> "Nexora could not read the server response or secure local pairing data."
     }
 
-    private fun message(failure: Exception): String = (failure as? ApiFailure)?.message
-        ?: "Nexora could not read the server response or secure local pairing data."
+    companion object {
+        private val tokenPattern = Regex("[A-Za-z0-9_-]{43}")
+        private var instance: PairedAuthRepository? = null
+
+        @Synchronized
+        fun forContext(context: Context): PairedAuthRepository {
+            instance?.let { return it }
+            val app = context.applicationContext
+            val repository = PairedAuthRepository(PairedApi(app), PairingVault(app), SystemClock::elapsedRealtime)
+            val manager = app.getSystemService(ConnectivityManager::class.java)
+            manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onLost(network: Network) {
+                    if (repository.connection.value != null) repository.networkChanged()
+                }
+
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                    if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        val access = repository.state.value
+                        if (access is AuthState.SignedIn || access is AuthState.SignedOut) repository.networkChanged()
+                    }
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+                    val paired = repository.connection.value?.pairing ?: return
+                    val access = repository.state.value
+                    if ((access is AuthState.SignedIn || access is AuthState.SignedOut) &&
+                        manager.overlayNetwork(paired) == null
+                    ) repository.networkChanged()
+                }
+            })
+            instance = repository
+            return repository
+        }
+    }
 }
 
-private class PairingVault(context: Context) {
+private class PairingVault(context: Context) : PairingStorage {
     private val file = AtomicFile(File(context.noBackupFilesDir, "nexora.pairing.v1"))
     private val keyStore get() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private val alias = "nexora-pairing-v1"
 
-    fun read(): PairedRecord? {
+    override fun read(): PairedRecord? {
         val contents = try {
             file.readFully()
         } catch (_: FileNotFoundException) {
             return null
         }
-        require(contents.size in 29..4096)
+        require(contents.size in 29..16_384)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         val key = keyStore.getKey(alias, null) as? SecretKey ?: error("Missing pairing key")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, contents.copyOfRange(0, 12)))
         val bytes = cipher.doFinal(contents, 12, contents.size - 12)
         return try {
             val record = JSONObject(bytes.toString(Charsets.UTF_8))
-            val pairing = Pairing.qr(record.getJSONObject("pairing").toString())
+            val fields = record.getJSONObject("pairing")
+            require(fields.getInt("version") == 1)
+            val pairing = Pairing.manual(fields.getString("address"), fields.getString("ca_fingerprint"))
             val token = record.optString("token").takeIf { it.isNotEmpty() }
             require(token == null || token.matches(Regex("[A-Za-z0-9_-]{43}")))
-            PairedRecord(pairing, token)
+            val ca = record.optString("ca").takeIf(String::isNotEmpty)
+            require(ca == null || ca.length <= 8192)
+            val name = record.optString("name")
+            val platform = record.optString("platform")
+            val server = if (name.isNotEmpty() && platform.isNotEmpty()) PairedServer(name, platform) else null
+            PairedRecord(PairedConnection(pairing, ca, server, record.optLong("last_verified")), token)
         } finally {
             bytes.fill(0)
         }
     }
 
-    fun write(record: PairedRecord) {
+    override fun write(record: PairedRecord) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         val key = keyStore.getKey(alias, null) as? SecretKey ?: KeyGenerator.getInstance(
             KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore",
@@ -248,7 +419,10 @@ private class PairingVault(context: Context) {
         }.generateKey()
         cipher.init(Cipher.ENCRYPT_MODE, key)
         check(cipher.iv.size == 12)
-        val bytes = JSONObject().put("pairing", record.pairing.json()).put("token", record.rememberedToken)
+        val bytes = JSONObject().put("pairing", record.connection.pairing.json()).put("token", record.rememberedToken)
+            .put("ca", record.connection.ca).put("name", record.connection.server?.name)
+            .put("platform", record.connection.server?.platform)
+            .put("last_verified", record.connection.lastVerifiedAt)
             .toString().toByteArray(Charsets.UTF_8)
         val encrypted = try {
             cipher.iv + cipher.doFinal(bytes)
@@ -266,7 +440,7 @@ private class PairingVault(context: Context) {
         }
     }
 
-    fun clear() {
+    override fun clear() {
         keyStore.deleteEntry(alias)
         file.delete()
     }

@@ -168,7 +168,7 @@ fun ApplicationInformationCard(app: StoreApp, onOpenWebsite: () -> Unit, modifie
             style = MaterialTheme.typography.titleMedium, color = StoreColors.Text)
         InformationLine("Category", app.category.label, InformationGlyphs.Category)
         if (app.license.isNotBlank()) InformationLine("License", app.license, InformationGlyphs.License)
-        // Versions in Demo Mode are simulated; never present them as upstream releases.
+        // Preview versions are simulated; never present them as upstream releases.
         app.version?.takeIf(String::isNotBlank)?.let { InformationLine("Version (demo)", it, InformationGlyphs.Version) }
         app.availableVersion?.takeIf(String::isNotBlank)?.let { InformationLine("Update available (demo)", it, InformationGlyphs.Version) }
         if (app.website.isNotBlank()) {

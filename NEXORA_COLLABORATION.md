@@ -54,7 +54,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 
 Record only actual task updates here, with the date, agent, task, status, published commit if available, and remaining issues.
 
-The Stage 3 integration on `codex/secure-backend` adds the Go service, its deployment assets, and Android pairing and sign-in. Coordinate changes to the shared [API contract](docs/backend-api.md) across the server and Android code. The published `coordination` branch carries the reservation and publication record.
+The Go service and paired-only Android integration are on `codex/secure-backend`. Coordinate changes to the shared [API contract](docs/backend-api.md) across the server and Android code. The published `coordination` branch carries the reservation and publication record.
 
 ## Git and sub-agent safety
 

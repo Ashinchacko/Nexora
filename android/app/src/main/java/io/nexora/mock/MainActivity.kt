@@ -1,6 +1,5 @@
 package io.nexora.mock
 
-import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -12,13 +11,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import io.nexora.mock.auth.AuthState
-import io.nexora.mock.auth.MockAuthRepository
 import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.demo.InMemoryDemoRepository
 import io.nexora.mock.design.ProvideNexoraMotion
@@ -35,7 +32,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
@@ -45,7 +41,7 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
     private val incomingLink = MutableStateFlow<NexoraLink?>(null)
     private val development get() = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
-    private val auth by lazy { MockAuthRepository.forContext(applicationContext) }
+    private val auth by lazy { PairedAuthRepository.forContext(applicationContext) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         setTheme(R.style.Theme_Nexora)
@@ -57,78 +53,50 @@ class MainActivity : ComponentActivity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
         val startup = !hasStarted.getAndSet(true)
-        val launchLink = if (savedInstanceState == null) NexoraLinks.read(intent) else null
+        var launchLink = if (savedInstanceState == null) NexoraLinks.read(intent) else null
         setIntent(Intent(this, MainActivity::class.java))
 
-        fun dashboard(key: String, profileFile: String, displayFile: String, profileId: String) = ViewModelProvider(this, object : ViewModelProvider.Factory {
+        val model = ViewModelProvider(this, object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
-            override fun <T : ViewModel> create(modelClass: Class<T>): T = DashboardViewModel(
-                BundledSnapshotSource(assets), DemoProfileStore(getSharedPreferences(profileFile, MODE_PRIVATE)),
-                DisplayPreferenceStore(getSharedPreferences(displayFile, MODE_PRIVATE)), InMemoryDemoRepository(),
-                PreferencesFilesStore(applicationContext), io.nexora.mock.raid.data.PreferencesRaidStore(applicationContext),
-                development,
-                io.nexora.mock.apps.data.PreferencesAppsStore(applicationContext),
-                profileId,
-            ) as T
-        })[key, DashboardViewModel::class.java]
-        val model = dashboard("demo-dashboard", "demo_server", "demo_ui_preferences", ServerProfile.DEMO_ID)
-        val pairedDashboard = dashboard("paired-dashboard", "paired_simulation_profile", "paired_simulation_display", "paired-simulation")
-        val live = ViewModelProvider(this)[PairedAuthViewModel::class.java].repository
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                val (profiles, display, id) = previewPreferences(applicationContext)
+                return DashboardViewModel(
+                    BundledSnapshotSource(assets), profiles, display, InMemoryDemoRepository(),
+                    PreferencesFilesStore(applicationContext), io.nexora.mock.raid.data.PreferencesRaidStore(applicationContext),
+                    development, io.nexora.mock.apps.data.PreferencesAppsStore(applicationContext), id,
+                ) as T
+            }
+        })[DashboardViewModel::class.java]
 
         lifecycleScope.launch {
-            val restored = auth.refresh()
-            if (restored is AuthState.SignedIn) incomingLink.compareAndSet(null, launchLink)
             auth.state.map { (it as? AuthState.SignedIn)?.session?.id }.distinctUntilChanged().collectLatest { sessionId ->
                 if (sessionId == null) incomingLink.value = null
                 WidgetRefresh.accessChanged(applicationContext)
             }
         }
         lifecycleScope.launch {
-            auth.state.map { state ->
-                when (state) {
-                    is AuthState.SignedIn -> state.session
-                    is AuthState.PasswordChangeRequired -> state.session
-                    else -> null
-                }
-            }.distinctUntilChanged().collectLatest { session ->
-                if (session != null) {
-                    delay((session.expiresAt - System.currentTimeMillis()).coerceAtLeast(0))
-                    auth.refresh()
-                }
-            }
-        }
-        lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
+                    auth.beginChecking()
+                    val restored = auth.refresh()
+                    if (restored is AuthState.SignedIn && auth.hasCurrentAccess()) {
+                        incomingLink.compareAndSet(null, launchLink)
+                    }
+                    launchLink = null
                     while (isActive) {
-                        val current = live.refresh() as? AuthState.SignedIn
-                        val untilExpiry = current?.session?.expiresAt?.minus(System.currentTimeMillis()) ?: 30_000L
-                        delay(untilExpiry.coerceIn(100L, 30_000L))
+                        val current = auth.state.value
+                        val expires = (current as? AuthState.SignedIn)?.session?.expiresAt
+                        val interval = expires?.minus(System.currentTimeMillis())?.coerceIn(100L, 10_000L) ?: 10_000L
+                        delay(interval)
+                        if (auth.state.value is AuthState.SignedIn || auth.state.value is AuthState.SignedOut) auth.refresh()
                     }
                 }
-                launch {
-                    live.state.map { it is AuthState.SignedIn }.distinctUntilChanged().collectLatest { signedIn ->
-                        while (signedIn && isActive) {
-                            delay(5_000)
-                            val profile = pairedDashboard.state.value.profile ?: continue
-                            pairedDashboard.demo.advance(5)
-                            if (pairedDashboard.demo.state.value.powerState == "Running") {
-                                pairedDashboard.storageFor(profile.id).apps.advance(5)
-                            }
-                        }
-                    }
-                }
-                auth.refresh()
-                combine(auth.state, live.pairing) { demoAuth, pairing -> demoAuth is AuthState.SignedIn && pairing == null }
-                    .distinctUntilChanged().collectLatest { signedIn ->
-                    if (signedIn) coroutineScope {
+                auth.state.map { (it as? AuthState.SignedIn)?.session?.id }.distinctUntilChanged().collectLatest { session ->
+                    if (session != null && auth.hasCurrentAccess()) coroutineScope {
                         launch {
                             while (isActive) {
                                 delay(5_000)
-                                if (!auth.hasCurrentAccess()) {
-                                    auth.refresh()
-                                    break
-                                }
+                                if (!auth.hasCurrentAccess()) continue
                                 val profile = model.state.value.profile ?: continue
                                 model.demo.advance(5)
                                 if (model.demo.state.value.powerState == "Running") model.storageFor(profile.id).apps.advance(5)
@@ -139,13 +107,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-
         lifecycleScope.launch {
             val notifications = withContext(Dispatchers.IO) { notificationsFor(applicationContext) }
             setContent {
                 ProvideNexoraMotion {
                     AuthenticatedApp(
-                        model, pairedDashboard, auth, live, notifications, development, startup, incomingLink,
+                        model, auth, notifications, development, startup, incomingLink,
                         onLinkHandled = { incomingLink.compareAndSet(it, null) },
                         updateSystemBars = { dark ->
                             WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -177,6 +144,15 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-internal class PairedAuthViewModel(application: Application) : AndroidViewModel(application) {
-    val repository = PairedAuthRepository(application)
+/** Prefer an existing paired preview profile, retaining the original local profile on upgrade. */
+internal fun previewPreferences(context: Context): Triple<DemoProfileStore, DisplayPreferenceStore, String> {
+    val paired = context.getSharedPreferences("paired_simulation_profile", Context.MODE_PRIVATE)
+    val legacy = context.getSharedPreferences("demo_server", Context.MODE_PRIVATE)
+    val useLegacy = !paired.contains("display_name") && legacy.contains("display_name")
+    val displayFile = if (useLegacy) "demo_ui_preferences" else "paired_simulation_display"
+    return Triple(
+        DemoProfileStore(if (useLegacy) legacy else paired),
+        DisplayPreferenceStore(context.getSharedPreferences(displayFile, Context.MODE_PRIVATE)),
+        if (useLegacy) ServerProfile.DEMO_ID else "paired-simulation",
+    )
 }

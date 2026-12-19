@@ -44,6 +44,14 @@ class PairingTest {
                 Pairing.qr("""{"version":$version,"address":"$address","ca_fingerprint":"$fingerprint"}""")
             }
         }
+        val valid = """{"version":1,"address":"$address","ca_fingerprint":"$fingerprint"}"""
+        listOf(
+            valid + " {}",
+            valid.replace(fingerprint, hex),
+            valid.replace("\"version\":1", "\"version\":1,\"version\":1"),
+            valid.replace("\"version\":1", "'version':1"),
+            valid.replace("\"version\":1", "\"version\":1,\"unexpected\":true"),
+        ).forEach { payload -> assertThrows(IllegalArgumentException::class.java) { Pairing.qr(payload) } }
     }
 
     @Test fun pairingTrustRequiresBothThePinnedCaAndTheAddressSan() {

@@ -1,0 +1,218 @@
+package io.nexora.mock.auth
+
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class PairedAuthRepositoryTest {
+    private class Fixture : PairedTransport, PairingStorage {
+        val first = Pairing.manual("https://100.79.120.231:8443", "AB01".repeat(16))
+        val second = Pairing.manual("https://100.79.120.232:8443", "CD23".repeat(16))
+        val calls = mutableListOf<String>()
+        val bearer = "x".repeat(43)
+        var time = 1_800_000_000_000L
+        var elapsed = 1_000L
+        var record: PairedRecord? = null
+        var offline = false
+        var badCredentials = false
+        var invalidSession = false
+        var rejectCa = false
+        var duringRequest: (String) -> Unit = {}
+
+        fun repository() = PairedAuthRepository(this, this, { elapsed }, { time })
+
+        override fun request(
+            connection: PairedConnection, path: String, token: String?, payload: JSONObject?,
+        ): JSONObject {
+            calls += path
+            if (offline) throw ApiFailure(0, "Server unreachable")
+            duringRequest(path)
+            return when (path) {
+                "health" -> JSONObject().put("service", "nexora").put("status", "online")
+                "auth/login" -> {
+                    assertNotNull(connection.ca)
+                    assertNull(token)
+                    assertNotNull(payload)
+                    if (badCredentials) throw ApiFailure(401, "Invalid credentials")
+                    account().put("token", bearer)
+                }
+                "auth/me" -> {
+                    assertEquals(bearer, token)
+                    if (invalidSession) throw ApiFailure(401, "Session expired")
+                    account()
+                }
+                "auth/logout" -> {
+                    assertEquals(bearer, token)
+                    JSONObject().put("revoked", true)
+                }
+                "server" -> {
+                    assertEquals(bearer, token)
+                    JSONObject().put("name", "Test Server").put("platform", "Arch Linux")
+                }
+                else -> error("Unexpected API path $path")
+            }
+        }
+
+        private fun account() = JSONObject().put("username", "owner").put("expires_at", time / 1000 + 3600)
+
+        override fun retrieveCa(connection: PairedConnection): String {
+            calls += "tls/ca"
+            if (rejectCa) throw java.security.cert.CertificateException("Changed CA")
+            return "verified-ca"
+        }
+
+        override fun read() = record
+        override fun write(record: PairedRecord) { this.record = record }
+        override fun clear() { record = null }
+    }
+
+    @Test fun freshInstallAndFailedPairingNeverEnableLogin() = runBlocking {
+        val f = Fixture()
+        val repository = f.repository()
+        assertTrue(repository.refresh() is AuthState.Unpaired)
+        assertFalse(repository.signIn("owner", "fixture password", false).success)
+        assertTrue(f.calls.isEmpty())
+
+        f.rejectCa = true
+        assertFalse(repository.pair(f.first).success)
+        assertEquals(listOf("health", "tls/ca"), f.calls)
+        assertNull(f.record)
+        assertFalse(repository.hasCurrentAccess())
+    }
+
+    @Test fun verifiesAndPersistsConnectionBeforeAnyCredentials() = runBlocking {
+        val f = Fixture()
+        val repository = f.repository()
+        assertTrue(repository.pair(f.first).success)
+        assertEquals(listOf("health", "tls/ca"), f.calls)
+        assertEquals("verified-ca", f.record?.connection?.ca)
+        assertEquals(f.time, f.record?.connection?.lastVerifiedAt)
+        assertEquals("100.79.120.231", f.record?.connection?.pairing?.ip)
+        assertEquals(8443, f.record?.connection?.pairing?.port)
+        assertTrue(repository.state.value is AuthState.SignedOut)
+        assertFalse(repository.hasCurrentAccess())
+
+        f.calls.clear()
+        assertTrue(repository.signIn("owner", "fixture password", false).success)
+        assertEquals(listOf("health", "auth/login", "server"), f.calls)
+        assertEquals("Test Server", f.record?.connection?.server?.name)
+        assertNull(f.record?.rememberedToken)
+        assertTrue(repository.hasCurrentAccess())
+    }
+
+    @Test fun verifiesSavedHealthEvenWithoutRememberedSession() = runBlocking {
+        val f = Fixture()
+        f.record = PairedRecord(PairedConnection(f.first, "verified-ca"), null)
+        val restored = f.repository()
+        f.offline = true
+        assertTrue(restored.refresh() is AuthState.ConnectionLost)
+        assertFalse(restored.signIn("owner", "fixture password", true).success)
+        assertEquals(listOf("health"), f.calls)
+        f.offline = false
+        assertTrue(restored.refresh() is AuthState.SignedOut)
+        assertFalse(restored.hasCurrentAccess())
+    }
+
+    @Test fun upgradesPreviouslyPairedRecordAndRestoresSavedSession() = runBlocking {
+        val f = Fixture()
+        f.record = PairedRecord(PairedConnection(f.first), f.bearer)
+        val restored = f.repository()
+        assertTrue(restored.refresh() is AuthState.SignedIn)
+        assertTrue(restored.hasCurrentAccess())
+        assertEquals(listOf("health", "tls/ca", "auth/me", "server"), f.calls)
+        assertEquals("verified-ca", f.record?.connection?.ca)
+        assertEquals(f.bearer, f.record?.rememberedToken)
+    }
+
+    @Test fun invalidCredentialsLeaveTheAppAtVerifiedSignIn() = runBlocking {
+        val f = Fixture()
+        val repository = f.repository()
+        repository.pair(f.first)
+        f.badCredentials = true
+        assertEquals("Invalid credentials", repository.signIn("owner", "fixture password", true).message)
+        assertTrue(repository.state.value is AuthState.SignedOut)
+        assertFalse(repository.hasCurrentAccess())
+        assertNull(f.record?.rememberedToken)
+    }
+
+    @Test fun disconnectAndNetworkChangeCloseAccessUntilServerRevalidation() = runBlocking {
+        val f = Fixture()
+        val repository = f.repository()
+        repository.pair(f.first)
+        repository.signIn("owner", "fixture password", true)
+        f.offline = true
+        assertTrue(repository.refresh() is AuthState.ConnectionLost)
+        assertFalse(repository.hasCurrentAccess())
+        f.offline = false
+        f.duringRequest = { if (it == "auth/me") repository.networkChanged() }
+        assertTrue(repository.refresh() is AuthState.ConnectionLost)
+        assertFalse(repository.hasCurrentAccess())
+        f.duringRequest = {}
+        assertTrue(repository.refresh() is AuthState.SignedIn)
+        assertTrue(repository.hasCurrentAccess())
+    }
+
+    @Test fun expiredServerSessionIsClearedDuringRestore() = runBlocking {
+        val f = Fixture()
+        f.record = PairedRecord(PairedConnection(f.first, "verified-ca"), f.bearer)
+        val repository = f.repository()
+        f.invalidSession = true
+        assertTrue(repository.refresh() is AuthState.SignedOut)
+        assertFalse(repository.hasCurrentAccess())
+        assertNull(f.record?.rememberedToken)
+    }
+
+    @Test fun logoutRevokesAndForgetDeletesSavedCertificateAndSession() = runBlocking {
+        val f = Fixture()
+        val repository = f.repository()
+        repository.pair(f.first)
+        repository.signIn("owner", "fixture password", true)
+        val id = (repository.state.value as AuthState.SignedIn).session.id
+        assertTrue(repository.signOut(id).success)
+        assertEquals("auth/logout", f.calls.last())
+        assertNull(f.record?.rememberedToken)
+        assertFalse(repository.hasCurrentAccess())
+
+        repository.signIn("owner", "fixture password", true)
+        assertTrue(repository.forget().success)
+        assertNull(f.record)
+        assertNull(repository.connection.value)
+        assertTrue(repository.state.value is AuthState.Unpaired)
+        assertFalse(repository.hasCurrentAccess())
+    }
+
+    @Test fun offlineLogoutClearsRememberedSessionLocally() = runBlocking {
+        val f = Fixture()
+        val repository = f.repository()
+        repository.pair(f.first)
+        repository.signIn("owner", "fixture password", true)
+        val id = (repository.state.value as AuthState.SignedIn).session.id
+        f.offline = true
+        assertTrue(repository.signOut(id).success)
+        assertNull(f.record?.rememberedToken)
+        assertTrue(repository.state.value is AuthState.ConnectionLost)
+        assertFalse(repository.hasCurrentAccess())
+    }
+
+    @Test fun changingServerRequiresSuccessfulVerificationAndRevokesOldToken() = runBlocking {
+        val f = Fixture()
+        val repository = f.repository()
+        repository.pair(f.first)
+        repository.signIn("owner", "fixture password", true)
+        repository.beginChecking()
+        f.rejectCa = true
+        assertFalse(repository.pair(f.second).success)
+        assertEquals(f.first, f.record?.connection?.pairing)
+        assertEquals(f.bearer, f.record?.rememberedToken)
+        assertFalse(repository.hasCurrentAccess())
+
+        f.rejectCa = false
+        f.calls.clear()
+        assertTrue(repository.pair(f.second).success)
+        assertEquals(listOf("health", "tls/ca", "auth/logout"), f.calls)
+        assertEquals(f.second, f.record?.connection?.pairing)
+        assertNull(f.record?.rememberedToken)
+        assertTrue(repository.state.value is AuthState.SignedOut)
+    }
+}
