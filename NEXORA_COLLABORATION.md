@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship-deploy | Permanent Files deployment and service-account preflight fix (2026-12-19 21:47:00 UTC) | deploy/install-backend.sh, NEXORA_CONTEXT.md | codex/files-deployment | In progress | 2026-12-19 21:47:00 UTC |
 
 ## Handle conflicts
 
