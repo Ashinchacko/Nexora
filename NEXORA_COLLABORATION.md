@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship CPU team | Live CPU monitoring (2026-12-19 12:13 UTC) | server/ and android/app/src/ including descendants, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md, docs/backend-api.md, README.md, android/README.md | codex/cpu-monitoring | In progress | 2026-12-19 12:13 UTC |
 
 ## Handle conflicts
 
