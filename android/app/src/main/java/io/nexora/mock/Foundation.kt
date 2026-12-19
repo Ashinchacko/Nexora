@@ -90,7 +90,8 @@ internal data class DashboardState(
 internal class DashboardViewModel(private val source: SnapshotSource, private val profiles: ProfileStore,
     private val preferences: DisplayPreferenceStore, val demo: DemoRepository,
     private val filesStore: FilesStore, private val raidStore: RaidStore, private val development: Boolean,
-    private val appsStore: AppsStore = MemoryAppsStore()) : ViewModel() {
+    private val appsStore: AppsStore = MemoryAppsStore(),
+    private val defaultProfileId: String = ServerProfile.DEMO_ID) : ViewModel() {
     private val stores = mutableMapOf<String, ProfileStorage>()
 
     /** Reuse one inventory/authorization boundary across navigation and rotation. */
@@ -119,7 +120,7 @@ internal class DashboardViewModel(private val source: SnapshotSource, private va
         }
     }
     fun saveProfile(name: String, address: String) {
-        val profile = (mutable.value.profile ?: ServerProfile(ServerProfile.DEMO_ID, "Nexora demo", "")).edited(name, address)
+        val profile = (mutable.value.profile ?: ServerProfile(defaultProfileId, "Nexora demo", "")).edited(name, address)
         profiles.save(profile)
         mutable.value = mutable.value.copy(profile = profile, display = preferences.read(profile.id))
     }

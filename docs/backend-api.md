@@ -1,0 +1,53 @@
+# Nexora API v1
+
+Connect to the NetBird IPv4 address printed by the installer on TCP port 8443. The HTTPS server requires TLS 1.2 or later. The certificate contains the NetBird IP SAN and the optional NetBird DNS SAN. Android connects to the printed IPv4 address through the Android VPN network.
+
+## Pairing
+
+The terminal QR payload has three fields.
+
+```json
+{
+  "version": 1,
+  "address": "https://100.79.120.231:8443",
+  "ca_fingerprint": "SHA256:<64 hexadecimal digits>"
+}
+```
+
+Obtain the QR or manual values directly from the server owner's terminal. The server presents its leaf and public CA in the TLS handshake. Android compares the SHA-256 hash of the CA's DER encoding to the QR fingerprint, checks CA validity, uses that CA as the trust anchor for platform chain validation, and checks the paired IPv4 SAN. HTTPS hostname verification remains enabled. Pairing sends only a health request. Each API connection reuses the same CA fingerprint and IP validation. Removing a pairing or explicitly verifying new pairing details is required to change the trusted CA.
+
+A CLI client can use the CA certificate from the server owner's terminal with curl.
+
+```sh
+curl --cacert ca.crt https://100.79.120.231:8443/api/v1/health
+```
+
+## Endpoints
+
+Successful responses use HTTP 200. JSON errors have an `error` field.
+
+| Method | Path | Authorization | Result |
+| --- | --- | --- | --- |
+| GET | `/api/v1/health` | Public | `service`, `status`, and API `version` |
+| GET | `/api/v1/tls/ca` | Public | The public CA as PEM, with media type `application/x-pem-file` |
+| POST | `/api/v1/auth/login` | Public | `username`, bearer `token`, and `expires_at` as Unix seconds |
+| GET | `/api/v1/auth/me` | Bearer | `username` and `expires_at` as Unix seconds |
+| POST | `/api/v1/auth/logout` | Bearer | `{"revoked":true}` |
+| GET | `/api/v1/server` | Bearer | Server `name`, `platform`, and API `version` |
+
+Login accepts `application/json` with `username` and `password`, within a 4 KiB request limit. Usernames are case-insensitive and contain 3–32 ASCII letters, digits, underscores, dots, or dashes, beginning with a letter or digit. Protected requests pass `Authorization: Bearer <token>`. Tokens expire after 24 hours and SQLite retains only their SHA-256 digests.
+
+| Status | Codes |
+| --- | --- |
+| 400 | `invalid_request` |
+| 401 | `invalid_credentials`, `invalid_session` |
+| 404 | `not_found` |
+| 405 | `method_not_allowed` |
+| 413 | `request_too_large` |
+| 415 | `expected_json` |
+| 429 | `login_rate_limited` |
+| 500 | `server_error` |
+
+The process accepts at most six login attempts per source IP per minute, forty across the service per minute, and two simultaneous Argon2id operations. Clients should honor `Retry-After` on HTTP 429. Login limits use the direct socket address.
+
+The first administrator is provisioned locally. Account management, host operations, telemetry, certificate renewal, and NetBird Management API access are outside this API version.

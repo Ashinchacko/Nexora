@@ -15,10 +15,13 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.nexora.mock.auth.AuthState
+import io.nexora.mock.auth.AuthRepository
 import io.nexora.mock.auth.MockAuthRepository
+import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.auth.ui.AuthBackdrop
 import io.nexora.mock.auth.ui.DemoSignInAccount
 import io.nexora.mock.auth.ui.PasswordField
+import io.nexora.mock.auth.ui.PairingScreen
 import io.nexora.mock.auth.ui.SignInScreen
 import io.nexora.mock.auth.ui.StartupScreen
 import io.nexora.mock.design.LocalNexoraDark
@@ -37,8 +40,10 @@ import kotlinx.coroutines.launch
 /** The management shell and its links only exist while the current session grants full access. */
 @Composable
 internal fun AuthenticatedApp(
-    dashboard: DashboardViewModel,
-    auth: MockAuthRepository,
+    demoDashboard: DashboardViewModel,
+    pairedDashboard: DashboardViewModel,
+    demoAuth: MockAuthRepository,
+    live: PairedAuthRepository,
     notifications: PersistentNotificationsRepository,
     development: Boolean,
     playStartup: Boolean,
@@ -46,7 +51,14 @@ internal fun AuthenticatedApp(
     onLinkHandled: (NexoraLink) -> Unit,
     updateSystemBars: (dark: Boolean) -> Unit,
 ) {
-    val access by auth.state.collectAsStateWithLifecycle()
+    val demoAccess by demoAuth.state.collectAsStateWithLifecycle()
+    val liveAccess by live.state.collectAsStateWithLifecycle()
+    val pairing by live.pairing.collectAsStateWithLifecycle()
+    val identity by live.server.collectAsStateWithLifecycle()
+    val paired = pairing != null
+    val access = if (paired || !development || liveAccess is AuthState.Restoring) liveAccess else demoAccess
+    val auth: AuthRepository = if (paired) live else demoAuth
+    val dashboard = if (paired) pairedDashboard else demoDashboard
     val dashboardState by dashboard.state.collectAsStateWithLifecycle()
     val link by links.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -55,10 +67,12 @@ internal fun AuthenticatedApp(
     var demoServerAvailable by rememberSaveable { mutableStateOf(true) }
     var signInError by remember { mutableStateOf<String?>(null) }
     var actionError by remember { mutableStateOf<String?>(null) }
+    var pairingOpen by rememberSaveable { mutableStateOf(false) }
+    val pairingRequired = pairingOpen || (!development && !paired)
     val signedIn = access as? AuthState.SignedIn
     val pendingChange = access as? AuthState.PasswordChangeRequired
-    val demoAccounts = remember(development) {
-        if (development) listOf(DemoSignInAccount(MockAuthRepository.DEMO_USERNAME, MockAuthRepository.DEMO_PASSWORD))
+    val demoAccounts = remember(development, paired) {
+        if (development && !paired) listOf(DemoSignInAccount(MockAuthRepository.DEMO_USERNAME, MockAuthRepository.DEMO_PASSWORD))
         else emptyList()
     }
 
@@ -78,10 +92,11 @@ internal fun AuthenticatedApp(
 
     val signIn: @Composable (Boolean) -> Unit = { showBrand ->
         val profile = dashboardState.profile
+        key(pairing) {
         SignInScreen(
-            serverName = profile?.name ?: "Home Server",
-            serverAddress = profile?.address.orEmpty().ifBlank { "192.0.2.10" },
-            serverPlatform = "Arch Linux",
+            serverName = if (paired) identity?.name ?: "Paired Nexora server" else profile?.name ?: "Home Server",
+            serverAddress = pairing?.address ?: profile?.address.orEmpty().ifBlank { "192.0.2.10" },
+            serverPlatform = identity?.platform ?: "Arch Linux",
             initialUsername = "",
             initialRemember = false,
             error = signInError ?: (access as? AuthState.SignedOut)?.reason,
@@ -114,11 +129,17 @@ internal fun AuthenticatedApp(
                 error
             },
             showBrand = showBrand,
+            paired = paired,
+            onPairServer = { signInError = null; pairingOpen = true },
         )
+        }
     }
 
     LaunchedEffect(signedIn?.session?.id) {
-        if (signedIn != null && dashboard.state.value.profile == null) dashboard.saveProfile("Home Server", "192.0.2.10")
+        if (signedIn != null && dashboard.state.value.profile == null) {
+            if (paired) dashboard.saveProfile("Server simulation", "")
+            else dashboard.saveProfile("Home Server", "192.0.2.10")
+        }
     }
     val darkAccess = signedIn == null || startup
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -128,6 +149,7 @@ internal fun AuthenticatedApp(
             val surface = when {
                 signedIn != null -> signedIn.session.id
                 pendingChange != null -> "password-change"
+                pairingRequired -> "pairing"
                 else -> "sign-in"
             }
             MotionDestination(
@@ -140,11 +162,14 @@ internal fun AuthenticatedApp(
                         Box(contentModifier.fillMaxSize()) {
                             CompositionLocalProvider(LocalDashboardMotionReady provides !startup) {
                             NexoraApp(
-                                dashboard, notifications, development, signedIn, auth,
+                                dashboard, notifications, development, signedIn, demoAuth,
                                 onSignOut = { endSession(signedIn.session.id) },
                                 onSwitchAccount = { endSession(signedIn.session.id, switch = true) },
-                                incomingLink = link.takeUnless { startup },
+                                incomingLink = link.takeUnless { startup || paired },
                                 onLinkHandled = onLinkHandled,
+                                pairedProfile = pairing?.let {
+                                    dashboardState.profile?.copy(name = identity?.name ?: "Nexora server", address = it.address)
+                                },
                             )
                             }
                         }
@@ -158,7 +183,13 @@ internal fun AuthenticatedApp(
                             onSignOut = { endSession(pendingChange.session.id) },
                         )
                     }
-                    !startup && access is AuthState.SignedOut -> signIn(true)
+                    !startup && access is AuthState.SignedOut -> if (pairingRequired) {
+                        PairingScreen(
+                            pairing, if (!paired) (liveAccess as? AuthState.SignedOut)?.reason else null,
+                            verify = live::pair, forget = live::forget, onPaired = { pairingOpen = false },
+                            onBack = if (development || paired) ({ pairingOpen = false }) else null,
+                        )
+                    } else signIn(true)
                 }
             }
         }
@@ -171,7 +202,7 @@ internal fun AuthenticatedApp(
                         else -> access !is AuthState.Restoring
                     },
                     onComplete = { startup = false },
-                    signIn = signIn,
+                    signIn = { showBrand -> if (!pairingRequired) signIn(showBrand) },
                 )
             }
         }

@@ -1,12 +1,12 @@
 # Nexora
 
-Nexora is an Android home server manager for Arch Linux. This repository contains the [Android Demo](android/README.md) and the server installer. The future Go backend will live here and integrate with the existing Demo Mode interface.
+Nexora is an Android home server manager for Arch Linux. The Go service provides secure server pairing and administrator sign-in over NetBird. The Android app opens the existing dashboard after sign-in and labels its simulated data and controls.
 
 ## Server setup
 
-Run the wizard on a booted Arch Linux server. An SSH session from a PC on the same LAN makes it easier to open NetBird’s browser sign-in link. A local terminal works too.
+Run the wizard from a complete Nexora checkout on a booted Arch Linux server. Use a regular account with sudo access. Keep an independent LAN SSH session or local console available while applying firewall changes.
 
-You need Bash, curl, jq, Internet access, and root or sudo privileges. Certificate and QR setup also use OpenSSL and qrencode. The wizard offers to install either of those packages when missing using the existing Arch package database. For a fresh NetBird install, it uses the official CLI installer and supports its Linux x86-64, i386, and ARM64 binary targets. Arch Linux ARM and Arch Linux 32 are eligible when the required packages and matching NetBird binary are available.
+You need Bash, curl, jq, and Internet access. The wizard offers to install OpenSSL, qrencode, Go, and nftables when missing using the existing Arch package database. Go 1.25 or later is required by the backend module. The installer requires a native NetBird daemon with a kernel network interface and an IPv4 address in `100.64.0.0/10`.
 
 ```sh
 sudo pacman -S --needed curl jq openssl qrencode
@@ -19,7 +19,7 @@ Set `NEXORA_SSH_DOC_URL` to supply a link for the SSH setup instructions. The in
 
 The wizard explains how to create a dedicated service user with an Admin access token. Paste the token into its hidden prompt. It checks read access to groups and verifies the server peer against the NetBird IP and FQDN. A successful read does not establish write permissions. The wizard asks separately before disabling periodic login expiration for the verified server peer and confirms the result with a read back. [NetBird service-user and token guide](https://docs.netbird.io/manage/public-api)
 
-If you approve persistence, the validated token is written atomically to `/etc/nexora/credentials/netbird-api-token`. The credential directory is root-owned with mode `0700` and the file has mode `0600`. The future unprivileged Go service can receive it with systemd `LoadCredential=netbird-api-token:/etc/nexora/credentials/netbird-api-token` and read `netbird-api-token` under its `CREDENTIALS_DIRECTORY`. The token stays out of Android, Git, process arguments, and installer output.
+If you approve persistence, the validated token is written atomically to `/etc/nexora/credentials/netbird-api-token`. The credential directory is root-owned with mode `0700` and the file has mode `0600`. The Nexora HTTPS service cannot read it. A future local token replacement workflow and expiration notifications can build on that credential path.
 
 Rerun the wizard to check a partially completed setup or replace a token after it has been validated. It leaves existing connectivity in place and asks before writing credentials or changing the peer. Stage 1 does not configure sshd, NetBird policies, or enroll other devices.
 
@@ -36,15 +36,33 @@ The wizard stages material privately and installs it after verification. Private
 
 The installer displays the endpoints and the normalized SHA-256 fingerprint reported by `openssl x509 -noout -fingerprint -sha256` on the public CA certificate. The version 1 QR contains only the server HTTPS address on port `8443` and that CA fingerprint. It renders in the terminal with `qrencode -t ANSIUTF8 -m 4` and falls back to UTF8. Run `NEXORA_QR_FORMAT=UTF8 bash install.sh` to select that format directly. The address and fingerprint are also printed as text.
 
-Go HTTPS hosting and Android pairing are future stages. Planned renewal includes a 30-day lead time, expiration notifications, automatic renewal, manual renewal from the Android administrator tab, and emergency renewal over SSH. Renewal will preserve the original CA and fingerprint.
+### Permanent deployment
+
+The installer locates the running NetBird systemd service and interface. It inspects the current firewall and asks before adding the dedicated `inet nexora_api` nftables table. The rule drops traffic to the Nexora address and port from interfaces other than NetBird and loopback. The loopback exception is used for local HTTPS verification. The rules load before Nexora at boot. Existing firewall policies still govern allowed NetBird peers.
+
+The Go service runs as the unprivileged `nexora` user, with read-only HTTPS credentials supplied by systemd. The binary is installed at `/usr/local/bin/nexora-server`, configuration is in `/etc/nexora/config.json`, and SQLite data is private to Nexora under `/var/lib/nexora-data/`. The installer explicitly asks to create the first administrator and reads the confirmed passphrase with terminal echo disabled. Use at least 15 characters. A rerun preserves the administrator and CA. The installer verifies the candidate before replacing the working binary and restores deployed files if activation fails.
+
+After a successful installation, connect the phone to the same NetBird network, open Nexora, and scan the pairing QR or enter the printed address and CA fingerprint. Choose **Verify and pair**, then sign in as the administrator. **Remember me** encrypts the session token using Android Keystore. Use the dashboard menu to sign out. Debug builds also expose the original offline demo before pairing.
+
+The service retries its configured NetBird address after interface loss. If NetBird assigns a different address or interface, consult the server configuration, firewall rule, and certificate from LAN SSH or the console before deploying with the new address. Scheduled certificate renewal is deferred.
+
+```sh
+systemctl status nexora.service nexora-firewall.service
+journalctl -u nexora.service
+sudo nft list table inet nexora_api
+```
+
+The local installer check verifies the service's listener, trusted health endpoint, and loaded firewall rule. To verify network reachability, run the health request from a permitted NetBird peer and confirm that access to the same address and port from a routed non-NetBird interface fails. If another firewall manager reloads the whole ruleset, verify the Nexora table and reload the Nexora firewall service from the recovery connection. See the [pairing and API contract](docs/backend-api.md).
 
 ## Installer checks
 
 ```sh
 bash -n install.sh
-shellcheck install.sh tests/install-test.sh tests/install-tls-test.sh
+bash -n deploy/install-backend.sh
+shellcheck install.sh deploy/install-backend.sh tests/install-test.sh tests/install-tls-test.sh
 bash tests/install-test.sh
 bash tests/install-tls-test.sh
+(cd server && go test ./... && go vet ./...)
 ```
 
 The fixtures use simulated NetBird and Management API responses. TLS checks run the real OpenSSL and qrencode in temporary directories. See the [handoff](NEXORA_CONTEXT.md) for verification status.

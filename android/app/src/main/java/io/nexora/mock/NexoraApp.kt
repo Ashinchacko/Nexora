@@ -126,12 +126,15 @@ internal fun NexoraApp(
     onSignOut: () -> Unit,
     onSwitchAccount: () -> Unit,
     incomingLink: NexoraLink?,
-    onLinkHandled: (NexoraLink) -> Unit
+    onLinkHandled: (NexoraLink) -> Unit,
+    pairedProfile: ServerProfile? = null,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val alerts by notifications.state.collectAsStateWithLifecycle()
     val demo by model.demo.state.collectAsStateWithLifecycle()
-    val prefs = state.display; val profile = state.profile
+    val prefs = state.display; val profile = pairedProfile ?: state.profile
+    val paired = pairedProfile != null
+    val visibleSections = if (paired) sections - "Administration" else sections
     val holder = rememberSaveableStateHolder()
     val tabHolder = rememberSaveableStateHolder()
     val haptic = rememberNexoraHaptics()
@@ -310,7 +313,7 @@ internal fun NexoraApp(
         }
     }
     PredictiveBackHandler(enabled = appsNested) { events -> previewBack(events, ::backInApps) }
-    val isSection = route in sections || route == FAILED
+    val isSection = route in visibleSections || route == FAILED
     val isRoot = route in listOf("Home", "Apps", "Files", "Terminal") || isSection
     val inspected = route.substringAfter(':')
     val title = when {
@@ -364,6 +367,7 @@ internal fun NexoraApp(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(appSnackbar) },
         topBar = {
+            Column {
             if (appsNested || route in notificationRoutes) Spacer(Modifier.statusBarsPadding())
             else Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 2.dp).heightIn(min = 50.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (isRoot || profile == null) {
@@ -380,7 +384,7 @@ internal fun NexoraApp(
                         )
                         profile?.let { Text("${it.name}  ▾", style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     }
-                    Surface(shape = NexoraShape.Pill, color = MaterialTheme.colorScheme.surface, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+                    if (!paired) Surface(shape = NexoraShape.Pill, color = MaterialTheme.colorScheme.surface, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
                         Text("Demo Mode", Modifier.padding(horizontal = 7.dp, vertical = 3.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
                     }
                     if (profile != null) {
@@ -397,18 +401,26 @@ internal fun NexoraApp(
                             Icon(painterResource(R.drawable.ic_more), "Settings and host tools", Modifier.size(21.dp))
                         }
                         DropdownMenu(expanded = toolsMenu, onDismissRequest = { toolsMenu = false }) {
-                            listOf("Settings" to "Appearance & settings", "Edit profile" to "Edit server profile",
-                                "Backup" to "Backup", "Updates" to "Updates", "Reference snapshot" to "Bundled snapshot").forEach { (next, label) ->
+                            val tools = listOf("Settings" to "Appearance & settings", "Edit profile" to "Edit server profile",
+                                "Backup" to "Backup", "Updates" to "Updates", "Reference snapshot" to "Bundled snapshot")
+                            tools.filterNot { paired && it.first == "Edit profile" }.forEach { (next, label) ->
                                 DropdownMenuItem(text = { Text(label) }, onClick = { toolsMenu = false; open(next) })
                             }
                             HorizontalDivider()
                             DropdownMenuItem(text = { Text("Power controls") }, onClick = { toolsMenu = false; powerSheet = true })
+                            if (paired) DropdownMenuItem(text = { Text("Sign out") }, onClick = { toolsMenu = false; onSignOut() })
                         }
                     }
                 } else {
                     MotionIconButton(onClick = { dispatcher?.onBackPressed() ?: back() }, modifier = Modifier.semantics { contentDescription = "Back" }) { DashIcon(DashGlyph.Arrow, MaterialTheme.colorScheme.onSurface, Modifier.size(21.dp).rotate(180f)) }
                     Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
                 }
+            }
+            if (paired) Text(
+                "Server data and controls are simulated",
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
+            )
             }
         },
         bottomBar = {
@@ -431,9 +443,9 @@ internal fun NexoraApp(
             ServerSetup(profile?.name.orEmpty(), profile?.address.orEmpty(), profile != null, ::back, { name, address -> model.saveProfile(name, address); back() }, Modifier.fillMaxSize())
         } else Column(Modifier.fillMaxSize()) {
             if (isSection) {
-                val selected = if (route == FAILED) 0 else sections.indexOf(route)
+                val selected = if (route == FAILED) 0 else visibleSections.indexOf(route)
                 SecondaryScrollableTabRow(selectedTabIndex = selected, edgePadding = 6.dp) {
-                    sections.forEachIndexed { i, name ->
+                    visibleSections.forEachIndexed { i, name ->
                         val press = remember { MutableInteractionSource() }
                         Tab(
                             selected = i == selected,
@@ -684,8 +696,8 @@ internal fun NexoraApp(
                     } else LinearProgressIndicator(Modifier.fillMaxWidth())
                     route == "Terminal" -> DemoTerminalScreen(projection ?: model.demo, content)
                     route == "Settings" -> SettingsScreen(profile, prefs.theme, { theme -> model.display { it.copy(theme = theme) } }, ::open, { powerSheet = true }, content)
-                    route == "Account" -> AccountScreen(auth, profile.name, administrators, onSignOut, onSwitchAccount, content)
-                    route == "Administration" -> AdministrationScreen(auth, administrators, content)
+                    route == "Account" && !paired -> AccountScreen(auth, profile.name, administrators, onSignOut, onSwitchAccount, content)
+                    route == "Administration" && !paired -> AdministrationScreen(auth, administrators, content)
                     route == NOTIFICATIONS -> NotificationsScreen(
                         alerts, ::back, { open(NOTIFICATION_SETTINGS) },
                         { id -> persistSetting { notifications.markRead(id) } },
@@ -754,9 +766,15 @@ internal fun NexoraApp(
     if (hostSheet && profile != null) NexoraBottomSheet(onDismissRequest = { hostSheet = false }) {
         Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Text("Server profile", style = MaterialTheme.typography.titleMedium); Text(profile.name, style = MaterialTheme.typography.headlineSmall)
-            MetricLabel("${demo.host.name} · ${demo.host.os} · ${if (demo.powerState == "Running") "Online" else "Offline"}")
-            if (profile.address.isNotBlank()) MetricLabel("Address label: ${profile.address}")
-            HorizontalDivider(); MotionTextButton(onClick = { hostSheet = false; open("Edit profile") }) { Text("Edit local profile") }
+            if (paired) {
+                MetricLabel(profile.address)
+                MetricLabel("Signed in as ${auth.account.username}")
+                MotionTextButton(onClick = { hostSheet = false; onSignOut() }) { Text("Sign out") }
+            } else {
+                MetricLabel("${demo.host.name} · ${demo.host.os} · ${if (demo.powerState == "Running") "Online" else "Offline"}")
+                if (profile.address.isNotBlank()) MetricLabel("Address label: ${profile.address}")
+                HorizontalDivider(); MotionTextButton(onClick = { hostSheet = false; open("Edit profile") }) { Text("Edit local profile") }
+            }
             MotionTextButton(onClick = { hostSheet = false; open("Hardware") }) { Text("Inspect host hardware") }
         }
     }
