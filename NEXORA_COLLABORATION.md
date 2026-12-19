@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship | Remove CPU tab load average and investigate unavailable drive temperatures (2026-12-19 20:59:59 UTC) | android/app/src/main/java/io/nexora/mock/monitoring/MonitorModels.kt, android/app/src/test/java/io/nexora/mock/monitoring/CpuPresentationTest.kt, server/internal/cpu/storage_health.go, server/internal/cpu/storage_health_test.go, docs/backend-api.md, NEXORA_CONTEXT.md | codex/monitoring-readings | In progress | 2026-12-19 20:59:59 UTC |
 
 ## Handle conflicts
 
