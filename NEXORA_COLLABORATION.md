@@ -25,7 +25,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
 | Codex/ship-files | Live Files manager (2026-12-19 21:23:27 UTC) | server/internal/files/ (descendants), server/internal/cpu/storage_linux.go, server/internal/nexora/{api_test.go,https.go}, server/cmd/nexora/main.go, server/go.mod, android/app/src/main/java/io/nexora/mock/files/{live/,ui/} (descendants), android/app/src/test/java/io/nexora/mock/files/live/ (descendants), docs/file-management.md | codex/live-files | In progress. Shared integration files pending Services release. | 2026-12-19 21:23:27 UTC |
-| Codex/ship | Live systemd services (2026-12-19 21:17:53 UTC) | server/internal/nexora/{api.go,services*.go}, android/app/src/{main,test}/java/io/nexora/mock/{system/,NexoraApp.kt,ServerMetrics.kt,auth/{PairedAuthRepository.kt,PairedApi.kt}}, docs/backend-api.md, docs/service-management.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/live-services | In progress | 2026-12-19 21:17:53 UTC |
 
 ## Handle conflicts
 
@@ -53,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/ship published Services on codex/live-services at fcc3d901cb468106a1094bceb6c250a7ace8b455. Arch inventory matched systemctl, 142 JVM tests passed and owner confirmed the A015 screen. Runtime policy and live actions remain unconfigured. Reservation released.
 - 2026-12-20 Codex/ship published Btrfs monitoring on codex/btrfs-monitoring at fb63a6a. Verified both pools, Go checks and Android build plus 140 JVM tests. Temporary backend only. Reservation released.
 - 2026-12-20 Codex/ship published CPU tab and drive temperature follow-up on codex/monitoring-readings at 39a5869b525fb5091117b50e914a9b126467b21e. Android debug assembly, 154 JVM tests, Go build, full Go tests and vet passed. A015 detected without a device walkthrough. Live Arch sensor verification and deployment pending. Reservation released.
 - 2026-12-20 Codex/ship published optional Btrfs setup on master 864c5bc. 35 Python tests, installer fixtures and sparse RAID1 and RAID10 images passed. Real mounts and fstab changes remain untested. Reservations released.
