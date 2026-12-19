@@ -54,13 +54,16 @@ internal fun reduceForChart(points: List<TelemetryPoint>, budget: Int = 180): Li
     }
 }
 
-internal fun nearestAt(points: List<TelemetryPoint>, epoch: Long): Int {
+internal fun nearestAt(points: List<TelemetryPoint>, epoch: Long): Int =
+    nearestAtMillis(points, epoch * 1_000L)
+
+internal fun nearestAtMillis(points: List<TelemetryPoint>, epoch: Long): Int {
     if (points.isEmpty()) return -1
-    val index = points.binarySearchBy(epoch) { it.at.epochSecond }
+    val index = points.binarySearchBy(epoch) { it.at.toEpochMilli() }
     if (index >= 0) return index
     val right = (-index - 1).coerceIn(points.indices)
     val left = (right - 1).coerceAtLeast(0)
-    return if (abs(points[left].at.epochSecond - epoch) <= abs(points[right].at.epochSecond - epoch)) left else right
+    return if (abs(points[left].at.toEpochMilli() - epoch) <= abs(points[right].at.toEpochMilli() - epoch)) left else right
 }
 
 /** Timestamp-proportional paths; isolated samples stay visible and absent samples leave a gap. */
@@ -68,14 +71,15 @@ internal fun nearestAt(points: List<TelemetryPoint>, epoch: Long): Int {
 internal fun TelemetryChart(
     lines: List<TelemetryLine>, min: Double, max: Double, description: String, modifier: Modifier = Modifier,
     grid: Boolean = false, selected: Instant? = null, onInspect: ((Instant) -> Unit)? = null,
-    windowKey: Any? = null,
+    windowKey: Any? = null, timeWindow: ClosedRange<Instant>? = null,
 ) {
     val timeline = lines.firstOrNull()?.points.orEmpty()
     if (timeline.isEmpty()) { MetricLabel("No samples in this window"); return }
-    val begin = timeline.first().at.epochSecond
-    val end = timeline.last().at.epochSecond
-    val span = (end - begin).coerceAtLeast(1L)
-    val previousEpoch = timeline.getOrNull(timeline.lastIndex - 1)?.at?.epochSecond ?: begin
+    // A short server history only occupies the observed portion of the selected range.
+    val begin = (timeWindow?.start ?: timeline.first().at).toEpochMilli()
+    val end = timeline.last().at.toEpochMilli()
+    val span = ((timeWindow?.endInclusive?.toEpochMilli() ?: end) - begin).coerceAtLeast(1L)
+    val previousEpoch = timeline.getOrNull(timeline.lastIndex - 1)?.at?.toEpochMilli() ?: begin
     val displayed = remember(lines) { lines.map { it.copy(points = reduceForChart(it.points)) } }
     val motion = LocalNexoraMotionEnabled.current
     val motionReady = LocalDashboardMotionReady.current
@@ -109,7 +113,7 @@ internal fun TelemetryChart(
     val inspect by rememberUpdatedState<(Float, Int) -> Unit> { x, width ->
         val plotRatio = ((x - insetPx) / (width - insetPx * 2).coerceAtLeast(1f)).coerceIn(0f, 1f)
         val at = begin + (plotRatio * span).toLong()
-        onInspect?.invoke(timeline[nearestAt(timeline, at)].at)
+        onInspect?.invoke(timeline[nearestAtMillis(timeline, at)].at)
     }
     val gestures = if (onInspect == null) Modifier else Modifier
         .pointerInput(Unit) { detectTapGestures { inspect(it.x, size.width) } }
@@ -118,7 +122,7 @@ internal fun TelemetryChart(
             inspect(change.position.x, size.width)
         } }
     val inspection = rememberUpdatedState(selected)
-    val plot = remember(displayed, lines, min, max, grid, gridColor, marker, motion) {
+    val plot = remember(displayed, lines, begin, span, min, max, grid, gridColor, marker, motion) {
         Modifier.drawWithCache {
             val inset = 2.dp.toPx()
             val plotWidth = (size.width - inset * 2).coerceAtLeast(0f)
@@ -151,7 +155,7 @@ internal fun TelemetryChart(
                     if (value == null) {
                         finishRun()
                     } else {
-                        last = Offset(x(point.at.epochSecond), y(value))
+                        last = Offset(x(point.at.toEpochMilli()), y(value))
                         when (count++) {
                             0 -> first = last
                             1 -> {
@@ -168,9 +172,9 @@ internal fun TelemetryChart(
                     }
                 }
                 finishRun()
-                val latestPoint = line.points.lastOrNull()?.takeIf { it.at.epochSecond == end }
+                val latestPoint = line.points.lastOrNull()?.takeIf { it.at.toEpochMilli() == end }
                 val priorPoint = line.points.getOrNull(line.points.lastIndex - 1)
-                    ?.takeIf { it.at.epochSecond == previousEpoch }
+                    ?.takeIf { it.at.toEpochMilli() == previousEpoch }
                 val latest = latestPoint?.value?.let { Offset(x(end), y(it)) }
                 val prior = priorPoint?.value?.let { Offset(x(previousEpoch), y(it)) }
                 val latestPath = if (latest != null && prior != null) Path().apply {
@@ -203,11 +207,11 @@ internal fun TelemetryChart(
                     drawPath(geometry.path, geometry.color, alpha = opacity, style = geometry.stroke)
                     geometry.dots.forEach { dot -> drawCircle(geometry.color, dotRadius, dot, alpha = opacity) }
                 }
-                inspection.value?.takeIf { it.epochSecond in begin..end }?.let { time ->
-                    val px = x(time.epochSecond)
+                inspection.value?.takeIf { it.toEpochMilli() in begin..end }?.let { time ->
+                    val px = x(time.toEpochMilli())
                     drawLine(markerLine, Offset(px, 0f), Offset(px, size.height), 1.dp.toPx())
                     lines.forEach { line ->
-                        line.points.getOrNull(nearestAt(line.points, time.epochSecond))?.value?.let { value ->
+                        line.points.getOrNull(nearestAtMillis(line.points, time.toEpochMilli()))?.value?.let { value ->
                             val position = Offset(px, y(value))
                             drawCircle(marker, 4.dp.toPx(), position)
                             drawCircle(line.color, 2.5.dp.toPx(), position)

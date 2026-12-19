@@ -12,22 +12,23 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.nexora.mock.CpuUiState
 import io.nexora.mock.demo.*
 import io.nexora.mock.design.*
 import java.time.Instant
 
 @Composable
 internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: MonitorRange, nicId: String,
-                           onRange: (MonitorRange) -> Unit, onNic: (String) -> Unit, modifier: Modifier = Modifier) {
-    val samples = remember(state.history, range) { state.history.window(state.now, range.seconds) }
+                           onRange: (MonitorRange) -> Unit, onNic: (String) -> Unit, modifier: Modifier = Modifier,
+                           cpu: CpuUiState) {
     val nic = state.interfaces.find { it.id == nicId } ?: state.interfaces.firstOrNull()
     val tint = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.tertiary
-    val lines = remember(resource, samples, nic?.id, tint, secondary) { telemetryLines(samples, resource, nic?.id.orEmpty(), tint, secondary) }
+    val lines = rememberTelemetryLines(state, cpu, resource, range, nic?.id.orEmpty())
+    val packageTemp = cpu.current?.temperatureC
     val live = state.current
     Column(modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -47,16 +48,23 @@ internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: 
                     modifier = Modifier.motionPress(interaction), interactionSource = interaction)
             }
         }
+        if (resource.usesCpu) {
+            cpu.current?.let { MetricLabel("Updated · ${stampLabel.format(it.at)}") }
+            cpu.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+        }
         val values = when (resource) {
-            MonitorResource.Cpu -> listOf("CPU utilization" to percent(live.cpuPercent), "Package temp" to temperature(live.temperatureC))
+            MonitorResource.Cpu -> listOf("CPU utilization" to (cpu.current?.usagePercent?.let(::percent) ?: cpu.missingLabel),
+                "Package temp" to (packageTemp?.let(::temperature) ?: cpu.missingLabel))
             MonitorResource.Ram -> listOf("Used memory" to formatBytes(live.memoryUsedBytes), "Capacity" to formatBytes(state.host.ramBytes))
             MonitorResource.Swap -> listOf("Used swap" to formatBytes(live.swapUsedBytes), "Capacity" to formatBytes(state.host.swapBytes))
-            MonitorResource.Temperature -> listOf("CPU package" to temperature(live.temperatureC), "Window peak" to temperature(samples.mapNotNull { it.temperatureC }.maxOrNull()))
+            MonitorResource.Temperature -> listOf("CPU package" to (packageTemp?.let(::temperature) ?: cpu.missingLabel),
+                "Window peak" to (lines.first().points.mapNotNull { it.value }.maxOrNull()?.let(::temperature) ?: cpu.missingLabel))
             MonitorResource.Network -> listOf("↓ Download" to rate(live.network[nic?.id]?.readBytesPerSecond), "↑ Upload" to rate(live.network[nic?.id]?.writeBytesPerSecond))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             values.forEachIndexed { i, (title, value) -> MonitorPanel(Modifier.weight(1f)) {
-                val critical = resource == MonitorResource.Temperature && i == 0 && isCriticalTemperature(live.temperatureC)
+                val critical = isCriticalTemperature(packageTemp) &&
+                    ((resource == MonitorResource.Temperature && i == 0) || (resource == MonitorResource.Cpu && i == 1))
                 MetricLabel(if (critical) "Critical temperature" else title)
                 MotionValue(value, animate = !critical && value != "Unavailable", enter = true) { reading ->
                     Text(reading, color = when {
@@ -73,9 +81,11 @@ internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: 
             MonitorResource.Swap -> state.host.swapBytes / GIB.toDouble()
             else -> niceCeiling(lines.maxOfOrNull { line -> line.points.maxOfOrNull { it.value ?: 0.0 } ?: 0.0 } ?: 0.0)
         }
-        InspectHistory(lines, range, resource.unit, max, Triple(resource, range, nic?.id))
+        InspectHistory(lines, range, resource.unit, max, Triple(resource, range, nic?.id.takeIf { resource == MonitorResource.Network }),
+            timeWindow = if (resource.usesCpu) cpu.window(range) else null,
+            emptyMessage = if (resource.usesCpu) cpu.missingLabel else "No samples in this window")
         when (resource) {
-            MonitorResource.Cpu -> CpuDetails(state)
+            MonitorResource.Cpu -> CpuDetails(cpu)
             MonitorResource.Network -> if (nic != null) InfoList("Interface details", listOf(
                 "Link" to (if (state.powerState == "Off") "Host offline" else if (nic.up) "Up" else "Down"), "Interface" to nic.name, "Type" to nic.kind,
                 "IP address" to (nic.address ?: "Unavailable"), "Link speed" to (nic.speedMbps?.let { "$it Mb/s" } ?: "Unavailable"),
@@ -85,18 +95,23 @@ internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: 
                 "Page cache" to formatBytes(live.memoryCacheBytes), "Buffers" to formatBytes(live.memoryBuffersBytes), "Swap used" to formatBytes(live.swapUsedBytes), "Swap capacity" to formatBytes(state.host.swapBytes)))
             MonitorResource.Swap -> InfoList("Swap allocation", listOf("Used" to formatBytes(live.swapUsedBytes),
                 "Remaining" to formatBytes(live.swapUsedBytes?.let { state.host.swapBytes - it }), "Utilization" to percent(percentOf(live.swapUsedBytes, state.host.swapBytes))))
-            MonitorResource.Temperature -> InfoList("Thermal sensors", listOf("CPU package" to temperature(live.temperatureC)) + state.drives.map { it.model to temperature(it.temperatureC) })
+            MonitorResource.Temperature -> InfoList("Thermal sensors", listOf("CPU package" to (packageTemp?.let(::temperature) ?: cpu.missingLabel)) +
+                state.drives.map { "${it.model} · Preview" to temperature(it.temperatureC) })
         }
     }
 }
 
 @Composable
-private fun InspectHistory(lines: List<TelemetryLine>, range: MonitorRange, unit: String, max: Double, windowKey: Any) {
+private fun InspectHistory(lines: List<TelemetryLine>, range: MonitorRange, unit: String, max: Double, windowKey: Any,
+                           timeWindow: ClosedRange<Instant>?, emptyMessage: String) {
     val points = lines.firstOrNull()?.points.orEmpty()
-    if (points.isEmpty()) { MetricLabel("No samples in this window"); return }
+    if (points.isEmpty()) {
+        MonitorPanel { SectionTitle("History"); MetricLabel(emptyMessage) }
+        return
+    }
     var timestamp by rememberSaveable(windowKey) { mutableStateOf<Long?>(null) }
-    val inspecting = timestamp?.takeIf { it in points.first().at.epochSecond..points.last().at.epochSecond }
-    val index = inspecting?.let { nearestAt(points, it) } ?: points.lastIndex
+    val inspecting = timestamp?.takeIf { it in points.first().at.toEpochMilli()..points.last().at.toEpochMilli() }
+    val index = inspecting?.let { nearestAtMillis(points, it) } ?: points.lastIndex
     val at = points[index].at
     fun summary(i: Int) = lines.joinToString(" · ") { line -> "${line.name}: ${line.points[i].value?.let { "${formatNumber(it)} $unit" } ?: "Unavailable"}" }
     MonitorPanel {
@@ -111,9 +126,12 @@ private fun InspectHistory(lines: List<TelemetryLine>, range: MonitorRange, unit
             }
             TelemetryChart(lines, 0.0, max, "${range.label} history. Latest: ${summary(points.lastIndex)}. Use previous and next sample buttons to inspect.",
                 Modifier.fillMaxHeight().weight(1f), grid = true, selected = if (inspecting != null) at else null,
-                onInspect = { timestamp = it.epochSecond }, windowKey = windowKey)
+                onInspect = { timestamp = it.toEpochMilli() }, windowKey = windowKey, timeWindow = timeWindow)
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { MetricLabel(clockLabel.format(points.first().at)); MetricLabel(clockLabel.format(points.last().at)) }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            MetricLabel(clockLabel.format(timeWindow?.start ?: points.first().at))
+            MetricLabel(clockLabel.format(timeWindow?.endInclusive ?: points.last().at))
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             lines.forEach { line -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Box(Modifier.size(8.dp).background(line.color, CircleShape)); MetricLabel(line.name)
@@ -123,24 +141,25 @@ private fun InspectHistory(lines: List<TelemetryLine>, range: MonitorRange, unit
         Text(if (inspecting == null) "Latest · ${stampLabel.format(at)}" else "Sample · ${stampLabel.format(at)}", style = MaterialTheme.typography.labelLarge)
         MetricLabel(summary(index))
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            MotionTextButton(onClick = { timestamp = points[index - 1].at.epochSecond }, enabled = index > 0) { Text("Previous") }
-            MotionTextButton(onClick = { timestamp = points[index + 1].at.epochSecond }, enabled = index < points.lastIndex) { Text("Next") }
+            MotionTextButton(onClick = { timestamp = points[index - 1].at.toEpochMilli() }, enabled = index > 0) { Text("Previous") }
+            MotionTextButton(onClick = { timestamp = points[index + 1].at.toEpochMilli() }, enabled = index < points.lastIndex) { Text("Next") }
             if (inspecting != null) MotionTextButton(onClick = { timestamp = null }) { Text("Latest") }
         }
     }
 }
 
-@Composable private fun CpuDetails(state: DemoState) {
-    InfoList("Processor", listOf("Model" to state.host.cpu, "Topology" to "${state.host.cores} cores / ${state.host.threads} threads",
-        "Inventory clock" to (state.hardware.firstOrNull { it.category == "CPU" }?.detail?.substringAfterLast("·")?.trim() ?: "Unavailable"),
-        "Current frequency" to (state.current.cpuFrequencyMhz?.let { "${formatNumber(it)} MHz" } ?: "Unavailable"),
-        "Load average (1 / 5 / 15 min)" to (state.current.loadAverage?.let { listOf(it.oneMinute, it.fiveMinutes, it.fifteenMinutes).joinToString(" / ", postfix = " tasks") { n -> "%.2f".format(java.util.Locale.ROOT, n) } } ?: "Unavailable")))
+@Composable private fun CpuDetails(cpu: CpuUiState) {
+    InfoList("Processor", cpu.processorDetails())
+    val threads = cpu.current?.perCpu.orEmpty()
     MonitorPanel {
         SectionTitle("Per-thread utilization")
-        state.current.perCorePercent.forEachIndexed { index, value ->
-            Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                MetricLabel("CPU ${index}"); Box(Modifier.weight(1f)) { if (value != null) UsageBar((value / 100).toFloat()) }
-                MetricLabel(percent(value))
+        if (threads.isEmpty()) MetricLabel(cpu.missingLabel)
+        threads.toSortedMap().forEach { (id, value) ->
+            key(id) {
+                Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    MetricLabel("CPU $id"); Box(Modifier.weight(1f)) { if (value != null) UsageBar((value / 100).toFloat()) }
+                    MetricLabel(percent(value))
+                }
             }
         }
     }

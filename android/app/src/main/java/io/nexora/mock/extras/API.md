@@ -33,6 +33,6 @@ val loadAverage: LoadAverage? = null
 // LoadAverage(oneMinute: Double, fiveMinutes: Double, fifteenMinutes: Double)
 ```
 
-In this synthetic model `memoryUsedBytes` excludes cache/buffers; known values satisfy `used + cache + buffers + free == host.ramBytes`. Components are not duplicated within used. CPU frequency is MHz. Load averages are steady-state exponentially smoothed synthetic runnable/uninterruptible **task counts**, with 1/5/15-minute time constants; they are not CPU utilization. This implementation models a periodic task queue analytically, independent of CPU percentage. All new metrics remain null during sensor gaps and off-host samples. A zero-utilization current sample can validly have nonzero historical load average.
+In this synthetic model `memoryUsedBytes` excludes cache/buffers; known values satisfy `used + cache + buffers + free == host.ramBytes`. Components are not duplicated within used. CPU frequency, temperature and load in Hardware come exclusively from CpuMetrics. The corresponding preview fields remain null.
 
 `DemoExtrasTest` covers closed terminal grammar/shell rejection, in-memory reads, explicit tick semantics, implied file parents and previews, balanced memory, load semantics, and unavailable values. Existing repository/chart tests remain unchanged.

@@ -35,13 +35,15 @@ Successful responses use HTTP 200. JSON errors have an `error` field.
 | POST | `/api/v1/auth/login` | Public | `username`, bearer `token`, and `expires_at` as Unix seconds |
 | GET | `/api/v1/auth/me` | Bearer | `username` and `expires_at` as Unix seconds |
 | POST | `/api/v1/auth/logout` | Bearer | `{"revoked":true}` |
+| GET | `/api/v1/metrics/cpu` | Bearer | Current CPU snapshot |
+| GET | `/api/v1/metrics/cpu/history?range=5m` | Bearer | Recorded CPU utilization and package temperature |
 | GET | `/api/v1/server` | Bearer | Server `name`, `platform`, and API `version` |
 
 Login accepts `application/json` with `username` and `password`, within a 4 KiB request limit. Usernames are case-insensitive and contain 3–32 ASCII letters, digits, underscores, dots, or dashes, beginning with a letter or digit. Protected requests pass `Authorization: Bearer <token>`. Tokens expire after 24 hours and SQLite retains only their SHA-256 digests.
 
 | Status | Codes |
 | --- | --- |
-| 400 | `invalid_request` |
+| 400 | `invalid_request`, `invalid_range` |
 | 401 | `invalid_credentials`, `invalid_session` |
 | 404 | `not_found` |
 | 405 | `method_not_allowed` |
@@ -49,7 +51,15 @@ Login accepts `application/json` with `username` and `password`, within a 4 KiB 
 | 415 | `expected_json` |
 | 429 | `login_rate_limited` |
 | 500 | `server_error` |
+| 503 | `cpu_unavailable` |
 
 The process accepts at most six login attempts per source IP per minute, forty across the service per minute, and two simultaneous Argon2id operations. Clients should honor `Retry-After` on HTTP 429. Login limits use the direct socket address.
 
-The first administrator is provisioned locally. Account management, host operations, telemetry, certificate renewal, and NetBird Management API access are outside this API version.
+The first administrator is provisioned locally. Account management, host operations, non-CPU telemetry, certificate renewal, and NetBird Management API access are outside this API version.
+
+## CPU monitoring
+
+Both reads require the existing administrator bearer over the paired HTTPS connection. All times are server Unix milliseconds. A missing measurement is JSON null. A true idle reading is zero.
+
+- The current response carries `timestamp_ms`, `utilization_percent`, `package_temperature_celsius`, `processor`, `load_average` and `threads`. Processor fields are `model`, `physical_cores`, `logical_threads`, `base_frequency_mhz` and `current_frequency_mhz`. The load keys `1m`, `5m` and `15m` describe task counts. Each thread has its Linux `id` and nullable `utilization_percent`. IDs need not be contiguous.
+- History accepts one `range` parameter with value `1m`, `5m`, `15m`, `1h` or `24h`. The response has `timestamp_ms` for the window end and a chronological `samples` array. Each sample has `timestamp_ms`, `utilization_percent` and `package_temperature_celsius`. Use the timestamps to position points and break lines at null values. No simulated backfill.

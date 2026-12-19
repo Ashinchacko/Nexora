@@ -42,7 +42,8 @@ class WidgetSnapshotTest {
         assertNull(snapshot.ramPercent)
         assertNull(snapshot.uptimeSeconds)
         assertTrue(snapshot.interfaces.all { it.downBytesPerSecond == null && it.upBytesPerSecond == null })
-        assertTrue(snapshot.samples.any { it.cpuPercent != null })
+        assertTrue(snapshot.samples.all { it.cpuPercent == null })
+        assertTrue(snapshot.samples.any { it.ramPercent != null })
         assertEquals(snapshot, WidgetSnapshotCodec.decode(WidgetSnapshotCodec.encode(snapshot)))
     }
 

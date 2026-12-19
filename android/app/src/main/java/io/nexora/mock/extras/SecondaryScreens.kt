@@ -19,6 +19,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.nexora.mock.demo.*
+import io.nexora.mock.CpuReading
 import io.nexora.mock.design.NexoraBottomSheet
 import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.MotionTextButton
@@ -75,13 +76,27 @@ private fun number(value: Double?): String = value?.let { String.format(Locale.R
     pending?.let { process -> Confirm("Stop ${process.name}?", "PID ${process.pid}${process.serviceId?.let { " belongs to $it; that service will also stop." } ?: " will stop in the demo."}", { pending = null }) { message = repository.stopProcess(process.pid).message; pending = null } }
 }
 
-@Composable fun DemoHardwareScreen(repository: DemoRepository, modifier: Modifier = Modifier) {
+@Composable internal fun DemoHardwareScreen(repository: DemoRepository, modifier: Modifier, cpu: CpuReading?) {
     val state by repository.state.collectAsStateWithLifecycle()
     val sample = state.current
     LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { Header("Hardware", "Synthetic inventory · ${state.host.name}") }
+        item { Header("Hardware", "Preview inventory except CPU · ${state.host.name}") }
+        item {
+            InfoCard("CPU") {
+                Text(cpu?.model ?: "Unavailable")
+                Text("${cpu?.cores ?: "Unavailable"} cores / ${cpu?.threads ?: "Unavailable"} threads", style = MaterialTheme.typography.bodySmall)
+            }
+        }
         items(state.hardware, key = { it.category }) { item -> InfoCard(item.category) { Text(item.name); Text(item.detail, style = MaterialTheme.typography.bodySmall) } }
-        item { InfoCard("CPU telemetry") { Text("Current frequency: ${number(sample.cpuFrequencyMhz)} MHz"); Text("Temperature: ${number(sample.temperatureC)} °C"); Text("Runnable load average · 1 / 5 / 15 min", style = MaterialTheme.typography.labelMedium); Text(sample.loadAverage?.let { "${number(it.oneMinute)} / ${number(it.fiveMinutes)} / ${number(it.fifteenMinutes)}" } ?: "Unavailable"); Text("Task counts, not CPU utilization · ${state.host.threads} logical CPUs", style = MaterialTheme.typography.bodySmall) } }
+        item {
+            InfoCard("CPU telemetry") {
+                Text("Current frequency: " + (cpu?.frequencyMhz?.let { "${number(it)} MHz" } ?: "Unavailable"))
+                Text("Temperature: " + (cpu?.temperatureC?.let { "${number(it)} °C" } ?: "Unavailable"))
+                Text("Runnable load average · 1 / 5 / 15 min", style = MaterialTheme.typography.labelMedium)
+                Text(cpu?.loadAverage?.joinToString(" / ") { number(it) } ?: "Unavailable")
+                Text("Task counts, not CPU utilization", style = MaterialTheme.typography.bodySmall)
+            }
+        }
         item { InfoCard("Memory components") { Text("Applications/kernel: ${bytes(sample.memoryUsedBytes)}"); Text("Cache: ${bytes(sample.memoryCacheBytes)} · buffers: ${bytes(sample.memoryBuffersBytes)}"); Text("Free: ${bytes(sample.memoryFreeBytes)}"); Text("Total: ${bytes(state.host.ramBytes)} · swap: ${bytes(state.host.swapBytes)}", style = MaterialTheme.typography.bodySmall) } }
         items(state.drives, key = { it.id }) { drive -> InfoCard("${drive.id} · ${drive.kind}") { Text(drive.model); Text("${bytes(drive.capacityBytes)} · ${drive.health}", style = MaterialTheme.typography.bodySmall) } }
     }

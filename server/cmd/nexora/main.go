@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"nexora/server/internal/cpu"
 	"nexora/server/internal/nexora"
 )
 
@@ -52,14 +53,23 @@ func run() error {
 			return errors.New("provision the initial administrator before starting the server")
 		}
 		address := net.JoinHostPort(config.Address, "8443")
-		server := nexora.HTTPServer(address, pair, nexora.Handler(store, ca, config.Name))
+		sampler := cpu.NewSampler(cpu.NewReader("/"))
+		server := nexora.HTTPServer(address, pair, nexora.Handler(store, ca, config.Name, sampler))
 		listener, err := net.Listen("tcp4", address)
 		if err != nil {
 			return err
 		}
 		defer listener.Close()
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
+		sampled := make(chan struct{})
+		go func() {
+			defer close(sampled)
+			sampler.Run(ctx)
+		}()
+		defer func() {
+			stop()
+			<-sampled
+		}()
 		stopped := make(chan struct{})
 		go func() {
 			defer close(stopped)

@@ -15,6 +15,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import io.nexora.mock.CpuUiState
 import io.nexora.mock.R
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -32,15 +33,15 @@ internal enum class HomeAction { Services, Processes, Apps, Logs, Terminal, File
 @Composable
 internal fun HomeScreen(state: DemoState, profileName: String, nicId: String, storageId: String,
                        onStorageId: (String) -> Unit, onResource: (MonitorResource) -> Unit,
-                       onAction: (HomeAction) -> Unit, modifier: Modifier = Modifier, raid: RaidState?, inspectStorage: (String) -> Unit) {
+                       onAction: (HomeAction) -> Unit, modifier: Modifier = Modifier, raid: RaidState?, inspectStorage: (String) -> Unit,
+                       cpu: CpuUiState) {
     val spaces = remember(state.drives, state.partitions, state.filesystems, raid) { raid?.let { dashboardSpaces(state, it) }.orEmpty() }
     val space = raid?.let { dashboardSelection(state, it, spaces, storageId) }
     val nic = state.interfaces.find { it.id == nicId } ?: state.interfaces.firstOrNull()
-    val samples = remember(state.history) { state.history.window(state.now, 900) }
     BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
         val single = maxWidth < 300.dp || LocalDensity.current.fontScale > 1.6f
         Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            HostCard(state, profileName, onClick = { onAction(HomeAction.Host) })
+            HostCard(state, profileName, cpu, onClick = { onAction(HomeAction.Host) })
             Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { SectionTitle("Resources") }; MetricLabel("15 min trend")
             }
@@ -50,7 +51,7 @@ internal fun HomeScreen(state: DemoState, profileName: String, nicId: String, st
                     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         pair.forEach { resource ->
                             val cell = Modifier.weight(1f).fillMaxHeight()
-                            if (resource != null) ResourceTile(state, samples, resource, nic?.id.orEmpty(), cell) { onResource(resource) }
+                            if (resource != null) ResourceTile(state, cpu, resource, nic?.id.orEmpty(), cell) { onResource(resource) }
                             else if (space != null) StorageTile(space, spaces, cell, onStorageId, { inspectStorage(space.id) })
                             else Tile(cell, { onAction(HomeAction.Storage) }) { MetricLabel("Storage"); Text("No volumes") }
                         }
@@ -112,7 +113,7 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
     }
 }
 
-@Composable private fun HostCard(state: DemoState, profileName: String, onClick: () -> Unit) {
+@Composable private fun HostCard(state: DemoState, profileName: String, cpu: CpuUiState, onClick: () -> Unit) {
     val online = state.powerState == "Running"
     val uptime = Duration.between(state.host.bootedAt, state.now).toMinutes().coerceAtLeast(0)
     val statusColor = if (online) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
@@ -135,33 +136,36 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .6f))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Column(Modifier.weight(1f)) { MetricLabel("Uptime"); Text(if (online) "${uptime / 1440}d ${uptime / 60 % 24}h ${uptime % 60}m" else "Offline", style = MaterialTheme.typography.labelLarge) }
-                Column(Modifier.weight(1.35f)) { MetricLabel("Processor"); Text(state.host.cpu.removePrefix("AMD "), style = MaterialTheme.typography.labelLarge) }
+                Column(Modifier.weight(1.35f)) { MetricLabel("Processor"); Text(cpu.current?.model ?: cpu.missingLabel, style = MaterialTheme.typography.labelLarge) }
             }
         }
     }
 }
 
-@Composable private fun ResourceTile(state: DemoState, samples: List<MetricSample>, resource: MonitorResource, nicId: String, modifier: Modifier, onClick: () -> Unit) {
-    val tint = MaterialTheme.colorScheme.primary
-    val second = MaterialTheme.colorScheme.tertiary
-    val lines = remember(samples, nicId, resource, tint, second) { telemetryLines(samples, resource, nicId, tint, second) }
-    val bounds = remember(lines) {
+@Composable private fun ResourceTile(state: DemoState, cpu: CpuUiState, resource: MonitorResource, nicId: String, modifier: Modifier, onClick: () -> Unit) {
+    val range = MonitorRange.FifteenMinutes
+    val lines = rememberTelemetryLines(state, cpu, resource, range, nicId)
+    val bounds = remember(lines, resource) {
+        if (resource == MonitorResource.Cpu) return@remember 0.0 to 100.0
         val values = lines.flatMap { line -> line.points.mapNotNull { it.value } }
         val lo = values.minOrNull() ?: 0.0; val hi = values.maxOrNull() ?: 1.0
         val pad = ((hi - lo) * .12).coerceAtLeast(.02)
         (lo - pad).coerceAtLeast(0.0) to (hi + pad)
     }
     val s = state.current
+    val reading = cpu.current
     val (value, label) = when (resource) {
-        MonitorResource.Cpu -> percent(s.cpuPercent) to "${state.host.cores}C / ${state.host.threads}T · ${temperature(s.temperatureC)}"
+        MonitorResource.Cpu -> (reading?.usagePercent?.let(::percent) ?: cpu.missingLabel) to
+            if (reading == null) "CPU utilization" else "${cpu.topology(compact = true)} · ${temperature(reading.temperatureC)}"
         MonitorResource.Ram -> percent(percentOf(s.memoryUsedBytes, state.host.ramBytes)) to "${formatBytes(s.memoryUsedBytes)} / ${formatBytes(state.host.ramBytes)}"
         MonitorResource.Network -> "↓ ${rate(s.network[nicId]?.readBytesPerSecond)}" to "↑ ${rate(s.network[nicId]?.writeBytesPerSecond)} · $nicId"
         MonitorResource.Swap -> percent(percentOf(s.swapUsedBytes, state.host.swapBytes)) to "${formatBytes(s.swapUsedBytes)} / ${formatBytes(state.host.swapBytes)}"
-        MonitorResource.Temperature -> temperature(s.temperatureC) to if (isCriticalTemperature(s.temperatureC)) "Critical temperature" else "CPU package"
+        MonitorResource.Temperature -> (reading?.temperatureC?.let(::temperature) ?: cpu.missingLabel) to
+            if (isCriticalTemperature(reading?.temperatureC)) "Critical temperature" else "CPU package"
     }
     Tile(modifier, onClick) {
-        MetricLabel(resource.title)
-        val critical = resource == MonitorResource.Temperature && isCriticalTemperature(s.temperatureC)
+        MetricLabel(if (resource.usesCpu && reading != null) "${resource.title} · ${clockLabel.format(reading.at)} UTC" else resource.title)
+        val critical = resource == MonitorResource.Temperature && isCriticalTemperature(reading?.temperatureC)
         MotionValue(value, animate = !critical && value != "Unavailable", enter = true) { reading ->
             Text(
                 reading, style = if (resource == MonitorResource.Network) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
@@ -169,8 +173,11 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
                 color = if (critical) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
             )
         }
-        TelemetryChart(lines, bounds.first, bounds.second, "${resource.title}, last 15 minutes. Current $value.",
-            Modifier.fillMaxWidth().height(24.dp), windowKey = if (resource == MonitorResource.Network) nicId else resource)
+        val chart = Modifier.fillMaxWidth().height(24.dp)
+        if (resource.usesCpu && lines.first().points.isEmpty()) Spacer(chart)
+        else TelemetryChart(lines, bounds.first, bounds.second, "${resource.title}, last 15 minutes. Current $value.",
+            chart, windowKey = if (resource == MonitorResource.Network) nicId else resource,
+            timeWindow = if (resource.usesCpu) cpu.window(range) else null)
         if (critical) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 DashIcon(DashGlyph.Alert, MaterialTheme.colorScheme.error, Modifier.size(14.dp))

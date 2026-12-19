@@ -21,6 +21,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"nexora/server/internal/cpu"
 )
 
 func TestAdministratorSessionLifecycle(t *testing.T) {
@@ -43,7 +45,7 @@ func TestAdministratorSessionLifecycle(t *testing.T) {
 	}
 
 	now := time.Now()
-	a := &api{store: store, name: "Test Server", now: func() time.Time { return now }, hashing: make(chan struct{}, 2)}
+	a := &api{cpu: cpu.NewSampler(cpu.NewReader(t.TempDir())), store: store, name: "Test Server", now: func() time.Time { return now }, hashing: make(chan struct{}, 2)}
 	handler := a.routes()
 	request := func(method, path, body, token string, want int) *httptest.ResponseRecorder {
 		t.Helper()
@@ -74,11 +76,21 @@ func TestAdministratorSessionLifecycle(t *testing.T) {
 	request("GET", "/api/v1/auth/login", "", "", 405)
 	request("POST", "/api/v1/auth/login", `{"username":"owner","password":"wrong"}`, "", 401)
 	request("POST", "/api/v1/auth/login", `{"username":"owner","password":"`+strings.Repeat("x", 4200)+`"}`, "", 413)
+	request("GET", "/api/v1/metrics/cpu", "", "", 401)
+	request("GET", "/api/v1/metrics/cpu/history?range=5m", "", "", 401)
 	first := login()
+	request("GET", "/api/v1/metrics/cpu", "", first, 503)
+	for _, period := range []string{"1m", "5m", "15m", "1h", "24h"} {
+		request("GET", "/api/v1/metrics/cpu/history?range="+period, "", first, 200)
+	}
+	for _, query := range []string{"", "?range=7d", "?range=1m&range=5m"} {
+		request("GET", "/api/v1/metrics/cpu/history"+query, "", first, 400)
+	}
 	request("GET", "/api/v1/auth/me", "", first, 200)
 	request("GET", "/api/v1/server", "", first, 200)
 	request("POST", "/api/v1/auth/logout", "", first, 200)
 	request("GET", "/api/v1/auth/me", "", first, 401)
+	request("GET", "/api/v1/metrics/cpu", "", first, 401)
 	second := login()
 	if first == second {
 		t.Fatal("session tokens are repeated")
@@ -168,7 +180,7 @@ func TestHTTPSChainAndIPValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := HTTPServer(listener.Addr().String(), pair, Handler(nil, caPEM, "test"))
+	server := HTTPServer(listener.Addr().String(), pair, Handler(nil, caPEM, "test", cpu.NewSampler(cpu.NewReader(t.TempDir()))))
 	go server.ServeTLS(listener, "", "")
 	defer server.Shutdown(context.Background())
 

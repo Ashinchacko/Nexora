@@ -33,7 +33,7 @@ fun runDemoVerb(repository: DemoRepository, verb: DemoVerb): String {
     val state = repository.state.value
     return when (verb) {
         DemoVerb.Help -> "Local demo verbs only:\nhelp · status · services · processes · containers · journal · files\ncat /srv/compose.yaml\ntick <1–3600 seconds>\nNo shell, SSH, network or real host access."
-        DemoVerb.Status -> "${state.host.name} · ${state.host.os}\n${state.powerState} · ${state.now}\n${state.host.cpu} · ${state.host.cores}c/${state.host.threads}t\nCPU ${state.current.cpuPercent?.let { "%.1f%%".format(it) } ?: "Unavailable"}"
+        DemoVerb.Status -> "${state.host.name} · ${state.host.os}\n${state.powerState} · ${state.now}\nCPU: see CPU monitoring"
         DemoVerb.Services -> state.services.joinToString("\n") { "${it.status}  ${it.id}" }
         DemoVerb.Processes -> state.processes.filter { it.running }.joinToString("\n") { "${it.pid}  ${it.user}  ${it.name}" }.ifEmpty { "No running demo processes" }
         DemoVerb.Containers -> state.containers.joinToString("\n") { "${it.name}  ${it.status}  ${it.image}" }

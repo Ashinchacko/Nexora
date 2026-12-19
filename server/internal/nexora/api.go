@@ -13,11 +13,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"nexora/server/internal/cpu"
 )
 
 const Version = "0.1.0"
 
 type api struct {
+	cpu      *cpu.Sampler
 	store    *Store
 	ca       []byte
 	name     string
@@ -29,8 +32,8 @@ type api struct {
 	hashing  chan struct{}
 }
 
-func Handler(store *Store, ca []byte, name string) http.Handler {
-	a := &api{store: store, ca: ca, name: name, now: time.Now, hashing: make(chan struct{}, 2)}
+func Handler(store *Store, ca []byte, name string, sampler *cpu.Sampler) http.Handler {
+	a := &api{cpu: sampler, store: store, ca: ca, name: name, now: time.Now, hashing: make(chan struct{}, 2)}
 	return a.routes()
 }
 
@@ -44,6 +47,27 @@ func (a *api) routes() http.Handler {
 		w.Write(a.ca)
 	})
 	mux.HandleFunc("POST /api/v1/auth/login", a.login)
+	mux.HandleFunc("GET /api/v1/metrics/cpu", a.authenticated(func(w http.ResponseWriter, _ *http.Request, _ administrator, _ []byte) {
+		snapshot := a.cpu.Current()
+		if snapshot.TimestampMS == 0 || time.Since(time.UnixMilli(snapshot.TimestampMS)) > 10*time.Second {
+			apiError(w, http.StatusServiceUnavailable, "cpu_unavailable")
+			return
+		}
+		reply(w, http.StatusOK, snapshot)
+	}))
+	mux.HandleFunc("GET /api/v1/metrics/cpu/history", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+		query := r.URL.Query()
+		if len(query) != 1 || len(query["range"]) != 1 {
+			apiError(w, http.StatusBadRequest, "invalid_range")
+			return
+		}
+		history, ok := a.cpu.History(query.Get("range"))
+		if !ok {
+			apiError(w, http.StatusBadRequest, "invalid_range")
+			return
+		}
+		reply(w, http.StatusOK, history)
+	}))
 	mux.HandleFunc("GET /api/v1/auth/me", a.authenticated(func(w http.ResponseWriter, _ *http.Request, account administrator, _ []byte) {
 		reply(w, http.StatusOK, account)
 	}))

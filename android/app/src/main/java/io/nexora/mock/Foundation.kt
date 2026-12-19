@@ -91,7 +91,8 @@ internal class DashboardViewModel(private val source: SnapshotSource, private va
     private val preferences: DisplayPreferenceStore, val demo: DemoRepository,
     private val filesStore: FilesStore, private val raidStore: RaidStore, private val development: Boolean,
     private val appsStore: AppsStore = MemoryAppsStore(),
-    private val defaultProfileId: String = ServerProfile.DEMO_ID) : ViewModel() {
+    private val defaultProfileId: String = ServerProfile.DEMO_ID,
+    val cpuMetrics: CpuMetrics) : ViewModel() {
     private val stores = mutableMapOf<String, ProfileStorage>()
 
     /** Reuse one inventory/authorization boundary across navigation and rotation. */

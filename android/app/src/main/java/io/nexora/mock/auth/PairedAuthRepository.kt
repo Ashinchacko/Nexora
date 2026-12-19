@@ -1,6 +1,7 @@
 package io.nexora.mock.auth
 
 import android.content.Context
+import io.nexora.mock.monitoring.MonitorRange
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -238,6 +239,34 @@ internal class PairedAuthRepository(
             mutableConnection.value = it.connection
             token = it.rememberedToken
             remembered = token != null
+        }
+    }
+
+    /** Keep the bearer private. The caller can only select a predefined CPU resource. */
+    suspend fun cpuRequest(sessionId: String, range: MonitorRange? = null): JSONObject = serialized {
+        val epoch = currentGeneration()
+        check(hasCurrentAccess() && session?.id == sessionId)
+        val paired = checkNotNull(connection.value)
+        val bearer = checkNotNull(token)
+        val path = if (range == null) "metrics/cpu" else "metrics/cpu/history?range=${range.label}"
+        try {
+            val response = api.request(paired, path, bearer)
+            requireCurrent(epoch)
+            check(hasCurrentAccess())
+            response
+        } catch (failure: ApiFailure) {
+            if (failure.status == 401) {
+                try {
+                    clearSession(paired)
+                    grant(epoch, AuthState.SignedOut(failure.message))
+                } catch (error: Exception) {
+                    loseAccess(epoch, message(error))
+                    throw error
+                }
+            } else if (failure.status == 0) {
+                loseAccess(epoch, message(failure))
+            }
+            throw failure
         }
     }
 

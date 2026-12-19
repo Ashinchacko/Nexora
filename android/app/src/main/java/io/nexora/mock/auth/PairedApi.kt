@@ -102,11 +102,12 @@ internal class PairedApi(context: Context) : PairedTransport {
             return connection.inputStream.use { input ->
                 val output = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(1024)
+                val maxBytes = if (path.startsWith("metrics/cpu")) 512 * 1024 else 8192
                 val started = System.nanoTime()
                 while (true) {
                     val length = input.read(buffer)
                     if (length < 0) break
-                    if (output.size() + length > 8192 || System.nanoTime() - started > 3_000_000_000L) {
+                    if (output.size() + length > maxBytes || System.nanoTime() - started > 3_000_000_000L) {
                         throw ApiFailure(0, "The server response exceeded the connection limits.")
                     }
                     output.write(buffer, 0, length)

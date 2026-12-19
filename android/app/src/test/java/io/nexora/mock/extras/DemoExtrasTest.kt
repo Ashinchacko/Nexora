@@ -47,16 +47,11 @@ class DemoExtrasTest {
             } else {
                 assertEquals(state.host.ramBytes, sample.memoryUsedBytes + sample.memoryCacheBytes!! + sample.memoryBuffersBytes!! + sample.memoryFreeBytes!!)
                 assertTrue(sample.memoryFreeBytes >= 0)
-                assertTrue(sample.cpuFrequencyMhz!! in 2900.0..3700.0)
-                val load = sample.loadAverage!!
-                assertTrue(load.oneMinute in 0.0..12.0)
-                assertTrue(load.fiveMinutes in 0.0..12.0)
-                assertTrue(load.fifteenMinutes in 0.0..12.0)
+                assertNull(sample.cpuFrequencyMhz)
+                assertNull(sample.loadAverage)
             }
         }
-        // A zero-utilization instant can still retain averaged runnable-task demand.
-        assertEquals(0.0, state.current.cpuPercent!!, 0.0)
-        assertTrue(state.current.loadAverage!!.oneMinute > 0)
+        assertNull(state.current.cpuPercent)
         repo.power(PowerAction.Shutdown, confirmed = true)
         repo.advance()
         assertNull(repo.state.value.current.loadAverage)

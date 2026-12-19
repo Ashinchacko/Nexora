@@ -12,15 +12,14 @@ class DemoRepositoryTest {
         val a = repo().state.value
         assertEquals(a, repo().state.value)
         assertEquals("Arch Linux", a.host.os)
-        assertEquals(6, a.host.cores)
-        assertEquals(12, a.host.threads)
+        assertFalse(a.hardware.any { it.category == "CPU" })
         assertEquals(16 * GIB, a.host.ramBytes)
         assertEquals(8 * GIB, a.host.swapBytes)
         assertEquals(3, a.interfaces.size)
         assertEquals(4, a.drives.size)
         assertTrue(a.services.size >= 25)
         assertTrue(a.mounts.size >= 6)
-        assertEquals(0.0, a.current.cpuPercent!!, 0.0)
+        assertNull(a.current.cpuPercent)
         assertEquals(0L, a.current.swapUsedBytes)
         assertNull(a.interfaces[1].address)
         assertNull(a.filesystems.first { it.partitionId == "sdc1" }.usedBytes)
@@ -39,8 +38,8 @@ class DemoRepositoryTest {
         val initial = repository.state.value
         assertEquals(time.minusSeconds(86400), initial.history.first().at)
         assertEquals(time, initial.history.last().at)
-        assertTrue(initial.history.any { it.cpuPercent == null })
-        assertTrue(initial.history.all { it.perCorePercent.size == 12 })
+        assertTrue(initial.history.all { it.cpuPercent == null && it.temperatureC == null })
+        assertTrue(initial.history.all { it.perCorePercent.isEmpty() })
         repository.advance(86400)
         repository.advance(86400)
         val state = repository.state.value
@@ -49,7 +48,7 @@ class DemoRepositoryTest {
         assertTrue(state.history.first().at >= state.now.minusSeconds(86400))
         assertTrue(state.history.zipWithNext().all { it.first.at < it.second.at })
         state.history.forEach { sample ->
-            sample.cpuPercent?.let { assertTrue(it in 0.0..100.0) }
+            assertNull(sample.cpuPercent)
             sample.memoryUsedBytes?.let { assertTrue(it in 0..state.host.ramBytes) }
             sample.swapUsedBytes?.let { assertTrue(it in 0..state.host.swapBytes) }
         }

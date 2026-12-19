@@ -1,6 +1,7 @@
 package io.nexora.mock.auth
 
 import kotlinx.coroutines.runBlocking
+import io.nexora.mock.monitoring.MonitorRange
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -36,6 +37,12 @@ class PairedAuthRepositoryTest {
                     assertNotNull(payload)
                     if (badCredentials) throw ApiFailure(401, "Invalid credentials")
                     account().put("token", bearer)
+                }
+                "metrics/cpu", "metrics/cpu/history?range=24h" -> {
+                    assertEquals(bearer, token)
+                    assertEquals("verified-ca", connection.ca)
+                    if (invalidSession) throw ApiFailure(401, "Session expired")
+                    JSONObject()
                 }
                 "auth/me" -> {
                     assertEquals(bearer, token)
@@ -214,5 +221,28 @@ class PairedAuthRepositoryTest {
         assertEquals(f.second, f.record?.connection?.pairing)
         assertNull(f.record?.rememberedToken)
         assertTrue(repository.state.value is AuthState.SignedOut)
+    }
+
+    @Test fun cpuRequestsAreSessionBoundAndFailClosed() = runBlocking {
+        val f = Fixture()
+        val repo = f.repository()
+        assertTrue(repo.pair(f.first).success)
+        assertTrue(runCatching { repo.cpuRequest("not signed in") }.isFailure)
+        assertTrue(repo.signIn("owner", "fixture password", true).success)
+        val id = (repo.state.value as AuthState.SignedIn).session.id
+        assertTrue(runCatching { repo.cpuRequest("wrong session") }.isFailure)
+        repo.cpuRequest(id)
+        repo.cpuRequest(id, MonitorRange.Day)
+        assertEquals(listOf("metrics/cpu", "metrics/cpu/history?range=24h"), f.calls.takeLast(2))
+        f.offline = true
+        assertTrue(runCatching { repo.cpuRequest(id) }.isFailure)
+        assertTrue(repo.state.value is AuthState.ConnectionLost)
+        assertFalse(repo.hasCurrentAccess())
+        f.offline = false
+        val restored = repo.refresh() as AuthState.SignedIn
+        f.invalidSession = true
+        assertTrue(runCatching { repo.cpuRequest(restored.session.id) }.isFailure)
+        assertTrue(repo.state.value is AuthState.SignedOut)
+        assertNull(f.record?.rememberedToken)
     }
 }

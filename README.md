@@ -1,6 +1,6 @@
 # Nexora
 
-Nexora is an Android home server manager for Arch Linux. The Go service provides secure server pairing and administrator sign-in over NetBird. The Android app opens the existing dashboard after sign-in and labels its simulated data and controls.
+Nexora is an Android home server manager for Arch Linux. The Go service provides secure pairing, administrator sign-in and CPU monitoring over NetBird. CPU history starts when the backend starts and covers up to 24 hours in memory. The Android app opens the existing dashboard after sign-in and labels its simulated data and controls.
 
 ## Server setup
 

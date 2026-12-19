@@ -2,7 +2,9 @@ package io.nexora.mock.monitoring
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import io.nexora.mock.CpuUiState
 import io.nexora.mock.demo.*
 import io.nexora.mock.design.*
 import java.time.Instant
@@ -36,19 +38,73 @@ internal fun niceCeiling(value: Double): Double {
     val step = 10.0.pow(floor(log10(value))) / 2
     return ceil(value / step) * step
 }
-// Presentation threshold for the simulated CPU package reading, not a host alarm.
+// Presentation threshold only. This does not trigger host alarms.
 internal fun isCriticalTemperature(value: Double?): Boolean = value != null && value >= 95.0
 
 @Composable
 internal fun goodColor(): Color = MaterialTheme.colorScheme.onSurface
 
-internal fun telemetryLines(samples: List<MetricSample>, resource: MonitorResource, nicId: String, color: Color, second: Color): List<TelemetryLine> {
+internal val MonitorResource.usesCpu: Boolean
+    get() = this == MonitorResource.Cpu || this == MonitorResource.Temperature
+
+internal val CpuUiState.missingLabel: String
+    get() = if (loading && current == null) "Loading…" else "Unavailable"
+
+internal fun CpuUiState.topology(compact: Boolean = false): String {
+    val parts = listOfNotNull(
+        current?.cores?.let { if (compact) "${it}C" else "$it cores" },
+        current?.threads?.let { if (compact) "${it}T" else "$it threads" },
+    )
+    return parts.joinToString(" / ").ifEmpty { missingLabel }
+}
+
+internal fun CpuUiState.processorDetails(): List<Pair<String, String>> {
+    fun mhz(value: Double?) = value?.let { "${formatNumber(it)} MHz" } ?: missingLabel
+    return listOf(
+        "Model" to (current?.model ?: missingLabel),
+        "Topology" to topology(),
+        "Inventory clock" to mhz(current?.inventoryMhz),
+        "Current frequency" to mhz(current?.frequencyMhz),
+        "Load average (1 / 5 / 15 min)" to (current?.loadAverage?.joinToString(" / ", postfix = " tasks") {
+            "%.2f".format(java.util.Locale.ROOT, it)
+        } ?: missingLabel),
+    )
+}
+
+internal fun CpuUiState.window(range: MonitorRange): ClosedRange<Instant>? =
+    historyEnd?.let { it.minusSeconds(range.seconds)..it }
+
+internal fun CpuUiState.sensorLine(resource: MonitorResource, range: MonitorRange, color: Color): TelemetryLine {
+    require(resource.usesCpu)
+    val usage = resource == MonitorResource.Cpu
+    val window = window(range)
+    val points = history.mapNotNull { sample ->
+        if (window == null || sample.at !in window) null
+        else TelemetryPoint(sample.at, if (usage) sample.usagePercent else sample.temperatureC)
+    }
+    return TelemetryLine(if (usage) "Utilization" else "CPU package", color, points)
+}
+
+@Composable
+internal fun rememberTelemetryLines(
+    state: DemoState, cpu: CpuUiState, resource: MonitorResource, range: MonitorRange, nicId: String,
+): List<TelemetryLine> {
+    val color = MaterialTheme.colorScheme.primary
+    val second = MaterialTheme.colorScheme.tertiary
+    if (resource.usesCpu) return remember(cpu.history, cpu.historyEnd, range, resource, color) {
+        listOf(cpu.sensorLine(resource, range, color))
+    }
+    return remember(state.history, range, resource, nicId, color, second) {
+        previewLines(state.history.window(state.now, range.seconds), resource, nicId, color, second)
+    }
+}
+
+private fun previewLines(samples: List<MetricSample>, resource: MonitorResource, nicId: String, color: Color, second: Color): List<TelemetryLine> {
     fun line(name: String, tint: Color, value: (MetricSample) -> Double?) = TelemetryLine(name, tint, samples.map { TelemetryPoint(it.at, value(it)) })
     return when (resource) {
-        MonitorResource.Cpu -> listOf(line("Utilization", color) { it.cpuPercent })
+        MonitorResource.Cpu, MonitorResource.Temperature -> error("CPU sensors require server readings")
         MonitorResource.Ram -> listOf(line("Used RAM", color) { it.memoryUsedBytes?.div(GIB.toDouble()) })
         MonitorResource.Swap -> listOf(line("Used swap", color) { it.swapUsedBytes?.div(GIB.toDouble()) })
-        MonitorResource.Temperature -> listOf(line("CPU package", color) { it.temperatureC })
         MonitorResource.Network -> listOf(line("Download", color) { it.network[nicId]?.readBytesPerSecond?.div(1024.0) }, line("Upload", second) { it.network[nicId]?.writeBytesPerSecond?.div(1024.0) })
     }
 }

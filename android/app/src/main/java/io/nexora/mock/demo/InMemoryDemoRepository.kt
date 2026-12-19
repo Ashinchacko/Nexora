@@ -29,7 +29,7 @@ class InMemoryDemoRepository(clock: DemoClock = FixedDemoClock, private val seed
             var at = old.now.plusSeconds(minOf(5, seconds))
             while (at < now) { add(metric(at, seed, origin)); at = at.plusSeconds(5) }
             add(metric(now, seed, origin))
-        }.map { if (old.powerState == "Off") it.copy(cpuPercent = null, memoryUsedBytes = null, temperatureC = null, swapUsedBytes = null, perCorePercent = List(12) { null }, network = it.network.mapValues { Rate(null, null) }, diskIo = it.diskIo.mapValues { Rate(null, null) }, memoryCacheBytes = null, memoryBuffersBytes = null, memoryFreeBytes = null, cpuFrequencyMhz = null, loadAverage = null) else it }
+        }.map { if (old.powerState == "Off") it.copy(cpuPercent = null, memoryUsedBytes = null, temperatureC = null, swapUsedBytes = null, perCorePercent = emptyList(), network = it.network.mapValues { Rate(null, null) }, diskIo = it.diskIo.mapValues { Rate(null, null) }, memoryCacheBytes = null, memoryBuffersBytes = null, memoryFreeBytes = null, cpuFrequencyMhz = null, loadAverage = null) else it }
         val cutoff = now.minusSeconds(86400)
         mutable.value = old.copy(now = now, history = (old.history + newSamples).filter { it.at >= cutoff }.takeLast(MAX_HISTORY),
             interfaces = old.interfaces.map { nic ->
