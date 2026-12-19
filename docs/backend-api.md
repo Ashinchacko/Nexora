@@ -63,6 +63,10 @@ The process accepts at most six login attempts per source IP per minute, forty a
 
 The first administrator is provisioned locally. Account management, host operations, other telemetry, certificate renewal, and NetBird Management API access are outside this API version.
 
+## Files
+
+Authenticated Files routes are `GET /api/v1/files/locations`, `GET /api/v1/files/list`, `GET /api/v1/files/info`, `POST /api/v1/files/mkdir` and `POST /api/v1/files/rename`. The service only lists approved mounted roots and immediate directory metadata. Mount-scoped filesystem operations use the existing service identity and return the usual JSON `error` code on failure. See [Live Files setup and HTTP contract](file-management.md).
+
 ## Read-only storage
 
 The inventory response includes `timestamp_ms`, `devices` and up to 64 recent `events`. Unsupported measurements are null. The server has no storage mutation routes.

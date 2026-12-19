@@ -35,13 +35,14 @@ type StorageDevice struct {
 }
 
 type StorageFilesystem struct {
-	Label          string   `json:"label,omitempty"`
-	Type           string   `json:"type"`
-	Mounts         []string `json:"mounts"`
-	TotalBytes     *int64   `json:"total_bytes"`
-	UsedBytes      *int64   `json:"used_bytes"`
-	AvailableBytes *int64   `json:"available_bytes"`
-	Profile        string   `json:"profile"`
+	MountIDs       map[string]uint64 `json:"-"`
+	Label          string            `json:"label,omitempty"`
+	Type           string            `json:"type"`
+	Mounts         []string          `json:"mounts"`
+	TotalBytes     *int64            `json:"total_bytes"`
+	UsedBytes      *int64            `json:"used_bytes"`
+	AvailableBytes *int64            `json:"available_bytes"`
+	Profile        string            `json:"profile"`
 }
 
 func storageID(key string) string {
@@ -297,6 +298,42 @@ func readStorageUsage(fs *StorageFilesystem, path string) {
 
 var storageEscapes = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
 
+// StorageMount describes one supported local filesystem in Linux mountinfo.
+// Keep mount IDs internal so consumers can reject stale sampled mount paths.
+type StorageMount struct {
+	ID                               uint64
+	Number, Root, Path, Type, Source string
+	ReadOnly                         bool
+}
+
+func ParseStorageMounts(data string) []StorageMount {
+	var mounts []StorageMount
+	for line := range strings.Lines(data) {
+		left, right, ok := strings.Cut(line, " - ")
+		fields, info := strings.Fields(left), strings.Fields(right)
+		if !ok || len(fields) < 6 || len(info) < 3 {
+			continue
+		}
+		switch info[0] {
+		case "btrfs", "ext2", "ext3", "ext4", "vfat", "exfat", "xfs", "f2fs", "ntfs", "ntfs3", "jfs", "reiserfs", "bcachefs", "hfsplus", "udf", "iso9660":
+		default:
+			continue
+		}
+		id, err := strconv.ParseUint(fields[0], 10, 64)
+		mount, root := storageEscapes.Replace(fields[4]), storageEscapes.Replace(fields[3])
+		if err != nil || id == 0 || !filepath.IsAbs(mount) || filepath.Clean(mount) != mount ||
+			!filepath.IsAbs(root) || filepath.Clean(root) != root {
+			continue
+		}
+		options, super := strings.Split(fields[5], ","), strings.Split(info[2], ",")
+		mounts = append(mounts, StorageMount{
+			ID: id, Number: fields[2], Root: root, Path: mount, Type: info[0], Source: storageEscapes.Replace(info[1]),
+			ReadOnly: !slices.Contains(options, "rw") || !slices.Contains(super, "rw") || slices.Contains(super, "degraded"),
+		})
+	}
+	return mounts
+}
+
 type btrfsVolume struct {
 	id, profile, label string
 	active             []string
@@ -410,21 +447,11 @@ func (r *Reader) attachFilesystems(devices, owners map[string]*StorageDevice, by
 		}
 		return unique[key]
 	}
-	for line := range strings.Lines(readText(filepath.Join(r.root, "proc/self/mountinfo"))) {
-		left, right, ok := strings.Cut(line, " - ")
-		fields, info := strings.Fields(left), strings.Fields(right)
-		if !ok || len(fields) < 6 || len(info) < 2 {
-			continue
-		}
-		switch info[0] {
-		case "btrfs", "ext2", "ext3", "ext4", "vfat", "exfat", "xfs", "f2fs", "ntfs", "ntfs3", "jfs", "reiserfs", "bcachefs", "hfsplus", "udf", "iso9660":
-		default:
-			continue
-		}
-		name := byNumber[fields[2]]
-		if name == "" && strings.HasPrefix(info[1], "/dev/") {
-			name = filepath.Base(storageEscapes.Replace(info[1]))
-			if strings.HasPrefix(info[1], "/dev/mapper/") {
+	for _, m := range ParseStorageMounts(readText(filepath.Join(r.root, "proc/self/mountinfo"))) {
+		name := byNumber[m.Number]
+		if name == "" && strings.HasPrefix(m.Source, "/dev/") {
+			name = filepath.Base(m.Source)
+			if strings.HasPrefix(m.Source, "/dev/mapper/") {
 				for dev, d := range devices {
 					if d.Kind == "Logical" && d.Model == name {
 						name = dev
@@ -433,17 +460,18 @@ func (r *Reader) attachFilesystems(devices, owners map[string]*StorageDevice, by
 				}
 			}
 		}
-		mount := storageEscapes.Replace(fields[4])
-		if !filepath.IsAbs(mount) || filepath.Clean(mount) != mount {
-			continue
-		}
-		f := add(name, info[0])
+		mount := m.Path
+		f := add(name, m.Type)
 		if f == nil {
 			continue
 		}
 		if mount == "/" {
 			f.device.System = true
 		}
+		if f.fs.MountIDs == nil {
+			f.fs.MountIDs = make(map[string]uint64)
+		}
+		f.fs.MountIDs[mount] = m.ID
 		if !slices.Contains(f.fs.Mounts, mount) {
 			f.fs.Mounts = append(f.fs.Mounts, mount)
 		}

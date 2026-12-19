@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.Proxy
 import java.net.URL
@@ -22,7 +23,7 @@ import javax.net.ssl.SSLException
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
-internal class ApiFailure(val status: Int, message: String) : IOException(message)
+internal class ApiFailure(val status: Int, message: String, val code: String? = null) : IOException(message)
 
 internal interface PairedTransport {
     fun request(connection: PairedConnection, path: String, token: String? = null, payload: JSONObject? = null): JSONObject
@@ -75,7 +76,12 @@ internal class PairedApi(context: Context) : PairedTransport {
             connection.instanceFollowRedirects = false
             connection.useCaches = false
             connection.connectTimeout = 3_000
-            connection.readTimeout = when { path.startsWith("services/") -> 8_000; path == "services" -> 5_000; else -> 3_000 }
+            val filesRequest = path.startsWith("files/")
+            connection.readTimeout = when {
+                path.startsWith("services/") -> 8_000
+                path == "services" || filesRequest -> 5_000
+                else -> 3_000
+            }
             connection.setRequestProperty("Accept", if (path == "tls/ca") "application/x-pem-file" else "application/json")
             connection.setRequestProperty("Connection", "close")
             if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
@@ -93,27 +99,24 @@ internal class PairedApi(context: Context) : PairedTransport {
                 }
             }
             val status = connection.responseCode
-            if (status != 200) throw ApiFailure(status, when (status) {
-                401 -> if (path == "auth/login") "The administrator username or password is incorrect."
-                    else "Your session has expired. Sign in again."
-                429 -> "Too many sign-in attempts. Wait a minute and try again."
-                else -> "The Nexora server returned an error (HTTP $status)."
-            })
-            return connection.inputStream.use { input ->
-                val output = java.io.ByteArrayOutputStream()
-                val buffer = ByteArray(1024)
-                val maxBytes = if (path.startsWith("metrics/") || path.startsWith("storage/") || path == "services") 512 * 1024 else 8192
-                val started = System.nanoTime()
-                while (true) {
-                    val length = input.read(buffer)
-                    if (length < 0) break
-                    if (output.size() + length > maxBytes || System.nanoTime() - started > 3_000_000_000L) {
-                        throw ApiFailure(0, "The server response exceeded the connection limits.")
+            if (status != 200) {
+                val code = if (filesRequest) runCatching {
+                    connection.errorStream?.use { input ->
+                        JSONObject(readBounded(input, 1024).toString(Charsets.UTF_8)).optString("error")
                     }
-                    output.write(buffer, 0, length)
+                }.getOrNull() else null
+                val message = when (status) {
+                    401 -> if (path == "auth/login") "The administrator username or password is incorrect."
+                        else "Your session has expired. Sign in again."
+                    429 -> "Too many sign-in attempts. Wait a minute and try again."
+                    else -> "The Nexora server returned an error (HTTP $status)."
                 }
-                output.toByteArray()
+                throw ApiFailure(status, message, code)
             }
+            val maxBytes = if (path.startsWith("metrics/") || path.startsWith("storage/") || path == "services" || filesRequest) {
+                512 * 1024
+            } else 8192
+            return connection.inputStream.use { readBounded(it, maxBytes) }
         } catch (failure: ApiFailure) {
             throw failure
         } catch (_: SSLException) {
@@ -126,6 +129,21 @@ internal class PairedApi(context: Context) : PairedTransport {
         } finally {
             connection.disconnect()
         }
+    }
+
+    private fun readBounded(input: InputStream, maxBytes: Int): ByteArray {
+        val output = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(1024)
+        val started = System.nanoTime()
+        while (true) {
+            val length = input.read(buffer)
+            if (length < 0) break
+            if (output.size() + length > maxBytes || System.nanoTime() - started > 3_000_000_000L) {
+                throw ApiFailure(0, "The server response exceeded the connection limits.")
+            }
+            output.write(buffer, 0, length)
+        }
+        return output.toByteArray()
     }
 }
 

@@ -1,6 +1,7 @@
 package io.nexora.mock.auth
 
 import io.nexora.mock.ServerMetrics
+import io.nexora.mock.files.live.LiveFilesFailure
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -69,6 +70,15 @@ class PairedAuthRepositoryTest {
                 "auth/logout" -> {
                     assertEquals(bearer, token)
                     JSONObject().put("revoked", true)
+                }
+                "files/locations", "files/mkdir" -> {
+                    assertEquals(bearer, token)
+                    assertEquals("verified-ca", connection.ca)
+                    if (path == "files/mkdir") {
+                        assertEquals("Example", payload?.getString("name"))
+                        throw ApiFailure(409, "HTTP 409", "already_exists")
+                    }
+                    JSONObject().put("locations", org.json.JSONArray())
                 }
                 "server" -> {
                     assertEquals(bearer, token)
@@ -298,5 +308,28 @@ class PairedAuthRepositoryTest {
             assertTrue(repo.state.value is AuthState.SignedOut)
             assertNull(f.record?.rememberedToken)
         }
+    }
+
+    @Test fun fileRequestsReuseVerifiedSessionAndRecoverAfterDisconnection() = runBlocking {
+        val fixture = Fixture()
+        val repo = fixture.repository()
+        assertTrue(repo.pair(fixture.first).success)
+        assertTrue(repo.signIn("owner", "fixture password", true).success)
+        val id = (repo.state.value as AuthState.SignedIn).session.id
+        assertTrue(runCatching { repo.fileRequest("wrong session", "files/locations", null) }.isFailure)
+        assertTrue(runCatching { repo.fileRequest(id, "auth/me", null) }.isFailure)
+        assertEquals(0, repo.fileRequest(id, "files/locations", null).getJSONArray("locations").length())
+        val conflict = runCatching {
+            repo.fileRequest(id, "files/mkdir", JSONObject().put("name", "Example"))
+        }.exceptionOrNull() as LiveFilesFailure
+        assertEquals("already_exists", conflict.code)
+        assertTrue(repo.hasCurrentAccess())
+        fixture.offline = true
+        val offline = runCatching { repo.fileRequest(id, "files/locations", null) }.exceptionOrNull() as LiveFilesFailure
+        assertEquals("disconnected", offline.code)
+        assertTrue(repo.state.value is AuthState.ConnectionLost)
+        fixture.offline = false
+        val restored = repo.refresh() as AuthState.SignedIn
+        assertEquals(0, repo.fileRequest(restored.session.id, "files/locations", null).getJSONArray("locations").length())
     }
 }

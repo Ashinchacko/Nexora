@@ -1,0 +1,162 @@
+package io.nexora.mock.files.live
+
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.IOException
+import java.net.URLEncoder
+
+internal data class FileTarget(val locationId: String, val path: String = "")
+
+internal data class LiveLocation(
+    val id: String,
+    val name: String,
+    val mountPath: String,
+    val fsType: String,
+    val usedBytes: Long?,
+    val totalBytes: Long?,
+    val raid: String?,
+    val readOnly: Boolean,
+    val system: Boolean,
+)
+
+internal data class LiveShortcut(val label: String, val target: FileTarget)
+internal data class LiveCatalog(val locations: List<LiveLocation>, val quickAccess: List<LiveShortcut>)
+
+internal data class LiveEntry(
+    val name: String,
+    val path: String,
+    val directory: Boolean,
+    val sizeBytes: Long,
+    val modifiedMs: Long,
+    val permissions: String,
+)
+
+internal enum class FileOrder(val query: String) { Name("name"), Size("size"), Modified("modified") }
+
+internal data class LivePage(
+    val directory: LiveEntry,
+    val entries: List<LiveEntry>,
+    val nextCursor: String?,
+    val writable: Boolean,
+)
+
+internal class LiveFilesFailure(val code: String, message: String) : IOException(message)
+
+internal class LiveFilesClient(
+    private val request: suspend (String, JSONObject?) -> JSONObject,
+) {
+    suspend fun locations(): LiveCatalog = fetch("files/locations") { payload ->
+        LiveCatalog(
+            locations = payload.getJSONArray("locations").objects { location ->
+                LiveLocation(
+                    id = location.string("id"),
+                    name = location.string("name"),
+                    mountPath = location.string("mount_path"),
+                    fsType = location.string("fs_type"),
+                    usedBytes = location.nullable("used_bytes", JSONObject::integer),
+                    totalBytes = location.nullable("total_bytes", JSONObject::integer),
+                    raid = location.nullable("raid", JSONObject::string)?.takeIf { it.isNotEmpty() },
+                    readOnly = location.boolean("read_only"),
+                    system = location.boolean("system"),
+                )
+            },
+            quickAccess = payload.getJSONArray("quick_access").objects { shortcut ->
+                LiveShortcut(shortcut.string("label"), FileTarget(shortcut.string("location_id"), shortcut.string("path")))
+            },
+        )
+    }
+
+    suspend fun list(
+        target: FileTarget,
+        order: FileOrder = FileOrder.Name,
+        descending: Boolean = false,
+        hidden: Boolean = false,
+        cursor: String? = null,
+    ): LivePage {
+        val query = buildList {
+            add("sort" to order.query)
+            add("descending" to descending.toString())
+            add("hidden" to hidden.toString())
+            cursor?.let { add("cursor" to it) }
+        }
+        return fetch(queryPath("list", target, query)) { payload ->
+            val directory = payload.getJSONObject("directory").entry()
+            if (!directory.directory) throw JSONException("Expected directory metadata")
+            LivePage(
+                directory = directory,
+                entries = payload.getJSONArray("entries").objects(JSONObject::entry),
+                nextCursor = payload.nullable("next_cursor", JSONObject::string),
+                writable = payload.boolean("writable"),
+            )
+        }
+    }
+
+    suspend fun info(target: FileTarget): LiveEntry =
+        fetch(queryPath("info", target), decode = JSONObject::entryEnvelope)
+
+    suspend fun mkdir(parent: FileTarget, name: String): LiveEntry = change("mkdir", parent, name)
+
+    suspend fun rename(target: FileTarget, name: String): LiveEntry = change("rename", target, name)
+
+    private suspend fun change(action: String, target: FileTarget, name: String): LiveEntry {
+        if (!validLiveFileName(name)) throw LiveFilesFailure("invalid_name", "Enter a valid file or folder name.")
+        val body = JSONObject()
+            .put("location_id", target.locationId)
+            .put("path", target.path)
+            .put("name", name)
+        return fetch("files/$action", body, JSONObject::entryEnvelope)
+    }
+
+    private suspend fun <T> fetch(
+        path: String,
+        body: JSONObject? = null,
+        decode: (JSONObject) -> T,
+    ): T = try {
+        decode(request(path, body))
+    } catch (_: JSONException) {
+        throw LiveFilesFailure("invalid_response", "The server returned an invalid Files response.")
+    }
+
+    private fun queryPath(action: String, target: FileTarget, options: List<Pair<String, String>> = emptyList()): String {
+        val fields = listOf("location_id" to target.locationId, "path" to target.path) + options
+        val query = fields.joinToString("&") { (key, value) -> "$key=${URLEncoder.encode(value, "UTF-8")}" }
+        return "files/$action?$query"
+    }
+}
+
+internal fun validLiveFileName(name: String): Boolean =
+    name.isNotEmpty() && name != "." && name != ".." && name == name.trim() &&
+        name.none { it == '/' || it == '\\' || it.isISOControl() } &&
+        Charsets.UTF_8.newEncoder().canEncode(name) && name.toByteArray(Charsets.UTF_8).size <= 255
+
+private fun JSONObject.entryEnvelope(): LiveEntry = getJSONObject("entry").entry()
+
+private fun JSONObject.entry(): LiveEntry {
+    val directory = when (string("type")) {
+        "directory" -> true
+        "file" -> false
+        else -> throw JSONException("Unknown entry type")
+    }
+    val size = integer("size_bytes")
+    if (size < 0) throw JSONException("Negative entry size")
+    return LiveEntry(string("name"), string("path"), directory, size, integer("modified_ms"), string("permissions"))
+}
+
+internal fun JSONObject.string(key: String): String =
+    get(key) as? String ?: throw JSONException("Expected a string for $key")
+
+internal fun JSONObject.boolean(key: String): Boolean =
+    get(key) as? Boolean ?: throw JSONException("Expected a boolean for $key")
+
+internal fun JSONObject.integer(key: String): Long = when (val value = get(key)) {
+    is Int -> value.toLong()
+    is Long -> value
+    else -> throw JSONException("Expected an integer for $key")
+}
+
+private fun <T> JSONObject.nullable(key: String, decode: JSONObject.(String) -> T): T? =
+    if (get(key) === JSONObject.NULL) null else decode(key)
+
+internal fun <T> JSONArray.objects(decode: (JSONObject) -> T): List<T> =
+    List(length()) { index -> decode(getJSONObject(index)) }

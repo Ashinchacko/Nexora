@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.nexora.mock.auth.PairedConnection
+import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.auth.AuthState
 import io.nexora.mock.auth.admin.AccountScreen
 import io.nexora.mock.auth.admin.AdministrationScreen
@@ -56,8 +57,10 @@ import io.nexora.mock.apps.launcher.safeWebUrl
 import io.nexora.mock.apps.store.*
 import io.nexora.mock.design.*
 import io.nexora.mock.extras.*
+import io.nexora.mock.files.data.PreferencesFilesStore
+import io.nexora.mock.files.live.LiveFilesClient
+import io.nexora.mock.files.live.LiveFilesHistory
 import io.nexora.mock.files.ui.FilesScreen
-import io.nexora.mock.files.ui.FilesTransferClock
 import io.nexora.mock.home.*
 import io.nexora.mock.monitoring.*
 import io.nexora.mock.notifications.data.PersistentNotificationsRepository
@@ -150,7 +153,6 @@ internal fun NexoraApp(
         val loaded by produceState<ProfileStorage?>(null, model, profile?.id) { value = profile?.let { model.storageFor(it.id) } }
         loaded
     }
-    val files = storage?.files
     val raid by model.metrics.storage.collectAsStateWithLifecycle()
     val appState = storage?.apps?.state?.collectAsStateWithLifecycle()?.value
     val scope = rememberCoroutineScope()
@@ -250,7 +252,6 @@ internal fun NexoraApp(
         }
     }
     LaunchedEffect(route) { if (route in sections) systemSection = route }
-    if (files != null) FilesTransferClock(files)
     var toolsMenu by remember { mutableStateOf(false) }
     var hostSheet by rememberSaveable { mutableStateOf(false) }
     var powerSheet by rememberSaveable { mutableStateOf(false) }
@@ -483,7 +484,7 @@ internal fun NexoraApp(
                     Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
                 }
             }
-            if (!cpuDetail && !memoryDetail && !networkDetail && !storageRoute && !servicesRoute) Text(
+            if (!cpuDetail && !memoryDetail && !networkDetail && !storageRoute && !servicesRoute && route != "Files") Text(
                 if (route == "Home" || route == "Hardware") "Live resources · Management in preview" else "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
@@ -821,8 +822,17 @@ internal fun NexoraApp(
                     route == "Processes" -> DemoProcessesScreen(model.demo, content)
                     route == "Hardware" -> DemoHardwareScreen(model.demo, content, cpu.current, memory.current, raid)
                     route == "Logs" -> DemoJournalScreen(model.demo, content)
-                    route == "Files" -> if (files != null) FilesScreen(files, profile.name, content)
-                        else LinearProgressIndicator(Modifier.fillMaxWidth())
+                    route == "Files" -> {
+                        val pairing = connection.pairing
+                        val history = remember(context, pairing) {
+                            LiveFilesHistory("${pairing.fingerprint}|${pairing.address}", PreferencesFilesStore(context))
+                        }
+                        val client = remember(context, auth.session.id) {
+                            val repository = PairedAuthRepository.forContext(context)
+                            LiveFilesClient { path, payload -> repository.fileRequest(auth.session.id, path, payload) }
+                        }
+                        FilesScreen(client, history, profile.name, content)
+                    }
                     route == "Backup" || route == "Updates" -> MaintenanceScreen(model.demo, route == "Backup", content)
                     route == "Reference snapshot" -> ReferenceSnapshotScreen(state.snapshot, model::reload, content)
                 }

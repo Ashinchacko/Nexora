@@ -6,6 +6,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,6 +15,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"nexora/server/internal/files"
 )
 
 var netbirdRange = netip.MustParsePrefix("100.64.0.0/10")
@@ -40,6 +43,26 @@ func ReadConfig(path string) (Config, error) {
 		return config, errors.New("configuration requires a NetBird IPv4 address, interface and server name")
 	}
 	return config, nil
+}
+
+// ReadFileRoots loads the separate administrator policy. A missing optional
+// systemd credential uses the installer's mounted data locations in read-only mode.
+func ReadFileRoots(path string, optional bool) ([]files.RootConfig, error) {
+	f, err := os.Open(path)
+	if optional && errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open Files policy: %w", err)
+	}
+	defer f.Close()
+	const maxPolicy = 64 * 1024
+	data, err := io.ReadAll(io.LimitReader(f, maxPolicy+1))
+	var roots []files.RootConfig
+	if err != nil || len(data) > maxPolicy || DecodeJSON(strings.NewReader(string(data)), &roots) != nil || roots == nil {
+		return nil, errors.New("Files policy requires a JSON array of authorized roots")
+	}
+	return roots, nil
 }
 
 func (c Config) CheckInterface() error {
