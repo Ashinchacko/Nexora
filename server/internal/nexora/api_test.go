@@ -211,3 +211,17 @@ func TestHTTPSChainAndIPValidation(t *testing.T) {
 		t.Fatal("HTTPS did not return the public CA and the pairing TLS chain")
 	}
 }
+
+func TestHostIdentity(t *testing.T) {
+	if u := systemUptime("432100.76 9939823.54"); u == nil || *u != 432100 {
+		t.Fatal(u)
+	}
+	for _, s := range []string{"", "NaN", "-1", "invalid", "+Inf"} {
+		if systemUptime(s) != nil {
+			t.Fatal(s)
+		}
+	}
+	if platformName("NAME=linux\nPRETTY_NAME=\"Arch Linux\"") != "Arch Linux" || platformName("") != "Unavailable" {
+		t.Fatal("release")
+	}
+}

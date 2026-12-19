@@ -24,7 +24,8 @@ import androidx.compose.ui.unit.dp
 import io.nexora.mock.demo.*
 import io.nexora.mock.design.*
 import io.nexora.mock.monitoring.*
-import java.time.Duration
+import io.nexora.mock.auth.PairedConnection
+import kotlinx.coroutines.delay
 import io.nexora.mock.raid.data.*
 import io.nexora.mock.raid.ui.owner
 import io.nexora.mock.raid.ui.bytes
@@ -32,7 +33,7 @@ import io.nexora.mock.raid.ui.bytes
 internal enum class HomeAction { Services, Processes, Apps, Logs, Terminal, Files, Power, Storage, Backup, Updates, FailedServices, Host }
 
 @Composable
-internal fun HomeScreen(state: DemoState, profileName: String, nicId: String, storageId: String,
+internal fun HomeScreen(state: DemoState, connection: PairedConnection, nicId: String, storageId: String,
                        onStorageId: (String) -> Unit, onResource: (MonitorResource) -> Unit,
                        onAction: (HomeAction) -> Unit, modifier: Modifier = Modifier, raid: RaidState?, inspectStorage: (String) -> Unit,
                        cpu: CpuUiState, memory: MemoryUiState) {
@@ -42,7 +43,7 @@ internal fun HomeScreen(state: DemoState, profileName: String, nicId: String, st
     BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
         val single = maxWidth < 300.dp || LocalDensity.current.fontScale > 1.6f
         Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            HostCard(state, profileName, cpu, onClick = { onAction(HomeAction.Host) })
+            HostCard(connection, cpu, onClick = { onAction(HomeAction.Host) })
             Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { SectionTitle("Resources") }; MetricLabel("15 min trend")
             }
@@ -114,9 +115,18 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
     }
 }
 
-@Composable private fun HostCard(state: DemoState, profileName: String, cpu: CpuUiState, onClick: () -> Unit) {
-    val online = state.powerState == "Running"
-    val uptime = Duration.between(state.host.bootedAt, state.now).toMinutes().coerceAtLeast(0)
+@Composable private fun HostCard(connection: PairedConnection, cpu: CpuUiState, onClick: () -> Unit) {
+    // The parent auth gate removes Home on lost connectivity or sign-out.
+    val server = connection.server
+    val elapsed by produceState(0L, server?.observedNanos) {
+        val start = server?.observedNanos ?: return@produceState
+        while (true) {
+            value = (System.nanoTime() - start).coerceAtLeast(0) / 1_000_000_000
+            delay(1_000)
+        }
+    }
+    val online = server != null && elapsed < 20
+    val uptime = server?.uptimeSeconds?.takeIf { online }?.let { formatUptime(it + elapsed) } ?: "Unavailable"
     val statusColor = if (online) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
     ShadedCard(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -125,18 +135,18 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
                     DashIcon(DashGlyph.Host, MaterialTheme.colorScheme.primary, Modifier.size(28.dp))
                 }
                 Column(Modifier.weight(1f)) {
-                    Text(state.host.name.ifBlank { profileName }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    MetricLabel("${state.host.os} · ${state.interfaces.firstOrNull { it.up && it.address != null }?.address?.substringBefore('/') ?: "No address"}")
+                    Text(server?.hostname ?: "Unavailable", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    MetricLabel("${server?.platform ?: "Unavailable"} · ${connection.pairing.ip}")
                 }
                 Column(horizontalAlignment = Alignment.End) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Box(Modifier.size(6.dp).background(statusColor, CircleShape)); Text(if (online) "Online" else "Offline", color = statusColor, style = MaterialTheme.typography.labelMedium)
+                        Box(Modifier.size(6.dp).background(statusColor, CircleShape)); Text(if (online) "Online" else "Connecting", color = statusColor, style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .6f))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Column(Modifier.weight(1f)) { MetricLabel("Uptime"); Text(if (online) "${uptime / 1440}d ${uptime / 60 % 24}h ${uptime % 60}m" else "Offline", style = MaterialTheme.typography.labelLarge) }
+                Column(Modifier.weight(1f)) { MetricLabel("Uptime"); Text(uptime, style = MaterialTheme.typography.labelLarge) }
                 Column(Modifier.weight(1.35f)) { MetricLabel("Processor"); Text(cpu.current?.model ?: cpu.missingLabel, style = MaterialTheme.typography.labelLarge) }
             }
         }
@@ -255,4 +265,10 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
             }; DashIcon(DashGlyph.Arrow, tint, Modifier.size(15.dp))
         }
     }
+}
+
+internal fun formatUptime(seconds: Long): String = when {
+    seconds >= 86400 -> "${seconds / 86400}d ${seconds / 3600 % 24}h"
+    seconds >= 3600 -> "${seconds / 3600}h ${seconds / 60 % 60}m"
+    else -> "${seconds / 60}m ${seconds % 60}s"
 }

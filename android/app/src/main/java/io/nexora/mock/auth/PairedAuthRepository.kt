@@ -30,7 +30,11 @@ import javax.crypto.spec.GCMParameterSpec
 
 internal enum class MetricEndpoint(val path: String) { Cpu("metrics/cpu"), Memory("metrics/memory") }
 
-internal data class PairedServer(val name: String, val platform: String)
+internal data class PairedServer(
+    val name: String, val platform: String,
+    val hostname: String? = null, val uptimeSeconds: Long? = null,
+    val observedNanos: Long = System.nanoTime(),
+)
 
 internal data class PairedConnection(
     val pairing: Pairing,
@@ -134,9 +138,7 @@ internal class PairedAuthRepository(
                     val account = api.request(verified, "auth/me", current)
                     val active = asSession(account, remembered)
                     verified = verified.copy(lastVerifiedAt = now())
-                    if (session == null || verified.server == null || state.value !is AuthState.SignedIn) {
-                        verified = verified.copy(server = identity(verified, current))
-                    }
+                    verified = verified.copy(server = identity(verified, current))
                     requireCurrent(epoch)
                     saveVerified(verified)
                     enter(epoch, active)
@@ -322,7 +324,12 @@ internal class PairedAuthRepository(
         val name = identity.getString("name")
         val platform = identity.getString("platform")
         require(name.length in 1..253 && platform.length in 1..80 && (name + platform).none(Char::isISOControl))
-        return PairedServer(name, platform)
+        val hostname = identity.optString("hostname").takeIf {
+            !identity.isNull("hostname") && it.isNotBlank() && it.length <= 253 && it.none(Char::isISOControl)
+        }
+        val uptime = identity.opt("uptime_seconds")
+        val seconds = (uptime as? Number)?.takeIf { it is Long || it is Int }?.toLong()?.takeIf { it >= 0 }
+        return PairedServer(name, platform, hostname, seconds)
     }
 
     private fun revoke(connection: PairedConnection, token: String): Boolean = try {

@@ -55,7 +55,7 @@ class PairedAuthRepositoryTest {
                 }
                 "server" -> {
                     assertEquals(bearer, token)
-                    JSONObject().put("name", "Test Server").put("platform", "Arch Linux")
+                    JSONObject().put("name", "Test Server").put("platform", "Arch Linux").put("hostname", "lab").put("uptime_seconds", 2721)
                 }
                 else -> error("Unexpected API path $path")
             }
@@ -104,6 +104,8 @@ class PairedAuthRepositoryTest {
         assertTrue(repository.signIn("owner", "fixture password", false).success)
         assertEquals(listOf("health", "auth/login", "server"), f.calls)
         assertEquals("Test Server", f.record?.connection?.server?.name)
+        assertEquals("lab", f.record?.connection?.server?.hostname)
+        assertEquals(2721L, f.record?.connection?.server?.uptimeSeconds)
         assertNull(f.record?.rememberedToken)
         assertTrue(repository.hasCurrentAccess())
     }

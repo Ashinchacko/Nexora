@@ -10,6 +10,8 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -75,8 +77,15 @@ func (a *api) routes() http.Handler {
 		}
 		reply(w, http.StatusOK, map[string]bool{"revoked": true})
 	}))
+	hostname, _ := os.Hostname()
+	release, err := os.ReadFile("/etc/os-release")
+	if err != nil {
+		release, _ = os.ReadFile("/usr/lib/os-release")
+	}
+	platform := platformName(string(release))
 	mux.HandleFunc("GET /api/v1/server", a.authenticated(func(w http.ResponseWriter, _ *http.Request, _ administrator, _ []byte) {
-		reply(w, http.StatusOK, map[string]string{"name": a.name, "platform": "Arch Linux", "version": Version})
+		data, _ := os.ReadFile("/proc/uptime")
+		reply(w, http.StatusOK, map[string]any{"name": a.name, "platform": platform, "version": Version, "hostname": hostname, "uptime_seconds": systemUptime(string(data))})
 	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -227,4 +236,44 @@ func historyHandler[T any](a *api, read func(string) (T, bool)) http.HandlerFunc
 		}
 		reply(w, http.StatusOK, history)
 	})
+}
+
+func systemUptime(data string) *int64 {
+	fields := strings.Fields(data)
+	if len(fields) == 0 {
+		return nil
+	}
+	seconds, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || !(seconds >= 0 && seconds < 1<<63) {
+		return nil
+	}
+	whole := int64(seconds)
+	return &whole
+}
+
+func platformName(data string) string {
+	name := "Unavailable"
+	for line := range strings.Lines(data) {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok || (key != "PRETTY_NAME" && key != "NAME") {
+			continue
+		}
+		if strings.HasPrefix(value, "\"") {
+			decoded, err := strconv.Unquote(value)
+			if err != nil {
+				continue
+			}
+			value = decoded
+		} else {
+			value = strings.Trim(value, "'")
+		}
+		if strings.TrimSpace(value) == "" || len(value) > 80 || strings.ContainsAny(value, "\n\r\t") {
+			continue
+		}
+		name = value
+		if key == "PRETTY_NAME" {
+			break
+		}
+	}
+	return name
 }

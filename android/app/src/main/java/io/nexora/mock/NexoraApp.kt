@@ -499,7 +499,7 @@ internal fun NexoraApp(
             holder.SaveableStateProvider("${profile.id}:$route") {
                 val content = Modifier.fillMaxSize()
                 when {
-                    route == "Home" -> HomeScreen(projected, profile.name, prefs.nicId, prefs.storageId,
+                    route == "Home" -> HomeScreen(projected, connection, prefs.nicId, prefs.storageId,
                         { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, raid, ::inspectStorage, cpu = cpu, memory = memory)
                     route == "Apps" -> if (storage != null && appState != null) {
                         val actions: AppsStoreActions = storage.apps as AppsStoreActions
@@ -795,8 +795,8 @@ internal fun NexoraApp(
     }
     if (hostSheet && profile != null) NexoraBottomSheet(onDismissRequest = { hostSheet = false }) {
         Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            Text("Server profile", style = MaterialTheme.typography.titleMedium); Text(profile.name, style = MaterialTheme.typography.headlineSmall)
-            MetricLabel(profile.address)
+            Text("Server profile", style = MaterialTheme.typography.titleMedium); Text(connection.server?.hostname ?: "Unavailable", style = MaterialTheme.typography.headlineSmall)
+            MetricLabel(connection.pairing.ip)
             MetricLabel("Signed in as ${auth.account.username}")
             MotionTextButton(onClick = { hostSheet = false; open("Account") }) { Text("Server connection") }
             MotionTextButton(onClick = { hostSheet = false; open("Hardware") }) { Text("Inspect host hardware") }

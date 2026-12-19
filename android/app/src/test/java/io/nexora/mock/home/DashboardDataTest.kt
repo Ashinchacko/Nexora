@@ -8,6 +8,13 @@ import org.junit.Test
 import java.time.Instant
 
 class DashboardDataTest {
+    @Test fun uptimeUsesSystemSeconds() {
+        assertEquals("0m 0s", formatUptime(0))
+        assertEquals("45m 21s", formatUptime(2721))
+        assertEquals("6h 32m", formatUptime(23520))
+        assertEquals("3d 14h", formatUptime(309600))
+    }
+
     @Test fun physicalCapacitySeparatesUsedAvailableAndUnallocated() {
         val state = InMemoryDemoRepository().state.value
         val spaces = storageSpaces(state)

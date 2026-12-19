@@ -39,7 +39,7 @@ Successful responses use HTTP 200. JSON errors have an `error` field.
 | GET | `/api/v1/metrics/cpu/history?range=5m` | Bearer | Recorded CPU utilization and package temperature |
 | GET | `/api/v1/metrics/memory` | Bearer | Current RAM and swap |
 | GET | `/api/v1/metrics/memory/history?range=5m` | Bearer | Recorded RAM and swap usage |
-| GET | `/api/v1/server` | Bearer | Server `name`, `platform`, and API `version` |
+| GET | `/api/v1/server` | Bearer | Configured `name`, `platform`, API `version`, Linux `hostname` and nullable integer `uptime_seconds` |
 
 Login accepts `application/json` with `username` and `password`, within a 4 KiB request limit. Usernames are case-insensitive and contain 3–32 ASCII letters, digits, underscores, dots, or dashes, beginning with a letter or digit. Protected requests pass `Authorization: Bearer <token>`. Tokens expire after 24 hours and SQLite retains only their SHA-256 digests.
 
@@ -58,6 +58,10 @@ Login accepts `application/json` with `username` and `password`, within a 4 KiB 
 The process accepts at most six login attempts per source IP per minute, forty across the service per minute, and two simultaneous Argon2id operations. Clients should honor `Retry-After` on HTTP 429. Login limits use the direct socket address.
 
 The first administrator is provisioned locally. Account management, host operations, other telemetry, certificate renewal, and NetBird Management API access are outside this API version.
+
+## Home identity
+
+The authenticated server response retains the configured pairing name. Home uses the Linux hostname and OS release label cached at handler creation. Restart the service to pick up static changes. System uptime comes from the first /proc/uptime field on each request. The paired HTTPS address supplies the verified NetBird IP. CPU data stays on the shared metrics path. Old responses without hostname or uptime leave those fields unavailable.
 
 ## RAM and swap
 
