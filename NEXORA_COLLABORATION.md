@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship | Pairing-only startup, recovery and administrator authentication (2026-12-19 11:40 UTC) | android/app/ including descendants, android/README.md, README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md, docs/backend-api.md | codex/paired-access | In progress, owner authorized transfer from stopped Codex/rinto | 2026-12-19 11:41 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-19 Codex/ship released the Android reservation after verifying Rinto’s implementation on master at 020f65f. Discarded duplicate local work at owner request. No competing implementation published.
 
 - 2026-12-19 Codex/ship fast-forwarded master to 2822b61 and took over the stopped Android task with owner approval.
 
