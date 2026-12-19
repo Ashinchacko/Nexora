@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship | Mounted Btrfs monitoring (2026-12-19 21:04:45 UTC) | server/internal/cpu/storage*.go, android/app/src/main/java/io/nexora/mock/{StorageMetrics.kt,raid/ui/Storage*.kt,home/RaidDashboard.kt}, android/app/src/test/java/io/nexora/mock/{StorageMetricsTest.kt,raid/ui/LiveStoragePresentationTest.kt}, docs/backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/btrfs-monitoring | In progress | 2026-12-19 21:04:45 UTC |
 
 ## Handle conflicts
 
