@@ -25,7 +25,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
 | Codex/ship-processes | Read-only process monitoring (2026-12-19 21:36:11 UTC) | server/internal/nexora/processes*.go, android/app/src/{main,test}/java/io/nexora/mock/extras/LiveProcesses*.kt, android/app/src/main/java/io/nexora/mock/ServerMetrics.kt | codex/live-processes | In progress. Shared integration pending Files release. | 2026-12-19 21:36:11 UTC |
-| Codex/ship-files | Live Files manager (2026-12-19 21:23:27 UTC) | server/internal/files/ (descendants), server/internal/cpu/storage_linux.go, server/internal/nexora/{api_test.go,https.go}, server/cmd/nexora/main.go, server/go.mod, android/app/src/main/java/io/nexora/mock/files/{live/,ui/} (descendants), android/app/src/test/java/io/nexora/mock/files/live/ (descendants), docs/file-management.md, server/internal/nexora/api.go, android/app/src/main/java/io/nexora/mock/{NexoraApp.kt,auth/{PairedApi.kt,PairedAuthRepository.kt}}, android/app/src/test/java/io/nexora/mock/auth/PairedAuthRepositoryTest.kt, docs/backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/live-files | In progress. Services reservation released. | 2026-12-19 21:27:44 UTC |
 
 ## Handle conflicts
 
@@ -53,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/ship-files published the live Files manager on codex/live-files at c39b86d55c2e54dad29d09ab9de6bf32f7aa2d4f. Android debug assembly and 154 JVM tests, the full Go suite, vet, and backend build passed. Go file mutations used disposable directories. Live Arch deployment and phone verification remain pending. Reservations released.
 - 2026-12-20 Codex/ship published Services on codex/live-services at fcc3d901cb468106a1094bceb6c250a7ace8b455. Arch inventory matched systemctl, 142 JVM tests passed and owner confirmed the A015 screen. Runtime policy and live actions remain unconfigured. Reservation released.
 - 2026-12-20 Codex/ship published Btrfs monitoring on codex/btrfs-monitoring at fb63a6a. Verified both pools, Go checks and Android build plus 140 JVM tests. Temporary backend only. Reservation released.
 - 2026-12-20 Codex/ship published CPU tab and drive temperature follow-up on codex/monitoring-readings at 39a5869b525fb5091117b50e914a9b126467b21e. Android debug assembly, 154 JVM tests, Go build, full Go tests and vet passed. A015 detected without a device walkthrough. Live Arch sensor verification and deployment pending. Reservation released.
