@@ -16,6 +16,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.nexora.mock.CpuUiState
+import io.nexora.mock.MemoryUiState
 import io.nexora.mock.demo.*
 import io.nexora.mock.design.*
 import java.time.Instant
@@ -23,13 +24,14 @@ import java.time.Instant
 @Composable
 internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: MonitorRange, nicId: String,
                            onRange: (MonitorRange) -> Unit, onNic: (String) -> Unit, modifier: Modifier = Modifier,
-                           cpu: CpuUiState) {
+                           cpu: CpuUiState, memory: MemoryUiState) {
     val nic = state.interfaces.find { it.id == nicId } ?: state.interfaces.firstOrNull()
     val tint = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.tertiary
-    val lines = rememberTelemetryLines(state, cpu, resource, range, nic?.id.orEmpty())
+    val history = rememberMonitorHistory(state, cpu, memory, resource, range, nic?.id.orEmpty())
+    val lines = history.lines
     val packageTemp = cpu.current?.temperatureC
-    val live = state.current
+    val network = state.current.network[nic?.id]
     Column(modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (resource == MonitorResource.Network && nic != null) {
@@ -48,18 +50,23 @@ internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: 
                     modifier = Modifier.motionPress(interaction), interactionSource = interaction)
             }
         }
-        if (resource.usesCpu) {
-            cpu.current?.let { MetricLabel("Updated · ${stampLabel.format(it.at)}") }
-            cpu.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+        val (updated, error, emptyMessage) = when {
+            resource.usesCpu -> Triple(cpu.current?.at, cpu.error, cpu.missingLabel)
+            resource.usesMemory -> Triple(memory.current?.at, memory.error, memory.missingLabel)
+            else -> Triple(null, null, "No samples in this window")
         }
+        updated?.let { MetricLabel("Updated · ${stampLabel.format(it)}") }
+        error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         val values = when (resource) {
             MonitorResource.Cpu -> listOf("CPU utilization" to (cpu.current?.usagePercent?.let(::percent) ?: cpu.missingLabel),
                 "Package temp" to (packageTemp?.let(::temperature) ?: cpu.missingLabel))
-            MonitorResource.Ram -> listOf("Used memory" to formatBytes(live.memoryUsedBytes), "Capacity" to formatBytes(state.host.ramBytes))
-            MonitorResource.Swap -> listOf("Used swap" to formatBytes(live.swapUsedBytes), "Capacity" to formatBytes(state.host.swapBytes))
+            MonitorResource.Ram -> listOf("Used memory" to memory.byteLabel(memory.current?.usedBytes),
+                "Capacity" to memory.byteLabel(memory.current?.totalBytes))
+            MonitorResource.Swap -> listOf("Used swap" to memory.byteLabel(memory.current?.swapUsedBytes),
+                "Capacity" to memory.byteLabel(memory.current?.swapTotalBytes))
             MonitorResource.Temperature -> listOf("CPU package" to (packageTemp?.let(::temperature) ?: cpu.missingLabel),
                 "Window peak" to (lines.first().points.mapNotNull { it.value }.maxOrNull()?.let(::temperature) ?: cpu.missingLabel))
-            MonitorResource.Network -> listOf("↓ Download" to rate(live.network[nic?.id]?.readBytesPerSecond), "↑ Upload" to rate(live.network[nic?.id]?.writeBytesPerSecond))
+            MonitorResource.Network -> listOf("↓ Download" to rate(network?.readBytesPerSecond), "↑ Upload" to rate(network?.writeBytesPerSecond))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             values.forEachIndexed { i, (title, value) -> MonitorPanel(Modifier.weight(1f)) {
@@ -75,26 +82,19 @@ internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: 
                 }
             } }
         }
-        val max = when (resource) {
-            MonitorResource.Cpu -> 100.0
-            MonitorResource.Ram -> state.host.ramBytes / GIB.toDouble()
-            MonitorResource.Swap -> state.host.swapBytes / GIB.toDouble()
-            else -> niceCeiling(lines.maxOfOrNull { line -> line.points.maxOfOrNull { it.value ?: 0.0 } ?: 0.0 } ?: 0.0)
-        }
-        InspectHistory(lines, range, resource.unit, max, Triple(resource, range, nic?.id.takeIf { resource == MonitorResource.Network }),
-            timeWindow = if (resource.usesCpu) cpu.window(range) else null,
-            emptyMessage = if (resource.usesCpu) cpu.missingLabel else "No samples in this window")
+        val max = history.maximum ?: niceCeiling(lines.maxOfOrNull { line ->
+            line.points.maxOfOrNull { it.value ?: 0.0 } ?: 0.0
+        } ?: 0.0)
+        InspectHistory(lines, range, history.unit, max, Triple(resource, range, nic?.id.takeIf { resource == MonitorResource.Network }),
+            timeWindow = history.window, emptyMessage = emptyMessage)
         when (resource) {
             MonitorResource.Cpu -> CpuDetails(cpu)
             MonitorResource.Network -> if (nic != null) InfoList("Interface details", listOf(
                 "Link" to (if (state.powerState == "Off") "Host offline" else if (nic.up) "Up" else "Down"), "Interface" to nic.name, "Type" to nic.kind,
                 "IP address" to (nic.address ?: "Unavailable"), "Link speed" to (nic.speedMbps?.let { "$it Mb/s" } ?: "Unavailable"),
                 "Total download" to formatBytes(nic.receivedBytes), "Total upload" to formatBytes(nic.sentBytes)))
-            MonitorResource.Ram -> InfoList("Memory breakdown", listOf("Installed" to formatBytes(state.host.ramBytes),
-                "Applications / kernel" to formatBytes(live.memoryUsedBytes), "Free" to formatBytes(live.memoryFreeBytes),
-                "Page cache" to formatBytes(live.memoryCacheBytes), "Buffers" to formatBytes(live.memoryBuffersBytes), "Swap used" to formatBytes(live.swapUsedBytes), "Swap capacity" to formatBytes(state.host.swapBytes)))
-            MonitorResource.Swap -> InfoList("Swap allocation", listOf("Used" to formatBytes(live.swapUsedBytes),
-                "Remaining" to formatBytes(live.swapUsedBytes?.let { state.host.swapBytes - it }), "Utilization" to percent(percentOf(live.swapUsedBytes, state.host.swapBytes))))
+            MonitorResource.Ram -> InfoList("Memory breakdown", memory.breakdown())
+            MonitorResource.Swap -> InfoList("Swap allocation", memory.swapAllocation())
             MonitorResource.Temperature -> InfoList("Thermal sensors", listOf("CPU package" to (packageTemp?.let(::temperature) ?: cpu.missingLabel)) +
                 state.drives.map { "${it.model} · Preview" to temperature(it.temperatureC) })
         }
@@ -119,8 +119,9 @@ private fun InspectHistory(lines: List<TelemetryLine>, range: MonitorRange, unit
             Text("History", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f)); MetricLabel("${range.label} · $unit")
         }
         Row(Modifier.fillMaxWidth().height(150.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Column(Modifier.fillMaxHeight(), verticalArrangement = Arrangement.SpaceBetween, horizontalAlignment = Alignment.End) {
-                listOf(max, max / 2, 0.0).forEach { tick ->
+            Column(Modifier.fillMaxHeight(), verticalArrangement = if (max == 0.0) Arrangement.Bottom else Arrangement.SpaceBetween, horizontalAlignment = Alignment.End) {
+                val ticks = if (max == 0.0) listOf(0.0) else listOf(max, max / 2, 0.0)
+                ticks.forEach { tick ->
                     MotionValue(formatNumber(tick)) { MetricLabel(it) }
                 }
             }

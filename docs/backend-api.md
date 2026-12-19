@@ -37,6 +37,8 @@ Successful responses use HTTP 200. JSON errors have an `error` field.
 | POST | `/api/v1/auth/logout` | Bearer | `{"revoked":true}` |
 | GET | `/api/v1/metrics/cpu` | Bearer | Current CPU snapshot |
 | GET | `/api/v1/metrics/cpu/history?range=5m` | Bearer | Recorded CPU utilization and package temperature |
+| GET | `/api/v1/metrics/memory` | Bearer | Current RAM and swap |
+| GET | `/api/v1/metrics/memory/history?range=5m` | Bearer | Recorded RAM and swap usage |
 | GET | `/api/v1/server` | Bearer | Server `name`, `platform`, and API `version` |
 
 Login accepts `application/json` with `username` and `password`, within a 4 KiB request limit. Usernames are case-insensitive and contain 3–32 ASCII letters, digits, underscores, dots, or dashes, beginning with a letter or digit. Protected requests pass `Authorization: Bearer <token>`. Tokens expire after 24 hours and SQLite retains only their SHA-256 digests.
@@ -51,11 +53,21 @@ Login accepts `application/json` with `username` and `password`, within a 4 KiB 
 | 415 | `expected_json` |
 | 429 | `login_rate_limited` |
 | 500 | `server_error` |
-| 503 | `cpu_unavailable` |
+| 503 | `cpu_unavailable` or `memory_unavailable` |
 
 The process accepts at most six login attempts per source IP per minute, forty across the service per minute, and two simultaneous Argon2id operations. Clients should honor `Retry-After` on HTTP 429. Login limits use the direct socket address.
 
-The first administrator is provisioned locally. Account management, host operations, non-CPU telemetry, certificate renewal, and NetBird Management API access are outside this API version.
+The first administrator is provisioned locally. Account management, host operations, other telemetry, certificate renewal, and NetBird Management API access are outside this API version.
+
+## RAM and swap
+
+The authenticated current response uses Unix milliseconds in `timestamp_ms`. Linux /proc/meminfo kB counts become integer bytes by multiplying by 1024. Missing or inconsistent measurements are null. Disabled swap has zero capacity and usage.
+
+- `total_bytes` is MemTotal (kernel usable), `available_bytes` is MemAvailable, `free_bytes` is MemFree and `buffers_bytes` is Buffers.
+- `used_bytes` is total minus available. `usage_percent` is 100 times used divided by total.
+- `page_cache_bytes` estimates reclaimable cache as Cached + SReclaimable − Shmem. `applications_kernel_bytes` estimates the remainder after subtracting free, buffers and that cache from total. This separate breakdown includes shared memory in the remainder. Do not add it to used.
+- `swap` contains `total_bytes` (SwapTotal), `free_bytes` (SwapFree) and `used_bytes` (their difference).
+- History follows CPU range and window rules. Each sample carries `timestamp_ms`, `used_bytes` and `swap_used_bytes`. One three-second sampler retains 24 hours in RAM until restart or clock reversal. Responses select up to 300 points including gap markers.
 
 ## CPU monitoring
 

@@ -12,7 +12,7 @@ import io.nexora.mock.*
 import io.nexora.mock.R
 import io.nexora.mock.design.MotionOutlinedButton
 import io.nexora.mock.design.*
-import java.time.ZoneOffset
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 @Composable
@@ -23,7 +23,7 @@ internal fun HomeScreen(snapshot: Snapshot, name: String, onServices: () -> Unit
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(name, style = MaterialTheme.typography.headlineSmall)
             MetricLabel("${snapshot.hostName} · Bundled sample, not live")
-            MetricLabel("Collected ${DateTimeFormatter.ofPattern("dd MMM uuuu · HH:mm 'UTC'").withZone(ZoneOffset.UTC).format(snapshot.collectedAt)}")
+            MetricLabel("Collected ${DateTimeFormatter.ofPattern("dd MMM uuuu · HH:mm z").withZone(ZoneId.systemDefault()).format(snapshot.collectedAt)}")
             if (DemoFreshness.isStale(snapshot.collectedAt) || snapshot.missingCount > 0) {
                 SummaryRow(R.drawable.ic_attention, "Snapshot quality", listOfNotNull(
                     if (DemoFreshness.isStale(snapshot.collectedAt)) "Stale: ${DemoFreshness.age(snapshot.collectedAt).toMinutes()} min at fixed demo reference time" else null,

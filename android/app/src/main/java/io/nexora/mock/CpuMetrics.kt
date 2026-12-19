@@ -1,17 +1,7 @@
 package io.nexora.mock
 
-import io.nexora.mock.auth.ApiFailure
-import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.monitoring.MonitorRange
 import java.time.Instant
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 
 internal data class CpuReading(
@@ -31,14 +21,14 @@ internal data class CpuUiState(
     val error: String? = null,
 )
 
-private fun JSONObject.measurement(key: String): Double? {
+internal fun JSONObject.measurement(key: String): Double? {
     if (isNull(key)) return null
     return (get(key) as Number).toDouble().also { require(it.isFinite()) }
 }
 
 private fun JSONObject.usage() = measurement("utilization_percent")?.also { require(it in 0.0..100.0) }
 private fun JSONObject.temperature() = measurement("package_temperature_celsius")?.takeUnless { it == 0.0 }
-private fun JSONObject.timestamp() = Instant.ofEpochMilli(getLong("timestamp_ms").also { require(it > 0) })
+internal fun JSONObject.timestamp() = Instant.ofEpochMilli(getLong("timestamp_ms").also { require(it > 0) })
 private fun JSONObject.count(key: String) = if (isNull(key)) null else getInt(key).also { require(it > 0) }
 
 internal fun decodeCpu(data: JSONObject): CpuReading {
@@ -65,7 +55,12 @@ internal fun decodeCpu(data: JSONObject): CpuReading {
     )
 }
 
-internal fun decodeHistory(data: JSONObject, range: MonitorRange): Pair<Instant, List<CpuSample>> {
+internal fun decodeHistory(data: JSONObject, range: MonitorRange) =
+    recordedHistory(data, range) { at, item -> CpuSample(at, item.usage(), item.temperature()) }
+
+internal fun <T> recordedHistory(
+    data: JSONObject, range: MonitorRange, decode: (Instant, JSONObject) -> T,
+): Pair<Instant, List<T>> {
     val end = data.timestamp()
     val points = data.getJSONArray("samples")
     val start = end.minusSeconds(range.seconds)
@@ -75,43 +70,6 @@ internal fun decodeHistory(data: JSONObject, range: MonitorRange): Pair<Instant,
         val at = item.timestamp()
         require(at in start..end && (previous == null || at > previous))
         previous = at
-        CpuSample(at, item.usage(), item.temperature())
-    }
-}
-
-/** One foreground collector in the authenticated shell, shared across CPU destinations. */
-internal class CpuMetrics(private val auth: PairedAuthRepository) {
-    private val mutable = MutableStateFlow(CpuUiState())
-    val state = mutable.asStateFlow()
-
-    suspend fun observe(sessionId: String, ranges: Flow<MonitorRange?>) {
-        try {
-            ranges.collectLatest { range ->
-                // Keep the current tile steady across range changes. Never reuse another range’s graph.
-                mutable.value = CpuUiState(current = mutable.value.current)
-                while (true) {
-                    try {
-                        val current = decodeCpu(auth.cpuRequest(sessionId))
-                        currentCoroutineContext().ensureActive()
-                        val history = range?.let { decodeHistory(auth.cpuRequest(sessionId, it), it) }
-                        currentCoroutineContext().ensureActive()
-                        if (!auth.hasCurrentAccess()) return@collectLatest
-                        mutable.value = CpuUiState(current, history?.second.orEmpty(), history?.first, loading = false)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        val message = when ((failure as? ApiFailure)?.status) {
-                            404 -> "CPU monitoring requires an updated Nexora server."
-                            503 -> "CPU readings unavailable"
-                            else -> "CPU readings unavailable · Retrying"
-                        }
-                        mutable.value = CpuUiState(loading = false, error = message)
-                    }
-                    delay(3_000)
-                }
-            }
-        } finally {
-            mutable.value = CpuUiState()
-        }
+        decode(at, item)
     }
 }

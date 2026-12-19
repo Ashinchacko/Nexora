@@ -43,7 +43,8 @@ class WidgetSnapshotTest {
         assertNull(snapshot.uptimeSeconds)
         assertTrue(snapshot.interfaces.all { it.downBytesPerSecond == null && it.upBytesPerSecond == null })
         assertTrue(snapshot.samples.all { it.cpuPercent == null })
-        assertTrue(snapshot.samples.any { it.ramPercent != null })
+        assertTrue(snapshot.samples.all { it.ramPercent == null })
+        assertTrue(snapshot.samples.any { it.network.isNotEmpty() })
         assertEquals(snapshot, WidgetSnapshotCodec.decode(WidgetSnapshotCodec.encode(snapshot)))
     }
 

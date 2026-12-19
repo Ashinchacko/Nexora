@@ -4,7 +4,6 @@ import io.nexora.mock.apps.data.AppsState
 import io.nexora.mock.demo.DemoState
 import io.nexora.mock.demo.ServiceStatus
 import io.nexora.mock.home.dashboardSpaces
-import io.nexora.mock.monitoring.percentOf
 import io.nexora.mock.monitoring.window
 import io.nexora.mock.projectApps
 import io.nexora.mock.raid.data.RaidArrayStatus
@@ -126,7 +125,7 @@ internal fun projectWidgetSnapshot(
     return WidgetSnapshot(
         demo.host.name, status, Duration.between(demo.host.bootedAt, demo.now).seconds.coerceAtLeast(0).takeIf { online },
         capturedAt, demo.current.cpuPercent.takeIf { online },
-        percentOf(demo.current.memoryUsedBytes, demo.host.ramBytes).takeIf { online },
+        null,
         demo.interfaces.map { nic ->
             val rate = demo.current.network[nic.id].takeIf { online && nic.up }
             WidgetInterface(nic.id, nic.name, rate?.readBytesPerSecond, rate?.writeBytesPerSecond)
@@ -137,7 +136,7 @@ internal fun projectWidgetSnapshot(
         projected.containers.count { it.status.equals("Failed", ignoreCase = true) },
         overallStorage,
         graph.map { sample ->
-            WidgetSample(sample.at.toEpochMilli(), sample.cpuPercent, percentOf(sample.memoryUsedBytes, demo.host.ramBytes),
+            WidgetSample(sample.at.toEpochMilli(), sample.cpuPercent, null,
                 sample.network.mapValues { (_, rate) -> WidgetRate(rate.readBytesPerSecond, rate.writeBytesPerSecond) })
         },
         selectedInterface?.takeIf { id -> demo.interfaces.any { it.id == id } } ?: demo.interfaces.firstOrNull()?.id

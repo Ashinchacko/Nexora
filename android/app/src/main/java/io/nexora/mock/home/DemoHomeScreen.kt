@@ -16,6 +16,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import io.nexora.mock.CpuUiState
+import io.nexora.mock.MemoryUiState
 import io.nexora.mock.R
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -34,7 +35,7 @@ internal enum class HomeAction { Services, Processes, Apps, Logs, Terminal, File
 internal fun HomeScreen(state: DemoState, profileName: String, nicId: String, storageId: String,
                        onStorageId: (String) -> Unit, onResource: (MonitorResource) -> Unit,
                        onAction: (HomeAction) -> Unit, modifier: Modifier = Modifier, raid: RaidState?, inspectStorage: (String) -> Unit,
-                       cpu: CpuUiState) {
+                       cpu: CpuUiState, memory: MemoryUiState) {
     val spaces = remember(state.drives, state.partitions, state.filesystems, raid) { raid?.let { dashboardSpaces(state, it) }.orEmpty() }
     val space = raid?.let { dashboardSelection(state, it, spaces, storageId) }
     val nic = state.interfaces.find { it.id == nicId } ?: state.interfaces.firstOrNull()
@@ -51,7 +52,7 @@ internal fun HomeScreen(state: DemoState, profileName: String, nicId: String, st
                     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         pair.forEach { resource ->
                             val cell = Modifier.weight(1f).fillMaxHeight()
-                            if (resource != null) ResourceTile(state, cpu, resource, nic?.id.orEmpty(), cell) { onResource(resource) }
+                            if (resource != null) ResourceTile(state, cpu, memory, resource, nic?.id.orEmpty(), cell) { onResource(resource) }
                             else if (space != null) StorageTile(space, spaces, cell, onStorageId, { inspectStorage(space.id) })
                             else Tile(cell, { onAction(HomeAction.Storage) }) { MetricLabel("Storage"); Text("No volumes") }
                         }
@@ -142,11 +143,12 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
     }
 }
 
-@Composable private fun ResourceTile(state: DemoState, cpu: CpuUiState, resource: MonitorResource, nicId: String, modifier: Modifier, onClick: () -> Unit) {
+@Composable private fun ResourceTile(state: DemoState, cpu: CpuUiState, memory: MemoryUiState, resource: MonitorResource, nicId: String, modifier: Modifier, onClick: () -> Unit) {
     val range = MonitorRange.FifteenMinutes
-    val lines = rememberTelemetryLines(state, cpu, resource, range, nicId)
-    val bounds = remember(lines, resource) {
-        if (resource == MonitorResource.Cpu) return@remember 0.0 to 100.0
+    val history = rememberMonitorHistory(state, cpu, memory, resource, range, nicId)
+    val lines = history.lines
+    val bounds = remember(history) {
+        history.maximum?.let { return@remember 0.0 to it }
         val values = lines.flatMap { line -> line.points.mapNotNull { it.value } }
         val lo = values.minOrNull() ?: 0.0; val hi = values.maxOrNull() ?: 1.0
         val pad = ((hi - lo) * .12).coerceAtLeast(.02)
@@ -154,17 +156,25 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
     }
     val s = state.current
     val reading = cpu.current
+    val updated = when {
+        resource.usesCpu -> reading?.at
+        resource.usesMemory -> memory.current?.at
+        else -> null
+    }
     val (value, label) = when (resource) {
         MonitorResource.Cpu -> (reading?.usagePercent?.let(::percent) ?: cpu.missingLabel) to
             if (reading == null) "CPU utilization" else "${cpu.topology(compact = true)} · ${temperature(reading.temperatureC)}"
-        MonitorResource.Ram -> percent(percentOf(s.memoryUsedBytes, state.host.ramBytes)) to "${formatBytes(s.memoryUsedBytes)} / ${formatBytes(state.host.ramBytes)}"
+        MonitorResource.Ram, MonitorResource.Swap -> {
+            val used = if (resource == MonitorResource.Ram) memory.current?.usedBytes else memory.current?.swapUsedBytes
+            memory.usageLabel(resource) to if (memory.current == null) "Used / capacity"
+                else "${memory.byteLabel(used)} / ${memory.byteLabel(memory.capacity(resource))}"
+        }
         MonitorResource.Network -> "↓ ${rate(s.network[nicId]?.readBytesPerSecond)}" to "↑ ${rate(s.network[nicId]?.writeBytesPerSecond)} · $nicId"
-        MonitorResource.Swap -> percent(percentOf(s.swapUsedBytes, state.host.swapBytes)) to "${formatBytes(s.swapUsedBytes)} / ${formatBytes(state.host.swapBytes)}"
         MonitorResource.Temperature -> (reading?.temperatureC?.let(::temperature) ?: cpu.missingLabel) to
             if (isCriticalTemperature(reading?.temperatureC)) "Critical temperature" else "CPU package"
     }
     Tile(modifier, onClick) {
-        MetricLabel(if (resource.usesCpu && reading != null) "${resource.title} · ${clockLabel.format(reading.at)} UTC" else resource.title)
+        MetricLabel(if (updated != null) "${resource.title} · ${clockLabel.format(updated)}" else resource.title)
         val critical = resource == MonitorResource.Temperature && isCriticalTemperature(reading?.temperatureC)
         MotionValue(value, animate = !critical && value != "Unavailable", enter = true) { reading ->
             Text(
@@ -174,10 +184,10 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
             )
         }
         val chart = Modifier.fillMaxWidth().height(24.dp)
-        if (resource.usesCpu && lines.first().points.isEmpty()) Spacer(chart)
+        if (resource != MonitorResource.Network && lines.first().points.isEmpty()) Spacer(chart)
         else TelemetryChart(lines, bounds.first, bounds.second, "${resource.title}, last 15 minutes. Current $value.",
             chart, windowKey = if (resource == MonitorResource.Network) nicId else resource,
-            timeWindow = if (resource.usesCpu) cpu.window(range) else null)
+            timeWindow = history.window)
         if (critical) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 DashIcon(DashGlyph.Alert, MaterialTheme.colorScheme.error, Modifier.size(14.dp))

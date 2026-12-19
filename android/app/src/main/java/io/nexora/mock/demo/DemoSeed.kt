@@ -7,14 +7,9 @@ internal fun metric(at: Instant, seed: Long, origin: Instant): MetricSample {
     val tick = (at.epochSecond - origin.epochSecond) / 5
     val wave = sin((tick + seed % 1000).toDouble() / 13)
     val gap = tick != 0L && Math.floorMod(tick, 97L) == 0L
-    return MetricSample(at, null,
-        if (gap) null else (6.2 * GIB + wave * .3 * GIB).toLong(),
-        null, if (gap) null else 0, emptyList(),
+    return MetricSample(at, null, null, null, null, emptyList(),
         mapOf("enp3s0" to Rate(if (gap) null else (120000 + 40000 * wave).toLong(), if (gap) null else 32000), "wlp4s0" to Rate(0, 0), "docker0" to Rate(1800, 2400)),
-        mapOf("nvme0n1" to Rate(if (gap) null else (600000 + wave * 200000).toLong(), if (gap) null else 128000), "sda" to Rate(24000, 8000), "sdb" to Rate(0, 0), "sdc" to Rate(null, null)),
-        memoryCacheBytes = if (gap) null else (2.4 * GIB + wave * .15 * GIB).toLong(),
-        memoryBuffersBytes = if (gap) null else GIB / 4,
-        memoryFreeBytes = if (gap) null else 16 * GIB - (6.2 * GIB + wave * .3 * GIB).toLong() - (2.4 * GIB + wave * .15 * GIB).toLong() - GIB / 4)
+        mapOf("nvme0n1" to Rate(if (gap) null else (600000 + wave * 200000).toLong(), if (gap) null else 128000), "sda" to Rate(24000, 8000), "sdb" to Rate(0, 0), "sdc" to Rate(null, null)))
 }
 
 internal fun demoSeed(now: Instant, seed: Long): DemoState {
@@ -35,7 +30,7 @@ internal fun demoSeed(now: Instant, seed: Long): DemoState {
         services.filter { it.pid != null }.map { DemoProcess(it.pid!!, it.id.removeSuffix(".service"), it.user, it.cpuPercent, it.memoryBytes, it.id) } + DemoProcess(1900, "demo-worker", "nexora", 0.0, 0),
         listOf(DemoContainer("web", "nexora-web", "nginx:stable", "Running", "8080 → 80", 64 * 1048576L, 0.4), DemoContainer("db", "postgres", "postgres:17", "Running", "5432 (internal)", 256 * 1048576L, 1.2), DemoContainer("cache", "redis", "redis:7", "Stopped", "6379 (internal)", 0, 0.0)),
         listOf(DemoFile("/srv", true, null, now.minusSeconds(7200), "drwxr-xr-x", "root"), DemoFile("/srv/compose.yaml", false, 420, now.minusSeconds(7200), "-rw-r--r--", "nexora", "# Offline demo preview\nservices:\n  web:\n    image: nginx:stable"), DemoFile("/var/log/demo.log", false, 1024, now, "-rw-r-----", "root", "Nexora offline simulation; no host files are read."), DemoFile("/home/nexora", true, null, now, "drwxr-xr-x", "nexora")),
-        listOf(Hardware("Memory", "DDR4-3200", "2 × 8 GiB · 16 GiB total"), Hardware("GPU", "AMD Radeon Graphics", "Integrated Vega 7"), Hardware("Board", "ASRock B550M Pro4", "UEFI · demo inventory")),
+        listOf(Hardware("GPU", "AMD Radeon Graphics", "Integrated Vega 7"), Hardware("Board", "ASRock B550M Pro4", "UEFI · demo inventory")),
         Updates(7, 2, listOf("linux-lts", "openssl", "curl", "systemd", "nginx", "git", "tzdata"), now.minusSeconds(1800)),
         BackupHealth("Failed", now.minusSeconds(3600), now.minusSeconds(90000), 120 * GIB, "/backup", "Last scheduled backup failed; previous restore point available"))
 }

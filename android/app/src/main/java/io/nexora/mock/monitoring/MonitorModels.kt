@@ -5,24 +5,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import io.nexora.mock.CpuUiState
+import io.nexora.mock.MemoryUiState
 import io.nexora.mock.demo.*
 import io.nexora.mock.design.*
 import java.time.Instant
-import java.time.ZoneOffset
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.log10
 import kotlin.math.pow
 
-internal enum class MonitorResource(val title: String, val unit: String) {
-    Cpu("CPU", "%"), Ram("RAM", "GiB"), Network("Network", "KiB/s"), Swap("Swap", "GiB"), Temperature("Temperature", "°C")
+internal enum class MonitorResource(val title: String) {
+    Cpu("CPU"), Ram("RAM"), Network("Network"), Swap("Swap"), Temperature("Temperature")
 }
 internal enum class MonitorRange(val label: String, val seconds: Long) {
     Minute("1m", 60), FiveMinutes("5m", 300), FifteenMinutes("15m", 900), Hour("1h", 3600), Day("24h", 86400)
 }
-internal val clockLabel: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneOffset.UTC)
-internal val stampLabel: DateTimeFormatter = DateTimeFormatter.ofPattern("dd MMM · HH:mm:ss 'UTC'").withZone(ZoneOffset.UTC)
+private val clockPattern = DateTimeFormatter.ofPattern("HH:mm:ss")
+private val stampPattern = DateTimeFormatter.ofPattern("dd MMM · HH:mm:ss z")
+// The phone's time zone can change while the process stays alive.
+internal val clockLabel: DateTimeFormatter get() = clockPattern.withZone(ZoneId.systemDefault())
+internal val stampLabel: DateTimeFormatter get() = stampPattern.withZone(ZoneId.systemDefault())
 internal fun percent(value: Double?) = value?.let { "${formatNumber(it)}%" } ?: "Unavailable"
 internal fun temperature(value: Double?) = value?.let { "${formatNumber(it)} °C" } ?: "Unavailable"
 internal fun rate(value: Long?) = value?.let { "${formatBytes(it)}/s" } ?: "Unavailable"
@@ -46,6 +50,9 @@ internal fun goodColor(): Color = MaterialTheme.colorScheme.onSurface
 
 internal val MonitorResource.usesCpu: Boolean
     get() = this == MonitorResource.Cpu || this == MonitorResource.Temperature
+
+internal val MonitorResource.usesMemory: Boolean
+    get() = this == MonitorResource.Ram || this == MonitorResource.Swap
 
 internal val CpuUiState.missingLabel: String
     get() = if (loading && current == null) "Loading…" else "Unavailable"
@@ -85,26 +92,36 @@ internal fun CpuUiState.sensorLine(resource: MonitorResource, range: MonitorRang
     return TelemetryLine(if (usage) "Utilization" else "CPU package", color, points)
 }
 
+internal data class MonitorHistory(
+    val lines: List<TelemetryLine>,
+    val unit: String,
+    val maximum: Double? = null,
+    val window: ClosedRange<Instant>? = null,
+)
+
 @Composable
-internal fun rememberTelemetryLines(
-    state: DemoState, cpu: CpuUiState, resource: MonitorResource, range: MonitorRange, nicId: String,
-): List<TelemetryLine> {
+internal fun rememberMonitorHistory(
+    state: DemoState, cpu: CpuUiState, memory: MemoryUiState, resource: MonitorResource, range: MonitorRange, nicId: String,
+): MonitorHistory {
     val color = MaterialTheme.colorScheme.primary
     val second = MaterialTheme.colorScheme.tertiary
-    if (resource.usesCpu) return remember(cpu.history, cpu.historyEnd, range, resource, color) {
-        listOf(cpu.sensorLine(resource, range, color))
-    }
-    return remember(state.history, range, resource, nicId, color, second) {
-        previewLines(state.history.window(state.now, range.seconds), resource, nicId, color, second)
-    }
-}
-
-private fun previewLines(samples: List<MetricSample>, resource: MonitorResource, nicId: String, color: Color, second: Color): List<TelemetryLine> {
-    fun line(name: String, tint: Color, value: (MetricSample) -> Double?) = TelemetryLine(name, tint, samples.map { TelemetryPoint(it.at, value(it)) })
     return when (resource) {
-        MonitorResource.Cpu, MonitorResource.Temperature -> error("CPU sensors require server readings")
-        MonitorResource.Ram -> listOf(line("Used RAM", color) { it.memoryUsedBytes?.div(GIB.toDouble()) })
-        MonitorResource.Swap -> listOf(line("Used swap", color) { it.swapUsedBytes?.div(GIB.toDouble()) })
-        MonitorResource.Network -> listOf(line("Download", color) { it.network[nicId]?.readBytesPerSecond?.div(1024.0) }, line("Upload", second) { it.network[nicId]?.writeBytesPerSecond?.div(1024.0) })
+        MonitorResource.Cpu, MonitorResource.Temperature -> remember(cpu.history, cpu.historyEnd, range, resource, color) {
+            val usage = resource == MonitorResource.Cpu
+            MonitorHistory(listOf(cpu.sensorLine(resource, range, color)), if (usage) "%" else "°C",
+                if (usage) 100.0 else null, cpu.window(range))
+        }
+        MonitorResource.Ram, MonitorResource.Swap ->
+            remember(memory.history, memory.historyEnd, memory.capacity(resource), range, resource, color) {
+                memory.monitorHistory(resource, range, color)
+            }
+        MonitorResource.Network -> remember(state.history, range, nicId, color, second) {
+            val samples = state.history.window(state.now, range.seconds)
+            fun line(name: String, tint: Color, rate: (Rate) -> Long?) = TelemetryLine(name, tint, samples.map {
+                TelemetryPoint(it.at, it.network[nicId]?.let(rate)?.div(1024.0))
+            })
+            MonitorHistory(listOf(line("Download", color) { it.readBytesPerSecond },
+                line("Upload", second) { it.writeBytesPerSecond }), "KiB/s")
+        }
     }
 }

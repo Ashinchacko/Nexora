@@ -63,7 +63,7 @@ class MainActivity : ComponentActivity() {
                 return DashboardViewModel(
                     BundledSnapshotSource(assets), profiles, display, InMemoryDemoRepository(),
                     PreferencesFilesStore(applicationContext), io.nexora.mock.raid.data.PreferencesRaidStore(applicationContext),
-                    development, io.nexora.mock.apps.data.PreferencesAppsStore(applicationContext), id, CpuMetrics(auth),
+                    development, io.nexora.mock.apps.data.PreferencesAppsStore(applicationContext), id, ServerMetrics(auth),
                 ) as T
             }
         })[DashboardViewModel::class.java]

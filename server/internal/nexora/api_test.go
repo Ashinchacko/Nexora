@@ -77,20 +77,26 @@ func TestAdministratorSessionLifecycle(t *testing.T) {
 	request("POST", "/api/v1/auth/login", `{"username":"owner","password":"wrong"}`, "", 401)
 	request("POST", "/api/v1/auth/login", `{"username":"owner","password":"`+strings.Repeat("x", 4200)+`"}`, "", 413)
 	request("GET", "/api/v1/metrics/cpu", "", "", 401)
+	request("GET", "/api/v1/metrics/memory", "", "", 401)
 	request("GET", "/api/v1/metrics/cpu/history?range=5m", "", "", 401)
+	request("GET", "/api/v1/metrics/memory/history?range=5m", "", "", 401)
 	first := login()
 	request("GET", "/api/v1/metrics/cpu", "", first, 503)
+	request("GET", "/api/v1/metrics/memory", "", first, 503)
 	for _, period := range []string{"1m", "5m", "15m", "1h", "24h"} {
 		request("GET", "/api/v1/metrics/cpu/history?range="+period, "", first, 200)
+		request("GET", "/api/v1/metrics/memory/history?range="+period, "", first, 200)
 	}
 	for _, query := range []string{"", "?range=7d", "?range=1m&range=5m"} {
 		request("GET", "/api/v1/metrics/cpu/history"+query, "", first, 400)
+		request("GET", "/api/v1/metrics/memory/history"+query, "", first, 400)
 	}
 	request("GET", "/api/v1/auth/me", "", first, 200)
 	request("GET", "/api/v1/server", "", first, 200)
 	request("POST", "/api/v1/auth/logout", "", first, 200)
 	request("GET", "/api/v1/auth/me", "", first, 401)
 	request("GET", "/api/v1/metrics/cpu", "", first, 401)
+	request("GET", "/api/v1/metrics/memory", "", first, 401)
 	second := login()
 	if first == second {
 		t.Fatal("session tokens are repeated")

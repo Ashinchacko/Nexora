@@ -102,7 +102,7 @@ internal class PairedApi(context: Context) : PairedTransport {
             return connection.inputStream.use { input ->
                 val output = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(1024)
-                val maxBytes = if (path.startsWith("metrics/cpu")) 512 * 1024 else 8192
+                val maxBytes = if (path.startsWith("metrics/")) 512 * 1024 else 8192
                 val started = System.nanoTime()
                 while (true) {
                     val length = input.read(buffer)

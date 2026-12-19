@@ -33,6 +33,6 @@ val loadAverage: LoadAverage? = null
 // LoadAverage(oneMinute: Double, fiveMinutes: Double, fifteenMinutes: Double)
 ```
 
-In this synthetic model `memoryUsedBytes` excludes cache/buffers; known values satisfy `used + cache + buffers + free == host.ramBytes`. Components are not duplicated within used. CPU frequency, temperature and load in Hardware come exclusively from CpuMetrics. The corresponding preview fields remain null.
+Hardware uses ServerMetrics for CPU and memory. Aggregate preview fields stay null. See docs/backend-api.md for accounting.
 
 `DemoExtrasTest` covers closed terminal grammar/shell rejection, in-memory reads, explicit tick semantics, implied file parents and previews, balanced memory, load semantics, and unavailable values. Existing repository/chart tests remain unchanged.

@@ -38,18 +38,17 @@ class DemoExtrasTest {
         assertTrue(demoChildren(files, "/does-not-exist").isEmpty())
     }
 
-    @Test fun enrichedTelemetryBalancesMemoryAndPreservesUnknownReadings() {
+    @Test fun previewNeverGeneratesLiveCpuOrMemoryReadings() {
         val repo = InMemoryDemoRepository()
         val state = repo.state.value
         state.history.forEach { sample ->
-            if (sample.memoryUsedBytes == null) {
-                assertNull(sample.memoryCacheBytes); assertNull(sample.memoryBuffersBytes); assertNull(sample.memoryFreeBytes); assertNull(sample.cpuFrequencyMhz); assertNull(sample.loadAverage)
-            } else {
-                assertEquals(state.host.ramBytes, sample.memoryUsedBytes + sample.memoryCacheBytes!! + sample.memoryBuffersBytes!! + sample.memoryFreeBytes!!)
-                assertTrue(sample.memoryFreeBytes >= 0)
-                assertNull(sample.cpuFrequencyMhz)
-                assertNull(sample.loadAverage)
-            }
+            assertNull(sample.memoryUsedBytes)
+            assertNull(sample.memoryCacheBytes)
+            assertNull(sample.memoryBuffersBytes)
+            assertNull(sample.memoryFreeBytes)
+            assertNull(sample.swapUsedBytes)
+            assertNull(sample.cpuFrequencyMhz)
+            assertNull(sample.loadAverage)
         }
         assertNull(state.current.cpuPercent)
         repo.power(PowerAction.Shutdown, confirmed = true)

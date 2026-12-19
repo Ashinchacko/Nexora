@@ -51,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-19 Codex/ship memory team integrated RAM, swap and phone-local monitoring times. Go checks, Android build, 124 JVM tests, Arch HTTPS and A015 Home verified. See NEXORA_CONTEXT.md.
 
 - 2026-12-19 — Codex/ship CPU team integrated live CPU readings, authenticated history and the existing Android CPU views. Verification and limitations are recorded in NEXORA_CONTEXT.md.
 

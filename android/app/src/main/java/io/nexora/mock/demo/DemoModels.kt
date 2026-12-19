@@ -7,9 +7,9 @@ const val GIB: Long = 1_073_741_824L
 fun interface DemoClock { fun now(): Instant }
 object FixedDemoClock : DemoClock { override fun now(): Instant = Instant.parse("2026-12-08T14:50:00Z") }
 
-data class Host(val name: String = "arch-home", val os: String = "Arch Linux", val kernel: String = "6.12.61-1-lts", val ramBytes: Long = 16 * GIB, val swapBytes: Long = 8 * GIB, val bootedAt: Instant)
+data class Host(val name: String = "arch-home", val os: String = "Arch Linux", val kernel: String = "6.12.61-1-lts", val bootedAt: Instant)
 data class Rate(val readBytesPerSecond: Long?, val writeBytesPerSecond: Long?)
-// Legacy CPU slots are empty. Server CPU readings are held separately in CpuMetrics.
+// Legacy CPU and memory slots are empty. ServerMetrics holds authenticated readings.
 /** Linux-style exponentially smoothed runnable/uninterruptible task counts, not CPU percent. */
 data class LoadAverage(val oneMinute: Double, val fiveMinutes: Double, val fifteenMinutes: Double)
 data class MetricSample(val at: Instant, val cpuPercent: Double?, val memoryUsedBytes: Long?, val temperatureC: Double?, val swapUsedBytes: Long?, val perCorePercent: List<Double?>, val network: Map<String, Rate>, val diskIo: Map<String, Rate>, val memoryCacheBytes: Long? = null, val memoryBuffersBytes: Long? = null, val memoryFreeBytes: Long? = null, val cpuFrequencyMhz: Double? = null, val loadAverage: LoadAverage? = null)

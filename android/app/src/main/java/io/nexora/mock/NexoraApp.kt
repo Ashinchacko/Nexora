@@ -190,14 +190,29 @@ internal fun NexoraApp(
         route == "Home" -> MonitorRange.FifteenMinutes
         else -> null
     }
-    val metrics = model.cpuMetrics
-    val cpu by metrics.state.collectAsStateWithLifecycle()
+    val metrics = model.metrics
+    val cpu by metrics.cpu.collectAsStateWithLifecycle()
+    val memory by metrics.memory.collectAsStateWithLifecycle()
+    val memoryDetail = route == "metric:Ram" || route == "metric:Swap"
+    val memoryRange = when {
+        memoryDetail -> prefs.range
+        route == "Home" -> MonitorRange.FifteenMinutes
+        else -> null
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     if (cpuRange != null || route == "Hardware") {
         val visibleRange by rememberUpdatedState(cpuRange)
         LaunchedEffect(metrics, lifecycle, auth.session.id) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                metrics.observe(auth.session.id, snapshotFlow { visibleRange })
+                metrics.observeCpu(auth.session.id, snapshotFlow { visibleRange })
+            }
+        }
+    }
+    if (memoryRange != null || route == "Hardware") {
+        val visibleRange by rememberUpdatedState(memoryRange)
+        LaunchedEffect(metrics, lifecycle, auth.session.id) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                metrics.observeMemory(auth.session.id, snapshotFlow { visibleRange })
             }
         }
     }
@@ -433,8 +448,8 @@ internal fun NexoraApp(
                     Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
                 }
             }
-            if (!cpuDetail) Text(
-                if (route == "Home" || route == "Hardware") "Preview data except CPU" else "Preview data",
+            if (!cpuDetail && !memoryDetail) Text(
+                if (route == "Home" || route == "Hardware") "CPU, RAM and swap live · Other data in preview" else "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
@@ -485,7 +500,7 @@ internal fun NexoraApp(
                 val content = Modifier.fillMaxSize()
                 when {
                     route == "Home" -> HomeScreen(projected, profile.name, prefs.nicId, prefs.storageId,
-                        { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, raid, ::inspectStorage, cpu = cpu)
+                        { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, raid, ::inspectStorage, cpu = cpu, memory = memory)
                     route == "Apps" -> if (storage != null && appState != null) {
                         val actions: AppsStoreActions = storage.apps as AppsStoreActions
                         val rows = remember(appState) { StoreProjection.list(appState) }
@@ -764,9 +779,9 @@ internal fun NexoraApp(
                         inspected.takeIf { route != "Storage" }, ::inspectStorage, ::back) else LinearProgressIndicator(Modifier.fillMaxWidth())
                     route == "Network" || route.startsWith("metric:") -> ResourceScreen(demo, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
                         prefs.range, linkedNic ?: prefs.nicId, { range -> model.display { it.copy(range = range) } },
-                        { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu)
+                        { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory)
                     route == "Processes" -> DemoProcessesScreen(model.demo, content)
-                    route == "Hardware" -> DemoHardwareScreen(model.demo, content, cpu.current)
+                    route == "Hardware" -> DemoHardwareScreen(model.demo, content, cpu.current, memory.current)
                     route == "Logs" -> DemoJournalScreen(model.demo, content)
                     route == "Files" -> if (files != null) FilesScreen(files, profile.name, content)
                         else LinearProgressIndicator(Modifier.fillMaxWidth())

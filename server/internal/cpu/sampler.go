@@ -56,22 +56,45 @@ type Sample struct {
 	PackageTemperatureCelsius *float64 `json:"package_temperature_celsius"`
 }
 
+type MemoryHistory struct {
+	TimestampMS int64          `json:"timestamp_ms"`
+	Samples     []MemorySample `json:"samples"`
+}
+
+type MemorySample struct {
+	TimestampMS   int64  `json:"timestamp_ms"`
+	UsedBytes     *int64 `json:"used_bytes"`
+	SwapUsedBytes *int64 `json:"swap_used_bytes"`
+}
+
+type observation struct {
+	timestampMS              int64
+	utilization, temperature *float64
+	used, swapUsed           *int64
+}
+
+type telemetryReader interface {
+	Read() (Reading, error)
+	ReadMemory() Memory
+}
+
 type Sampler struct {
-	reader interface{ Read() (Reading, error) }
+	reader telemetryReader
 	now    func() time.Time
 	runMu  sync.Mutex
 	mu     sync.RWMutex
 
-	previous Reading
-	current  Snapshot
-	lastMS   int64
-	history  []Sample
-	oldest   int
-	count    int
+	previous      Reading
+	current       Snapshot
+	currentMemory Memory
+	lastMS        int64
+	history       []observation
+	oldest        int
+	count         int
 }
 
-func NewSampler(reader interface{ Read() (Reading, error) }) *Sampler {
-	return &Sampler{reader: reader, now: time.Now, history: make([]Sample, historyCapacity)}
+func NewSampler(reader telemetryReader) *Sampler {
+	return &Sampler{reader: reader, now: time.Now, history: make([]observation, historyCapacity)}
 }
 
 // Run collects an immediate baseline and samples until the context is canceled.
@@ -95,6 +118,7 @@ func (s *Sampler) Run(ctx context.Context) {
 
 func (s *Sampler) sample() {
 	reading, err := s.reader.Read()
+	memory := s.reader.ReadMemory()
 	nowMS := s.now().UnixMilli()
 
 	s.mu.Lock()
@@ -110,14 +134,20 @@ func (s *Sampler) sample() {
 		s.previous = Reading{}
 	} else if s.lastMS != 0 && nowMS-s.lastMS > maxSampleDelay.Milliseconds() {
 		// Unix timestamps expose sleep even when the monotonic clock stops.
-		s.append(Sample{TimestampMS: s.lastMS + sampleInterval.Milliseconds()})
+		s.append(observation{timestampMS: s.lastMS + sampleInterval.Milliseconds()})
 		s.previous = Reading{}
 	}
 	s.lastMS = nowMS
+	memory.TimestampMS = 0
+	if memory != (Memory{}) {
+		memory.TimestampMS = nowMS
+	}
+	s.currentMemory = memory
+	point := observation{timestampMS: nowMS, used: memory.UsedBytes, swapUsed: memory.Swap.UsedBytes}
 	if err != nil {
 		s.previous = Reading{}
 		s.current = Snapshot{}
-		s.append(Sample{TimestampMS: nowMS})
+		s.append(point)
 		return
 	}
 
@@ -158,7 +188,9 @@ func (s *Sampler) sample() {
 	}
 	s.previous = Reading{Total: reading.Total, CPUs: reading.CPUs, Temperatures: reading.Temperatures}
 	s.current = snapshot
-	s.append(Sample{nowMS, snapshot.UtilizationPercent, snapshot.PackageTemperatureCelsius})
+	point.utilization = snapshot.UtilizationPercent
+	point.temperature = snapshot.PackageTemperatureCelsius
+	s.append(point)
 }
 
 func utilization(previous, current [8]uint64) *float64 {
@@ -222,18 +254,69 @@ func (s *Sampler) Current() Snapshot {
 	return current
 }
 
-func (s *Sampler) append(sample Sample) {
-	cutoff := sample.TimestampMS - historyRetention.Milliseconds()
-	for s.count > 0 && (s.count == historyCapacity || s.history[s.oldest].TimestampMS < cutoff) {
-		s.history[s.oldest] = Sample{}
+func (s *Sampler) CurrentMemory() Memory {
+	s.mu.RLock()
+	memory := s.currentMemory
+	s.mu.RUnlock()
+	memory.TotalBytes = copyValue(memory.TotalBytes)
+	memory.UsedBytes = copyValue(memory.UsedBytes)
+	memory.AvailableBytes = copyValue(memory.AvailableBytes)
+	memory.FreeBytes = copyValue(memory.FreeBytes)
+	memory.PageCacheBytes = copyValue(memory.PageCacheBytes)
+	memory.BuffersBytes = copyValue(memory.BuffersBytes)
+	memory.ApplicationsKernelBytes = copyValue(memory.ApplicationsKernelBytes)
+	memory.UsagePercent = copyValue(memory.UsagePercent)
+	memory.Swap.TotalBytes = copyValue(memory.Swap.TotalBytes)
+	memory.Swap.UsedBytes = copyValue(memory.Swap.UsedBytes)
+	memory.Swap.FreeBytes = copyValue(memory.Swap.FreeBytes)
+	return memory
+}
+
+func (s *Sampler) append(point observation) {
+	cutoff := point.timestampMS - historyRetention.Milliseconds()
+	for s.count > 0 && (s.count == historyCapacity || s.history[s.oldest].timestampMS < cutoff) {
+		s.history[s.oldest] = observation{}
 		s.oldest = (s.oldest + 1) % historyCapacity
 		s.count--
 	}
-	s.history[(s.oldest+s.count)%historyCapacity] = sample
+	s.history[(s.oldest+s.count)%historyCapacity] = point
 	s.count++
 }
 
 func (s *Sampler) History(rangeName string) (History, bool) {
+	endMS, points, ok := historyPoints(s, rangeName, func(point observation) (*float64, *float64) {
+		return point.utilization, point.temperature
+	})
+	if !ok {
+		return History{}, false
+	}
+	samples := make([]Sample, len(points))
+	for i, point := range points {
+		samples[i] = Sample{point.timestampMS, copyValue(point.first), copyValue(point.second)}
+	}
+	return History{TimestampMS: endMS, Samples: samples}, true
+}
+
+func (s *Sampler) MemoryHistory(rangeName string) (MemoryHistory, bool) {
+	endMS, points, ok := historyPoints(s, rangeName, func(point observation) (*int64, *int64) {
+		return point.used, point.swapUsed
+	})
+	if !ok {
+		return MemoryHistory{}, false
+	}
+	samples := make([]MemorySample, len(points))
+	for i, point := range points {
+		samples[i] = MemorySample{point.timestampMS, copyValue(point.first), copyValue(point.second)}
+	}
+	return MemoryHistory{TimestampMS: endMS, Samples: samples}, true
+}
+
+type historyPoint[T int64 | float64] struct {
+	timestampMS   int64
+	first, second *T
+}
+
+func historyPoints[T int64 | float64](s *Sampler, rangeName string, values func(observation) (*T, *T)) (int64, []historyPoint[T], bool) {
 	var window time.Duration
 	switch rangeName {
 	case "1m":
@@ -247,47 +330,43 @@ func (s *Sampler) History(rangeName string) (History, bool) {
 	case "24h":
 		window = historyRetention
 	default:
-		return History{}, false
+		return 0, nil, false
 	}
 
 	s.mu.RLock()
 	endMS := s.now().UnixMilli()
 	startMS := endMS - window.Milliseconds()
 	first := sort.Search(s.count, func(i int) bool {
-		return s.history[(s.oldest+i)%historyCapacity].TimestampMS >= startMS
+		return s.history[(s.oldest+i)%historyCapacity].timestampMS >= startMS
 	})
-	points := make([]Sample, 0, s.count-first+1)
+	points := make([]historyPoint[T], 0, s.count-first+1)
 	for i := first; i < s.count; i++ {
 		point := s.history[(s.oldest+i)%historyCapacity]
-		if point.TimestampMS > endMS {
+		if point.timestampMS > endMS {
 			break
 		}
-		points = append(points, point)
+		firstValue, secondValue := values(point)
+		points = append(points, historyPoint[T]{point.timestampMS, firstValue, secondValue})
 	}
 	if s.lastMS != 0 && endMS-s.lastMS > maxSampleDelay.Milliseconds() {
 		gapMS := s.lastMS + sampleInterval.Milliseconds()
 		if gapMS >= startMS {
-			points = append(points, Sample{TimestampMS: gapMS})
+			points = append(points, historyPoint[T]{timestampMS: gapMS})
 		}
 	}
 	s.mu.RUnlock()
 
-	points = downsample(points)
-	for i := range points {
-		points[i].UtilizationPercent = copyValue(points[i].UtilizationPercent)
-		points[i].PackageTemperatureCelsius = copyValue(points[i].PackageTemperatureCelsius)
-	}
-	return History{TimestampMS: endMS, Samples: points}, true
+	return endMS, downsample(points), true
 }
 
-func downsample(points []Sample) []Sample {
+func downsample[T int64 | float64](points []historyPoint[T]) []historyPoint[T] {
 	if len(points) <= historyLimit {
 		return points
 	}
 	// Select actual extrema and span endpoints. Reserve room to break the
 	// line once between every pair whose intervening data includes a gap.
 	const buckets = (historyLimit - 1) / (2 * 5)
-	selected := make([]Sample, 1, historyLimit)
+	selected := make([]historyPoint[T], 1, historyLimit)
 	selected[0] = points[0]
 	previous := 0
 	for b := 0; b < buckets; b++ {
@@ -295,8 +374,8 @@ func downsample(points []Sample) []Sample {
 		end := 1 + (b+1)*(len(points)-1)/buckets
 		bucket := points[start:end]
 		indices := make([]int, 0, 5)
-		indices = appendExtrema(indices, bucket, func(p Sample) *float64 { return p.UtilizationPercent })
-		indices = appendExtrema(indices, bucket, func(p Sample) *float64 { return p.PackageTemperatureCelsius })
+		indices = appendExtrema(indices, bucket, func(p historyPoint[T]) *T { return p.first })
+		indices = appendExtrema(indices, bucket, func(p historyPoint[T]) *T { return p.second })
 		indices = append(indices, len(bucket)-1)
 		slices.Sort(indices)
 		for _, i := range slices.Compact(indices) {
@@ -311,9 +390,9 @@ func downsample(points []Sample) []Sample {
 	return selected
 }
 
-func appendExtrema(indices []int, bucket []Sample, value func(Sample) *float64) []int {
+func appendExtrema[T int64 | float64](indices []int, bucket []historyPoint[T], value func(historyPoint[T]) *T) []int {
 	low, high := -1, -1
-	var minValue, maxValue float64
+	var minValue, maxValue T
 	for i, point := range bucket {
 		measurement := value(point)
 		if measurement == nil {
@@ -332,28 +411,28 @@ func appendExtrema(indices []int, bucket []Sample, value func(Sample) *float64) 
 	return indices
 }
 
-func omittedGap(span []Sample) (Sample, bool) {
+func omittedGap[T int64 | float64](span []historyPoint[T]) (historyPoint[T], bool) {
 	left, right := span[0], span[len(span)-1]
-	usageConnects := left.UtilizationPercent != nil && right.UtilizationPercent != nil
-	temperatureConnects := left.PackageTemperatureCelsius != nil && right.PackageTemperatureCelsius != nil
-	usage, temperature := false, false
-	var marker Sample
+	firstConnects := left.first != nil && right.first != nil
+	secondConnects := left.second != nil && right.second != nil
+	firstMissing, secondMissing := false, false
+	var marker historyPoint[T]
 	found := false
 	for _, point := range span[1 : len(span)-1] {
-		usage = usage || point.UtilizationPercent == nil
-		temperature = temperature || point.PackageTemperatureCelsius == nil
-		if !found && ((usageConnects && point.UtilizationPercent == nil) ||
-			(temperatureConnects && point.PackageTemperatureCelsius == nil)) {
+		firstMissing = firstMissing || point.first == nil
+		secondMissing = secondMissing || point.second == nil
+		if !found && ((firstConnects && point.first == nil) ||
+			(secondConnects && point.second == nil)) {
 			marker, found = point, true
 		}
 	}
 	// A single marker can represent missing readings for both series. Copy
 	// the other measurement only if its series stayed continuous in the span.
-	if usage {
-		marker.UtilizationPercent = nil
+	if firstMissing {
+		marker.first = nil
 	}
-	if temperature {
-		marker.PackageTemperatureCelsius = nil
+	if secondMissing {
+		marker.second = nil
 	}
 	return marker, found
 }

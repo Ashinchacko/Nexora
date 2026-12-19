@@ -28,6 +28,8 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+internal enum class MetricEndpoint(val path: String) { Cpu("metrics/cpu"), Memory("metrics/memory") }
+
 internal data class PairedServer(val name: String, val platform: String)
 
 internal data class PairedConnection(
@@ -242,13 +244,13 @@ internal class PairedAuthRepository(
         }
     }
 
-    /** Keep the bearer private. The caller can only select a predefined CPU resource. */
-    suspend fun cpuRequest(sessionId: String, range: MonitorRange? = null): JSONObject = serialized {
+    /** Keep the bearer private. The caller can only select a predefined metric. */
+    suspend fun metricRequest(sessionId: String, endpoint: MetricEndpoint, range: MonitorRange? = null): JSONObject = serialized {
         val epoch = currentGeneration()
         check(hasCurrentAccess() && session?.id == sessionId)
         val paired = checkNotNull(connection.value)
         val bearer = checkNotNull(token)
-        val path = if (range == null) "metrics/cpu" else "metrics/cpu/history?range=${range.label}"
+        val path = if (range == null) endpoint.path else "${endpoint.path}/history?range=${range.label}"
         try {
             val response = api.request(paired, path, bearer)
             requireCurrent(epoch)

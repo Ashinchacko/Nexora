@@ -55,19 +55,16 @@ func (a *api) routes() http.Handler {
 		}
 		reply(w, http.StatusOK, snapshot)
 	}))
-	mux.HandleFunc("GET /api/v1/metrics/cpu/history", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
-		query := r.URL.Query()
-		if len(query) != 1 || len(query["range"]) != 1 {
-			apiError(w, http.StatusBadRequest, "invalid_range")
+	mux.HandleFunc("GET /api/v1/metrics/memory", a.authenticated(func(w http.ResponseWriter, _ *http.Request, _ administrator, _ []byte) {
+		snapshot := a.cpu.CurrentMemory()
+		if snapshot.TimestampMS == 0 || time.Since(time.UnixMilli(snapshot.TimestampMS)) > 10*time.Second {
+			apiError(w, http.StatusServiceUnavailable, "memory_unavailable")
 			return
 		}
-		history, ok := a.cpu.History(query.Get("range"))
-		if !ok {
-			apiError(w, http.StatusBadRequest, "invalid_range")
-			return
-		}
-		reply(w, http.StatusOK, history)
+		reply(w, http.StatusOK, snapshot)
 	}))
+	mux.HandleFunc("GET /api/v1/metrics/cpu/history", historyHandler(a, a.cpu.History))
+	mux.HandleFunc("GET /api/v1/metrics/memory/history", historyHandler(a, a.cpu.MemoryHistory))
 	mux.HandleFunc("GET /api/v1/auth/me", a.authenticated(func(w http.ResponseWriter, _ *http.Request, account administrator, _ []byte) {
 		reply(w, http.StatusOK, account)
 	}))
@@ -214,4 +211,20 @@ func (a *api) authenticated(next func(http.ResponseWriter, *http.Request, admini
 			next(w, r, account, digest[:])
 		}
 	}
+}
+
+func historyHandler[T any](a *api, read func(string) (T, bool)) http.HandlerFunc {
+	return a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+		query := r.URL.Query()
+		if len(query) != 1 || len(query["range"]) != 1 {
+			apiError(w, http.StatusBadRequest, "invalid_range")
+			return
+		}
+		history, ok := read(query.Get("range"))
+		if !ok {
+			apiError(w, http.StatusBadRequest, "invalid_range")
+			return
+		}
+		reply(w, http.StatusOK, history)
+	})
 }

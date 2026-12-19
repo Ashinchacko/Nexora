@@ -10,6 +10,14 @@ import (
 type samplerReader func() (Reading, error)
 
 func (r samplerReader) Read() (Reading, error) { return r() }
+func (r samplerReader) ReadMemory() Memory     { return Memory{} }
+
+type memorySamplerReader struct {
+	samplerReader
+	memory *Memory
+}
+
+func (r memorySamplerReader) ReadMemory() Memory { return *r.memory }
 
 func TestSamplerDeltasAndTopology(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
@@ -144,6 +152,105 @@ func TestHottestPackageExcludesControlTemperatures(t *testing.T) {
 	assertMeasurement(t, hottestPackage(temperatures), 43)
 }
 
+func TestSamplerMemoryAndCPUFailuresAreIndependent(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	var cpuErr error
+	var usedRAM int64 = 1024
+	var zeroSwap int64
+	memory := Memory{UsedBytes: &usedRAM, Swap: Swap{UsedBytes: &zeroSwap}}
+	s := NewSampler(memorySamplerReader{
+		samplerReader: func() (Reading, error) { return Reading{}, cpuErr },
+		memory:        &memory,
+	})
+	s.now = func() time.Time { return now }
+	s.sample()
+	current := s.CurrentMemory()
+	if current.TimestampMS != s.Current().TimestampMS || current.TimestampMS != now.UnixMilli() {
+		t.Fatal("memory and CPU timestamps should come from the same sampling interval")
+	}
+	if current.Swap.UsedBytes == nil || *current.Swap.UsedBytes != 0 {
+		t.Fatal("an observed zero must remain zero")
+	}
+	*current.UsedBytes = 42
+	if *s.CurrentMemory().UsedBytes != usedRAM || usedRAM != 1024 {
+		t.Fatal("editing a returned measurement altered sampler state")
+	}
+
+	cpuErr = errors.New("CPU read failed")
+	memory.Swap = Swap{}
+	now = now.Add(sampleInterval)
+	s.sample()
+	if s.Current().TimestampMS != 0 || s.CurrentMemory().TimestampMS != now.UnixMilli() {
+		t.Fatal("missing CPU measurement affected current memory")
+	}
+
+	cpuErr = nil
+	memory = Memory{}
+	now = now.Add(sampleInterval)
+	s.sample()
+	if s.Current().TimestampMS != now.UnixMilli() || s.CurrentMemory().TimestampMS != 0 {
+		t.Fatal("missing memory measurement affected current CPU")
+	}
+
+	memory = Memory{Swap: Swap{UsedBytes: &zeroSwap}}
+	now = now.Add(20 * time.Second)
+	s.sample()
+	if s.CurrentMemory().TimestampMS != now.UnixMilli() {
+		t.Fatal("swap-only observation was treated as unavailable")
+	}
+	history, ok := s.MemoryHistory("1m")
+	if !ok || history.TimestampMS != now.UnixMilli() || len(history.Samples) != 5 {
+		t.Fatalf("history = %+v, valid = %v, want five dated observations", history, ok)
+	}
+	points := history.Samples
+	if points[0].SwapUsedBytes == nil || *points[0].SwapUsedBytes != 0 || points[1].UsedBytes == nil || *points[1].UsedBytes != 1024 || points[1].SwapUsedBytes != nil {
+		t.Fatal("history lost an observed zero or a RAM reading with missing swap")
+	}
+	for _, missing := range points[2:4] {
+		if missing.UsedBytes != nil || missing.SwapUsedBytes != nil {
+			t.Fatal("failed and skipped samples must remain gaps")
+		}
+	}
+	if points[4].UsedBytes != nil || points[4].SwapUsedBytes == nil || *points[4].SwapUsedBytes != 0 {
+		t.Fatal("history lost a swap reading with missing RAM")
+	}
+	if _, ok := s.MemoryHistory("day"); ok {
+		t.Fatal("unsupported memory range accepted")
+	}
+}
+
+func TestMemoryHistoryPreservesByteExtremaAndGaps(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	s := NewSampler(nil)
+	s.now = func() time.Time { return now }
+	baseline := int64(1 << 53)
+	peak := baseline + 1
+	swap := int64(0)
+	for i := range 600 {
+		point := observation{timestampMS: now.UnixMilli(), used: &baseline, swapUsed: &swap}
+		if i == 100 {
+			point.used = &peak
+		}
+		if i == 140 {
+			point.swapUsed = nil
+		}
+		s.append(point)
+		now = now.Add(sampleInterval)
+	}
+	history, ok := s.MemoryHistory("1h")
+	if !ok || len(history.Samples) > historyLimit {
+		t.Fatalf("history points = %d, valid = %v", len(history.Samples), ok)
+	}
+	var foundPeak, foundGap bool
+	for _, point := range history.Samples {
+		foundPeak = foundPeak || (point.UsedBytes != nil && *point.UsedBytes == peak)
+		foundGap = foundGap || (point.SwapUsedBytes == nil && point.UsedBytes != nil)
+	}
+	if !foundPeak || !foundGap {
+		t.Fatal("downsampling lost an exact byte extremum or a swap-only gap")
+	}
+}
+
 func TestSamplerRetentionWithFrequentGaps(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	value := 20.0
@@ -151,11 +258,11 @@ func TestSamplerRetentionWithFrequentGaps(t *testing.T) {
 	s.now = func() time.Time { return now }
 	const stride = 5 * time.Second
 	for elapsed := time.Duration(0); elapsed <= 2*historyRetention; elapsed += stride {
-		s.append(Sample{TimestampMS: now.UnixMilli(), UtilizationPercent: &value})
+		s.append(observation{timestampMS: now.UnixMilli(), utilization: &value})
 		if elapsed == 2*historyRetention {
 			break
 		}
-		s.append(Sample{TimestampMS: now.Add(sampleInterval).UnixMilli()})
+		s.append(observation{timestampMS: now.Add(sampleInterval).UnixMilli()})
 		now = now.Add(stride)
 	}
 	history, _ := s.History("24h")
@@ -166,52 +273,52 @@ func TestSamplerRetentionWithFrequentGaps(t *testing.T) {
 	if points[0].TimestampMS != now.Add(-historyRetention).UnixMilli() || points[len(points)-1].TimestampMS != now.UnixMilli() {
 		t.Fatal("history did not retain the latest 24 hours")
 	}
-	if s.count > historyCapacity || s.history[s.oldest].TimestampMS < now.Add(-historyRetention).UnixMilli() {
+	if s.count > historyCapacity || s.history[s.oldest].timestampMS < now.Add(-historyRetention).UnixMilli() {
 		t.Fatalf("ring did not prune old entries, count = %d", s.count)
 	}
 }
 
 func TestDownsamplePreservesGapsAndExtrema(t *testing.T) {
 	const count = 1600
-	points := make([]Sample, count)
+	points := make([]historyPoint[float64], count)
 	for i := range points {
 		ordinaryUsage, ordinaryTemp := 25.0, 39.0
-		point := Sample{int64(i), &ordinaryUsage, &ordinaryTemp}
+		point := historyPoint[float64]{int64(i), &ordinaryUsage, &ordinaryTemp}
 		if i%15 == 4 || i%15 == 7 {
-			point.UtilizationPercent = nil
+			point.first = nil
 		}
 		if i%16 == 3 || i%16 == 6 {
-			point.PackageTemperatureCelsius = nil
+			point.second = nil
 		}
 		points[i] = point
 	}
 	peakUsage, peakTemp := 98.0, 73.0
-	points[420].UtilizationPercent = &peakUsage
-	points[780].PackageTemperatureCelsius = &peakTemp
+	points[420].first = &peakUsage
+	points[780].second = &peakTemp
 	result := downsample(points)
 	if len(result) > historyLimit || result[0] != points[0] || result[len(result)-1] != points[len(points)-1] {
 		t.Fatal("downsampling violated point cap or discarded endpoints")
 	}
 	usagePeak, tempPeak := false, false
 	for i, point := range result {
-		original := points[point.TimestampMS]
-		if (point.UtilizationPercent != nil && point.UtilizationPercent != original.UtilizationPercent) ||
-			(point.PackageTemperatureCelsius != nil && point.PackageTemperatureCelsius != original.PackageTemperatureCelsius) {
+		original := points[point.timestampMS]
+		if (point.first != nil && point.first != original.first) ||
+			(point.second != nil && point.second != original.second) {
 			t.Fatalf("returned measurements are not original observations: %+v", point)
 		}
-		usagePeak = usagePeak || point.UtilizationPercent == &peakUsage
-		tempPeak = tempPeak || point.PackageTemperatureCelsius == &peakTemp
+		usagePeak = usagePeak || point.first == &peakUsage
+		tempPeak = tempPeak || point.second == &peakTemp
 		if i == 0 {
 			continue
 		}
 		prior := result[i-1]
-		if prior.TimestampMS >= point.TimestampMS {
+		if prior.timestampMS >= point.timestampMS {
 			t.Fatalf("points out of order at index %d", i)
 		}
-		for _, omitted := range points[prior.TimestampMS+1 : point.TimestampMS] {
-			if (prior.UtilizationPercent != nil && point.UtilizationPercent != nil && omitted.UtilizationPercent == nil) ||
-				(prior.PackageTemperatureCelsius != nil && point.PackageTemperatureCelsius != nil && omitted.PackageTemperatureCelsius == nil) {
-				t.Fatalf("retained interval %d through %d bridges a gap at %d", prior.TimestampMS, point.TimestampMS, omitted.TimestampMS)
+		for _, omitted := range points[prior.timestampMS+1 : point.timestampMS] {
+			if (prior.first != nil && point.first != nil && omitted.first == nil) ||
+				(prior.second != nil && point.second != nil && omitted.second == nil) {
+				t.Fatalf("retained interval %d through %d bridges a gap at %d", prior.timestampMS, point.timestampMS, omitted.timestampMS)
 			}
 		}
 	}
