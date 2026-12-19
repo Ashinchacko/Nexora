@@ -24,7 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-processes | Read-only process monitoring (2026-12-19 21:36:11 UTC) | server/internal/nexora/processes*.go, android/app/src/{main,test}/java/io/nexora/mock/extras/LiveProcesses*.kt, android/app/src/main/java/io/nexora/mock/ServerMetrics.kt | codex/live-processes | In progress. Shared integration pending Files release. | 2026-12-19 21:36:11 UTC |
+| Codex/ship-processes | Read-only process monitoring (2026-12-19 21:36:11 UTC) | server/internal/nexora/processes*.go, android/app/src/{main,test}/java/io/nexora/mock/extras/LiveProcesses*.kt, android/app/src/main/java/io/nexora/mock/ServerMetrics.kt, server/internal/nexora/api.go, android/app/src/main/java/io/nexora/mock/{NexoraApp.kt,auth/{PairedApi.kt,PairedAuthRepository.kt},extras/SecondaryScreens.kt}, docs/backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/live-processes | In progress | 2026-12-19 21:36:11 UTC |
 
 ## Handle conflicts
 
