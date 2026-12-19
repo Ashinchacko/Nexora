@@ -60,11 +60,29 @@ arch_linux() {
     return 1
 }
 
+ensure_arch_packages() {
+    local tool
+    local -a missing=()
+    while (( $# )); do
+        tool=$1
+        if ! command -v "$tool" >/dev/null && [[ " ${missing[*]} " != *" $2 "* ]]; then
+            missing+=("$2")
+        fi
+        shift 2
+    done
+    if (( ${#missing[@]} )); then
+        printf 'Required Arch packages: %s\n' "${missing[*]}"
+        command -v pacman >/dev/null || { error 'pacman is required.'; return 1; }
+        as_root pacman -S --needed "${missing[@]}" <&3 || { error 'Package installation failed.'; return 1; }
+        hash -r
+    fi
+}
+
 verify_dependencies() {
     local tool
     for tool in curl jq flock; do
         if ! command -v "$tool" >/dev/null; then
-            error "$tool is required. Install the missing package with pacman and rerun."
+            error "$tool is still unavailable after package verification."
             return 1
         fi
     done
@@ -113,6 +131,13 @@ verify_system() {
     architecture=$(uname -m) || return 1
     printf 'Arch Linux (%s)\n' "$architecture"
 
+    if (( EUID != 0 )); then
+        if ! command -v sudo >/dev/null || ! sudo -v; then
+            error 'Administrator privileges are required. Run from an account with sudo access or as root.'
+            return 1
+        fi
+    fi
+    ensure_arch_packages flock util-linux jq jq curl curl || return 1
     verify_dependencies || return 1
     if ! command -v netbird >/dev/null; then
         case "$architecture" in
@@ -129,13 +154,6 @@ verify_system() {
         printf 'NetBird will be installed as a native systemd service.\n'
     else
         printf 'NetBird is already installed. Its existing configuration will be reused.\n'
-    fi
-
-    if (( EUID != 0 )); then
-        if ! command -v sudo >/dev/null || ! sudo -v; then
-            error 'Administrator privileges are required. Run from an account with sudo access or as root.'
-            return 1
-        fi
     fi
 }
 
@@ -863,6 +881,24 @@ deploy_backend() {
         '5. Sign in with the administrator account you configured.'
 }
 
+configure_storage() {
+    local source_dir tool
+    heading 'Optional Btrfs storage'
+    if ! confirm 'Inspect or configure a Btrfs storage pool at /Storage/main?'; then
+        printf 'Storage skipped. Existing drives and mounts are unchanged.\n'
+        return 0
+    fi
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    [[ -f $source_dir/deploy/storage/stage.py ]] || { error 'Run from a complete Nexora checkout.'; return 1; }
+    ensure_arch_packages python3 python mkfs.btrfs btrfs-progs btrfs btrfs-progs \
+        lsblk util-linux findmnt util-linux blkid util-linux mount util-linux umount util-linux \
+        wipefs util-linux swapon util-linux udevadm systemd systemctl systemd || return 1
+    for tool in python3 mkfs.btrfs btrfs lsblk findmnt blkid mount umount wipefs swapon udevadm systemctl; do
+        command -v "$tool" >/dev/null || { error "Storage requires $tool."; return 1; }
+    done
+    as_root /usr/bin/python3 -I -B "$source_dir/deploy/storage/stage.py" <&3 || return 1
+}
+
 main() {
     local result=0
     case "${1:-}" in
@@ -910,6 +946,7 @@ main() {
         return 1
     fi
     show_summary
+    configure_storage || return 1
     setup_tls defer-qr || return 1
     deploy_backend || return 1
     return "$result"

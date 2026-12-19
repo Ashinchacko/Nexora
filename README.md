@@ -6,10 +6,9 @@ Nexora is an Android home server manager for Arch Linux. The Go service provides
 
 Run the wizard from a complete Nexora checkout on a booted Arch Linux server. Use a regular account with sudo access. Keep an independent LAN SSH session or local console available while applying firewall changes.
 
-You need Bash, curl, jq, and Internet access. The wizard offers to install OpenSSL, qrencode, Go, and nftables when missing using the existing Arch package database. Go 1.25 or later is required by the backend module. The installer requires a native NetBird daemon with a kernel network interface and an IPv4 address in `100.64.0.0/10`.
+You need Bash and Internet access. The wizard installs missing curl, jq and util-linux packages with pacman. The wizard offers to install OpenSSL, qrencode, Go, and nftables when missing using the existing Arch package database. Go 1.25 or later is required by the backend module. The installer requires a native NetBird daemon with a kernel network interface and an IPv4 address in `100.64.0.0/10`.
 
 ```sh
-sudo pacman -S --needed curl jq openssl qrencode
 bash install.sh
 ```
 
@@ -22,6 +21,16 @@ The wizard explains how to create a dedicated service user with an Admin access 
 If you approve persistence, the validated token is written atomically to `/etc/nexora/credentials/netbird-api-token`. The credential directory is root-owned with mode `0700` and the file has mode `0600`. The Nexora HTTPS service cannot read it. A future local token replacement workflow and expiration notifications can build on that credential path.
 
 Rerun the wizard to check a partially completed setup or replace a token after it has been validated. It leaves existing connectivity in place and asks before writing credentials or changing the peer. Stage 1 does not configure sshd, NetBird policies, or enroll other devices.
+
+### Optional Btrfs storage
+
+After the API step, press Enter to skip storage without inspecting disks or changing mounts or fstab. Opting in installs missing Python, btrfs-progs and util-linux tools with pacman. Use a trusted checkout. Back up all data separately and keep devices connected and idle throughout setup.
+
+Choose RAID 1 for two copies across at least two drives, or RAID 10 for striping and mirroring across at least four. Choose each drive explicitly. Review the serials, signatures, capacity estimate and exact paths before typing the displayed confirmation. **Formatting destroys data. RAID is not a backup.** An unresolved system disk stops setup. Mounted drives, active dependencies and ambiguous identities are ineligible.
+
+The wizard verifies both profiles, creates `General_Storage` and mounts its `main_pool` subvolume at `/Storage/main`. It saves the original table as `/etc/fstab.nexora-backup-*`, verifies the proposed UUID entry and checks the mount after installation. A verified existing pool can be kept unchanged.
+
+If interrupted, keep all members connected. Skip storage to continue the rest of installation. Review `/var/lib/nexora-storage/pending.json`, `lsblk -f`, `findmnt --mountpoint /Storage/main` and `findmnt --verify` before manual recovery. Preserve the filesystem and compare any fstab backup with the current file before restoring changes. Never repeat formatting to repair a failed mount. Clear the pending record only after resolving the recorded attempt.
 
 ### Local TLS and terminal pairing
 
@@ -58,6 +67,9 @@ The local installer check verifies the service's listener, trusted health endpoi
 
 ```sh
 bash -n install.sh
+bash tests/install-storage-test.sh
+python3 -B -m unittest discover -s tests -p 'test_storage*.py'
+bash tests/storage-images.sh  # requires btrfs-progs, uses only fresh sparse images
 bash -n deploy/install-backend.sh
 shellcheck install.sh deploy/install-backend.sh tests/install-test.sh tests/install-tls-test.sh
 bash tests/install-test.sh
