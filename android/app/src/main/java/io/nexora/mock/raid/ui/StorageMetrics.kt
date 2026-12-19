@@ -4,6 +4,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import io.nexora.mock.StorageDevice
+import io.nexora.mock.StorageSample
+import io.nexora.mock.StorageUiState
+import io.nexora.mock.monitoring.clockLabel
+import io.nexora.mock.monitoring.formatRate
 import androidx.compose.ui.unit.dp
 import io.nexora.mock.demo.*
 import io.nexora.mock.design.*
@@ -43,26 +48,98 @@ internal fun raidArraySpace(a: RaidArray): Space? {
     return Space(a.id, a.name, a.level.label(), usable, used, used?.let { usable - it }, 0, used != null, used != null)
 }
 
-@Composable internal fun IoHistory(host: DemoState, devices: List<String>, memberView: Boolean = false) {
-    val samples = remember(host.history) { host.history.takeLast(240) }
-    val measured = devices.filter { id -> samples.any { it.diskIo[id]?.let { r -> r.readBytesPerSecond != null || r.writeBytesPerSecond != null } == true } }
-    var preferred by remember(devices) { mutableStateOf(measured.firstOrNull() ?: devices.firstOrNull()) }
-    val device = preferred
+// Live monitoring uses server identities. The helpers above are for saved preview widgets and tests only.
+internal val StorageDevice.isBtrfsPool: Boolean get() = name.startsWith("btrfs-")
+internal val StorageDevice.identifier: String get() = if (isBtrfsPool) name else "/dev/$name"
+
+internal val StorageDevice.displayName: String
+    get() = model.ifBlank { name }
+
+internal fun String.storageLabel() = ifBlank { "Unavailable" }.replace('_', ' ').replaceFirstChar { it.uppercase() }
+
+internal val StorageDevice.statusLabel: String
+    get() = (raid?.health ?: health?.status).orEmpty().storageLabel()
+
+internal fun StorageDevice.members(devices: List<StorageDevice>): List<StorageDevice> {
+    val byId = devices.associateBy { it.id }
+    return raid?.members.orEmpty().mapNotNull { member ->
+        if (member.state.equals("missing", true)) return@mapNotNull null
+        val drive = byId[member.deviceId] ?: return@mapNotNull null
+        val ioId = member.ioId.ifBlank { member.deviceId }
+        if (ioId == drive.id) drive
+        else drive.copy(id = ioId, name = member.name, read = null, write = null)
+    }.distinctBy { it.id }
+}
+
+internal fun StorageUiState.activityFor(device: StorageDevice) =
+    events.filter { event -> event.deviceId == device.id || device.raid?.members.orEmpty().any {
+        it.deviceId.isNotBlank() && event.deviceId == it.deviceId
+    } }.sortedByDescending { it.at }
+
+internal fun StorageUiState.historyFor(deviceId: String?): List<StorageSample> =
+    if (deviceId != null && deviceId == historyId) history else emptyList()
+
+internal fun ioRate(rate: Double?): String {
+    if (rate == null) return "Unavailable"
+    val units = listOf("B/s", "KiB/s", "MiB/s", "GiB/s")
+    var value: Double = rate
+    var index = 0
+    while (value >= 1024.0 && index < units.lastIndex) {
+        value /= 1024.0
+        index++
+    }
+    return formatRate(value, units[index])
+}
+
+@Composable internal fun ObservePerformance(deviceId: String?, onPerformance: (String?) -> Unit) {
+    val update by rememberUpdatedState(onPerformance)
+    LaunchedEffect(deviceId) { update(deviceId) }
+    DisposableEffect(Unit) { onDispose { update(null) } }
+}
+
+@Composable internal fun IoHistory(
+    storage: StorageUiState, device: StorageDevice?, members: List<StorageDevice>? = null,
+    onSelect: (String) -> Unit = {},
+) {
+    val samples = storage.historyFor(device?.id)
     StorageCard {
-        SectionTitle(if (memberView) "Member I/O" else "Disk I/O")
-        if (memberView && devices.isNotEmpty()) {
+        SectionTitle(if (members != null) "Member I/O" else "Disk I/O")
+        if (members != null) {
             var open by remember { mutableStateOf(false) }
-            Box { MotionTextButton(onClick = { open = true }) { Text("/dev/$device ▾") }; DropdownMenu(open, { open = false }) { devices.forEach { id -> DropdownMenuItem(text = { Text("/dev/$id") }, onClick = { preferred = id; open = false }) } } }
-        }
-        if (device !in measured) MetricLabel("No I/O samples") else {
-            val read = remember(samples, device) { samples.map { TelemetryPoint(it.at, it.diskIo[device]?.readBytesPerSecond?.toDouble()) } }
-            val write = remember(samples, device) { samples.map { TelemetryPoint(it.at, it.diskIo[device]?.writeBytesPerSecond?.toDouble()) } }
-            val max = (read + write).mapNotNull { it.value }.maxOrNull()?.coerceAtLeast(1.0) ?: 1.0
-            val recent = host.current.diskIo[device]; Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("Read ${recent?.readBytesPerSecond?.let { bytes(it) + "/s" } ?: "—"}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
-                Text("Write ${recent?.writeBytesPerSecond?.let { bytes(it) + "/s" } ?: "—"}", color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelMedium)
+            Box {
+                MotionTextButton(onClick = { open = true }, enabled = members.isNotEmpty()) {
+                    Text(device?.let { "/dev/${it.name} ▾" } ?: "Select member ▾")
+                }
+                DropdownMenu(open && members.isNotEmpty(), { open = false }) {
+                    members.forEach { member ->
+                        DropdownMenuItem(text = { Text("/dev/${member.name} · ${member.displayName}") },
+                            onClick = { open = false; onSelect(member.id) })
+                    }
+                }
             }
-            TelemetryChart(listOf(TelemetryLine("Read", MaterialTheme.colorScheme.primary, read), TelemetryLine("Write", MaterialTheme.colorScheme.tertiary, write)), 0.0, max, "Read and write rates for $device", Modifier.fillMaxWidth().height(112.dp), grid = true, windowKey = device)
+        }
+        // Partition members have a separate I/O identity and no inventory row.
+        val memberSample = samples.lastOrNull()?.takeIf { members != null && storage.devices.none { it.id == device?.id } }
+        val readLabel = "Read ${ioRate(device?.read ?: memberSample?.read)}"
+        val writeLabel = "Write ${ioRate(device?.write ?: memberSample?.write)}"
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text(readLabel, Modifier.weight(1f), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
+            Text(writeLabel, Modifier.weight(1f), color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelMedium)
+        }
+        if (samples.none { it.read != null || it.write != null }) {
+            MetricLabel(storage.error ?: "No I/O samples")
+        } else {
+            val read = remember(samples) { samples.map { TelemetryPoint(it.at, it.read) } }
+            val write = remember(samples) { samples.map { TelemetryPoint(it.at, it.write) } }
+            val max = samples.maxOf { maxOf(it.read ?: 0.0, it.write ?: 0.0) }.coerceAtLeast(1.0)
+            TelemetryChart(listOf(TelemetryLine("Read", MaterialTheme.colorScheme.primary, read),
+                TelemetryLine("Write", MaterialTheme.colorScheme.tertiary, write)), 0.0, max,
+                "I/O for ${device?.name}. $readLabel. $writeLabel.", Modifier.fillMaxWidth().height(112.dp),
+                grid = true, windowKey = device?.id)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                MetricLabel(clockLabel.format(samples.first().at))
+                MetricLabel(clockLabel.format(samples.last().at))
+            }
         }
     }
 }

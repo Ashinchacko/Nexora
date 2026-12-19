@@ -51,7 +51,8 @@ class PairedAuthRepositoryTest {
                         {"timestamp_ms":$time,"download_bytes_per_second":$index}]}""")
                 }
                 "metrics/cpu", "metrics/cpu/history?range=24h", "metrics/memory", "metrics/memory/history?range=24h",
-                "metrics/network", "metrics/network/history?range=24h&interface=7" -> {
+                "metrics/network", "metrics/network/history?range=24h&interface=7",
+                "storage/devices", "storage/devices/history?range=24h&id=0123456789abcdef0123456789abcdef" -> {
                     assertEquals(bearer, token)
                     assertEquals("verified-ca", connection.ca)
                     if (invalidSession) throw ApiFailure(401, "Session expired")
@@ -279,8 +280,12 @@ class PairedAuthRepositoryTest {
             assertTrue(runCatching { repo.metricRequest("wrong session", endpoint) }.isFailure)
             repo.metricRequest(id, endpoint)
             val index = if (endpoint == MetricEndpoint.Network) 7 else null
-            repo.metricRequest(id, endpoint, MonitorRange.Day, index)
-            val suffix = if (index == null) "" else "&interface=7"
+            val device = "0123456789abcdef0123456789abcdef".takeIf { endpoint == MetricEndpoint.Storage }
+            if (device != null) assertTrue(runCatching {
+                repo.metricRequest(id, endpoint, MonitorRange.Day, deviceId = "/dev/sda")
+            }.isFailure)
+            repo.metricRequest(id, endpoint, MonitorRange.Day, index, device)
+            val suffix = device?.let { "&id=$it" } ?: index?.let { "&interface=$it" }.orEmpty()
             assertEquals(listOf(endpoint.path, "${endpoint.path}/history?range=24h$suffix"), f.calls.takeLast(2))
             f.offline = true
             assertTrue(runCatching { repo.metricRequest(id, endpoint) }.isFailure)

@@ -25,6 +25,32 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
     private val networkState = MutableStateFlow(NetworkUiState())
     val network = networkState.asStateFlow()
 
+    private val storageState = MutableStateFlow(StorageUiState())
+    val storage = storageState.asStateFlow()
+
+    suspend fun observeStorage(sessionId: String, selections: Flow<String?>) = poll(
+        selections, storageState, StorageUiState(), "Storage",
+        { state, _ -> state.copy(historyId = null, history = emptyList()) },
+        { StorageUiState(loading = false, error = it) },
+    ) { id ->
+        val endpoint = MetricEndpoint.Storage
+        val current = decodeStorage(auth.metricRequest(sessionId, endpoint))
+        if (id == null || !current.hasPerformance(id)) return@poll current
+        currentCoroutineContext().ensureActive()
+        val range = MonitorRange.FifteenMinutes
+        try {
+            val data = auth.metricRequest(sessionId, endpoint, range, deviceId = id)
+            current.copy(historyId = id, history = decodeStorageHistory(data, range, id))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            // Keep only the freshly verified inventory. Losing the detail route here
+            // would immediately restart its performance request on every failure.
+            if (!auth.hasCurrentAccess()) throw failure
+            current.copy(error = "I/O history unavailable")
+        }
+    }
+
     suspend fun observeNetwork(sessionId: String, requests: Flow<Pair<MonitorRange, String>>) = poll(
         requests, networkState, NetworkUiState(), "Network",
         { state, (_, name) ->

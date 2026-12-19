@@ -14,13 +14,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.nexora.mock.StorageDevice
 import io.nexora.mock.demo.*
 import io.nexora.mock.design.*
 
 /** Known filesystem bytes are separate from capacity outside partitions. */
 internal data class Space(val id: String, val name: String, val detail: String, val total: Long,
                           val used: Long?, val available: Long?, val unallocated: Long,
-                          val usedComplete: Boolean, val availableComplete: Boolean) {
+                          val usedComplete: Boolean, val availableComplete: Boolean, val device: StorageDevice? = null) {
     val unmeasured get() = (total - (used ?: 0L) - (available ?: 0L) - unallocated).coerceAtLeast(0L)
 }
 internal fun storageSpaces(state: DemoState): List<Space> = state.drives.map { drive ->
@@ -53,7 +54,9 @@ private data class StorageFractions(val used: Float, val available: Float, val u
     val available by transition.animateFloat({ NexoraMotion.spec(400) }, label = "Available") { it.available }
     val unallocated by transition.animateFloat({ NexoraMotion.spec(400) }, label = "Unallocated") { it.unallocated }
     val scheme = MaterialTheme.colorScheme
-    val description = "${space.name}: ${if (space.usedComplete) "Used" else "Known used"} ${formatBytes(space.used)}, ${if (space.availableComplete) "available" else "known available"} ${formatBytes(space.available)}, unallocated ${formatBytes(space.unallocated)}"
+    val description = if (space.device != null) {
+        "${space.name}, used ${formatBytes(space.used)}, available ${formatBytes(space.available)}"
+    } else "${space.name}: ${if (space.usedComplete) "Used" else "Known used"} ${formatBytes(space.used)}, ${if (space.availableComplete) "available" else "known available"} ${formatBytes(space.available)}, unallocated ${formatBytes(space.unallocated)}"
     Canvas(modifier.semantics { contentDescription = description }) {
         val width = size.minDimension * .145f
         val stroke = Stroke(width)
@@ -80,7 +83,11 @@ private data class StorageFractions(val used: Float, val available: Float, val u
             }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            spaces.forEach { item -> DropdownMenuItem(text = { Column { Text(item.name); MetricLabel(item.detail) } }, onClick = { menu = false; onSelection(item.id) }) }
+            spaces.forEach { item -> DropdownMenuItem(text = { Column {
+                Text(item.name)
+                MetricLabel(item.detail)
+                item.device?.let { MetricLabel("${it.id} · ${formatBytes(it.capacityBytes)}") }
+            } }, onClick = { menu = false; onSelection(item.id) }) }
         }
     }
 }

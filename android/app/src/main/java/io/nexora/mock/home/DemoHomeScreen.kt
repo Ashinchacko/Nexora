@@ -18,6 +18,7 @@ import androidx.compose.ui.res.painterResource
 import io.nexora.mock.CpuUiState
 import io.nexora.mock.MemoryUiState
 import io.nexora.mock.NetworkUiState
+import io.nexora.mock.StorageUiState
 import io.nexora.mock.R
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -27,19 +28,19 @@ import io.nexora.mock.design.*
 import io.nexora.mock.monitoring.*
 import io.nexora.mock.auth.PairedConnection
 import kotlinx.coroutines.delay
-import io.nexora.mock.raid.data.*
-import io.nexora.mock.raid.ui.owner
-import io.nexora.mock.raid.ui.bytes
+import io.nexora.mock.raid.ui.displayName
+import io.nexora.mock.raid.ui.statusLabel
+import io.nexora.mock.raid.ui.identifier
 
 internal enum class HomeAction { Services, Processes, Apps, Logs, Terminal, Files, Power, Storage, Backup, Updates, FailedServices, Host }
 
 @Composable
 internal fun HomeScreen(state: DemoState, connection: PairedConnection, network: NetworkUiState, storageId: String,
                        onStorageId: (String) -> Unit, onResource: (MonitorResource) -> Unit,
-                       onAction: (HomeAction) -> Unit, modifier: Modifier = Modifier, raid: RaidState?, inspectStorage: (String) -> Unit,
+                       onAction: (HomeAction) -> Unit, modifier: Modifier = Modifier, raid: StorageUiState, inspectStorage: (String) -> Unit,
                        cpu: CpuUiState, memory: MemoryUiState) {
-    val spaces = remember(state.drives, state.partitions, state.filesystems, raid) { raid?.let { dashboardSpaces(state, it) }.orEmpty() }
-    val space = raid?.let { dashboardSelection(state, it, spaces, storageId) }
+    val spaces = remember(raid.devices) { liveSpaces(raid.devices) }
+    val space = liveSelection(spaces, storageId)
     BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
         val single = maxWidth < 300.dp || LocalDensity.current.fontScale > 1.6f
         Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -55,7 +56,8 @@ internal fun HomeScreen(state: DemoState, connection: PairedConnection, network:
                             val cell = Modifier.weight(1f).fillMaxHeight()
                             if (resource != null) ResourceTile(cpu, memory, resource, network, cell) { onResource(resource) }
                             else if (space != null) StorageTile(space, spaces, cell, onStorageId, { inspectStorage(space.id) })
-                            else Tile(cell, { onAction(HomeAction.Storage) }) { MetricLabel("Storage"); Text("No volumes") }
+                            else Tile(cell, { onAction(HomeAction.Storage) }) { MetricLabel("Storage")
+                                Text(when { raid.loading -> "Loading…"; raid.error != null -> "Unavailable"; else -> "No volumes" }) }
                         }
                     }
                 }
@@ -67,16 +69,23 @@ internal fun HomeScreen(state: DemoState, connection: PairedConnection, network:
                 columns, onAction,
             )
             SectionTitle("Needs attention")
-            val storageAlerts = raid?.arrays.orEmpty().filter { raid!!.status(it) in setOf(RaidArrayStatus.Degraded, RaidArrayStatus.Failed, RaidArrayStatus.Rebuilding) }
-            storageAlerts.forEach { a -> val status = raid!!.status(a); AlertRow("${a.name} · ${status.name}", raid.activeJob(a.id)?.let { "${it.progressPercent}% · ${it.etaSeconds ?: 0}s left" } ?: if (status == RaidArrayStatus.Failed) "Volume unavailable" else "Inspect failed members", DashGlyph.Storage, attentionColor(status == RaidArrayStatus.Failed)) { inspectStorage(a.id) } }
-            val diskAlerts = raid?.drives.orEmpty().filter { it.connected && it.health == RaidDriveHealth.Failed && raid!!.owner(it.id) == null }
-            diskAlerts.forEach { d -> AlertRow("${d.model} failed", d.serial, DashGlyph.Storage, attentionColor(true)) { inspectStorage(d.id) } }
+            val storageAlerts = raid.devices.filter {
+                it.statusLabel.lowercase() in setOf("degraded", "failed", "failing", "rebuilding", "critical", "inactive", "warning") ||
+                    !it.health?.warning.isNullOrBlank()
+            }
+            storageAlerts.forEach { device ->
+                val reason = device.health?.warning?.takeIf { it.isNotBlank() }
+                    ?: device.raid?.progressPercent?.let { "${device.raid.syncAction} · ${percent(it)}" }
+                    ?: device.identifier
+                AlertRow("${device.displayName} · ${device.statusLabel}", reason, DashGlyph.Storage,
+                    attentionColor(device.statusLabel in setOf("Failed", "Failing", "Critical"))) { inspectStorage(device.id) }
+            }
             val failed = state.services.count { it.status == ServiceStatus.Failed }
             if (failed > 0) AlertRow(if (failed == 1) state.services.first { it.status == ServiceStatus.Failed }.id + " failed" else "$failed failed services", "Inspect services and logs", DashGlyph.Alert, attentionColor(true)) { onAction(HomeAction.FailedServices) }
             if (state.backup.status == "Failed") AlertRow("Last backup failed", "Review restore point and retry", DashGlyph.Storage, attentionColor()) { onAction(HomeAction.Backup) }
             if ((state.updates.available ?: 0) > 0) AlertRow("${state.updates.available} updates available", "${state.updates.security?.let { "$it security updates" } ?: "Security count unavailable"}", DashGlyph.Shield, MaterialTheme.colorScheme.primary) { onAction(HomeAction.Updates) }
             if (state.powerState == "Off") AlertRow("Host offline", "Open simulated power controls", DashGlyph.Power, attentionColor()) { onAction(HomeAction.Power) }
-            if (storageAlerts.isEmpty() && diskAlerts.isEmpty() && failed == 0 && state.backup.status != "Failed" && state.updates.available == 0 && state.powerState != "Off") MetricLabel("No active alerts")
+            if (storageAlerts.isEmpty() && failed == 0 && state.backup.status != "Failed" && state.updates.available == 0 && state.powerState != "Off") MetricLabel("No active alerts")
             SectionTitle("Server tools")
             ActionGrid(
                 listOf(HomeAction.Processes to DashGlyph.Processes, HomeAction.Logs to DashGlyph.Logs,
@@ -219,7 +228,7 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
     }
     ShadedCard(modifier = modifier, shape = NexoraShape.Small) {
         Column(Modifier.padding(horizontal = 11.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            MotionValue(if (space.id.startsWith("array-")) "Storage · RAID" else "Storage", duration = NexoraMotion.Smooth) { MetricLabel(it) }
+            MotionValue(if (space.device?.raid != null) "Storage · RAID" else "Storage", duration = NexoraMotion.Smooth) { MetricLabel(it) }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(
                     Modifier.size(44.dp).motionPress(interaction, enabled = spaces.size > 1)
@@ -231,8 +240,8 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
                 ) {
                     SpaceDonut(space, Modifier.size(32.dp))
                 }
-                MotionValue(if (space.usedComplete) percent(percentOf(space.used, space.total)) else "—", duration = NexoraMotion.Smooth) {
-                    Text(it, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                MotionValue(if (space.usedComplete) percent(percentOf(space.used, space.total)) else "Unavailable", duration = NexoraMotion.Smooth) {
+                    Text(it, style = if (space.usedComplete) MaterialTheme.typography.titleLarge else MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -241,8 +250,8 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
                     Icon(painterResource(R.drawable.ic_storage_details), "Storage details", Modifier.size(20.dp))
                 }
             }
-            val capacity = if (space.total <= 0L) null else if (space.used == null) "${bytes(space.total)} capacity"
-                else "${bytes(space.used)} / ${bytes(space.total)}"
+            val capacity = if (space.usedComplete) "${formatBytes(space.used)} / ${formatBytes(space.total)}"
+                else space.device?.capacityBytes?.let { "${formatBytes(it)} capacity" }
             MotionValue(space.detail to capacity, duration = NexoraMotion.Smooth) { (detail, reading) ->
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     MetricLabel(detail)

@@ -21,6 +21,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.nexora.mock.demo.*
 import io.nexora.mock.CpuReading
 import io.nexora.mock.MemoryReading
+import io.nexora.mock.StorageUiState
 import io.nexora.mock.design.formatBytes
 import io.nexora.mock.design.NexoraBottomSheet
 import io.nexora.mock.design.NexoraDialog
@@ -78,10 +79,10 @@ private fun number(value: Double?): String = value?.let { String.format(Locale.R
     pending?.let { process -> Confirm("Stop ${process.name}?", "PID ${process.pid}${process.serviceId?.let { " belongs to $it; that service will also stop." } ?: " will stop in the demo."}", { pending = null }) { message = repository.stopProcess(process.pid).message; pending = null } }
 }
 
-@Composable internal fun DemoHardwareScreen(repository: DemoRepository, modifier: Modifier, cpu: CpuReading?, memory: MemoryReading?) {
+@Composable internal fun DemoHardwareScreen(repository: DemoRepository, modifier: Modifier, cpu: CpuReading?, memory: MemoryReading?, storage: StorageUiState) {
     val state by repository.state.collectAsStateWithLifecycle()
     LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { Header("Hardware", "Preview inventory except CPU and memory · ${state.host.name}") }
+        item { Header("Hardware", "CPU, memory and storage live · Other items in preview") }
         item {
             InfoCard("CPU") {
                 Text(cpu?.model ?: "Unavailable")
@@ -106,7 +107,13 @@ private fun number(value: Double?): String = value?.let { String.format(Locale.R
                 Text("Total: ${formatBytes(memory?.totalBytes)} · swap: ${formatBytes(memory?.swapTotalBytes)}", style = MaterialTheme.typography.bodySmall)
             }
         }
-        items(state.drives, key = { it.id }) { drive -> InfoCard("${drive.id} · ${drive.kind}") { Text(drive.model); Text("${bytes(drive.capacityBytes)} · ${drive.health}", style = MaterialTheme.typography.bodySmall) } }
+        items(storage.devices, key = { it.id }) { drive ->
+            InfoCard("${drive.name} · ${drive.kind}") {
+                Text(drive.model.ifBlank { drive.name })
+                Text("${formatBytes(drive.capacityBytes)} · ${drive.raid?.health ?: drive.health?.status ?: "Unavailable"}",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+        }
     }
 }
 

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -88,6 +89,36 @@ func (a *api) routes() http.Handler {
 		history, ok := a.cpu.NetworkHistory(index, q.Get("range"))
 		if !ok {
 			apiError(w, http.StatusBadRequest, "invalid_interface_or_range")
+			return
+		}
+		reply(w, http.StatusOK, history)
+	}))
+	mux.HandleFunc("GET /api/v1/storage/devices", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+		if r.URL.RawQuery != "" {
+			apiError(w, http.StatusBadRequest, "invalid_query")
+			return
+		}
+		snapshot := a.cpu.CurrentStorage()
+		if snapshot.TimestampMS == 0 || time.Since(time.UnixMilli(snapshot.TimestampMS)) > 10*time.Second {
+			apiError(w, http.StatusServiceUnavailable, "storage_unavailable")
+			return
+		}
+		reply(w, http.StatusOK, snapshot)
+	}))
+	mux.HandleFunc("GET /api/v1/storage/devices/history", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		id := q.Get("id")
+		if err != nil || len(q) != 2 || len(q["range"]) != 1 || len(q["id"]) != 1 || len(id) != 32 || id != strings.ToLower(id) {
+			apiError(w, http.StatusBadRequest, "invalid_query")
+			return
+		}
+		if _, err := hex.DecodeString(id); err != nil {
+			apiError(w, http.StatusBadRequest, "invalid_query")
+			return
+		}
+		history, ok := a.cpu.StorageHistory(id, q.Get("range"))
+		if !ok {
+			apiError(w, http.StatusBadRequest, "invalid_device_or_range")
 			return
 		}
 		reply(w, http.StatusOK, history)

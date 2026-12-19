@@ -72,6 +72,7 @@ type observation struct {
 	utilization, temperature *float64
 	used, swapUsed           *int64
 	network                  []networkObservation
+	disks                    []diskPoint
 }
 
 type telemetryReader interface {
@@ -80,8 +81,11 @@ type telemetryReader interface {
 }
 
 type Sampler struct {
-	reader        telemetryReader
-	networkReader interface {
+	reader         telemetryReader
+	storage        *storageCollector
+	currentStorage StorageSnapshot
+	diskLifetimes  map[string]diskLife
+	networkReader  interface {
 		ReadNetwork(string) ([]NetworkInterface, int, error)
 	}
 	netbird string
@@ -103,6 +107,9 @@ type Sampler struct {
 
 func NewSampler(reader telemetryReader, netbird ...string) *Sampler {
 	s := &Sampler{reader: reader, now: time.Now, history: make([]observation, historyCapacity)}
+	if r, ok := reader.(*Reader); ok {
+		s.storage = &storageCollector{reader: r}
+	}
 	s.networkReader, _ = reader.(interface {
 		ReadNetwork(string) ([]NetworkInterface, int, error)
 	})
@@ -132,6 +139,10 @@ func (s *Sampler) Run(ctx context.Context) {
 }
 
 func (s *Sampler) sample() {
+	var disks storageRead
+	if s.storage != nil {
+		disks = s.storage.read(s.now())
+	}
 	reading, err := s.reader.Read()
 	memory := s.reader.ReadMemory()
 	var interfaces []NetworkInterface
@@ -157,6 +168,8 @@ func (s *Sampler) sample() {
 		s.count = 0
 		s.previous = Reading{}
 		s.networkInterfaces = nil
+		s.diskLifetimes = nil
+		s.currentStorage = StorageSnapshot{}
 	} else if s.lastMS != 0 && nowMS-s.lastMS > maxSampleDelay.Milliseconds() {
 		// Unix timestamps expose sleep even when the monotonic clock stops.
 		s.append(observation{timestampMS: s.lastMS + sampleInterval.Milliseconds()})
@@ -172,6 +185,9 @@ func (s *Sampler) sample() {
 	point := observation{timestampMS: nowMS, used: memory.UsedBytes, swapUsed: memory.Swap.UsedBytes}
 	if s.networkReader != nil {
 		point.network = s.sampleNetwork(interfaces, primary, networkErr, nowMS, elapsedMS, elapsed)
+	}
+	if s.storage != nil {
+		point.disks = s.sampleDisks(disks, nowMS, elapsedMS, elapsed)
 	}
 	if err != nil {
 		s.previous = Reading{}

@@ -152,7 +152,7 @@ internal fun NexoraApp(
         loaded
     }
     val files = storage?.files
-    val raid = storage?.raid?.state?.collectAsStateWithLifecycle()?.value
+    val raid by model.metrics.storage.collectAsStateWithLifecycle()
     val appState = storage?.apps?.state?.collectAsStateWithLifecycle()?.value
     val scope = rememberCoroutineScope()
     val projection = remember(storage, model.demo) { storage?.let { AppsDemoProjection(model.demo, it.apps, scope) } }
@@ -180,8 +180,12 @@ internal fun NexoraApp(
     var appMessage by remember { mutableStateOf("") }
     val appSnackbar = remember(profile?.id) { SnackbarHostState() }
     var pendingInstalls by rememberSaveable(profile?.id) { mutableStateOf(arrayListOf<String>()) }
-    val restored = remember(stack, raid?.drives, raid?.arrays) { if (raid == null) stack else restoreRoutes(stack,
-        raid.drives.mapTo(mutableSetOf()) { it.id }, raid.arrays.mapTo(mutableSetOf()) { it.id }, raid.drives.associate { it.deviceName to it.id }) }
+    val restored = remember(stack, raid.devices, raid.loading, raid.error) {
+        // Preserve a pending route until the authenticated inventory is available.
+        if (raid.loading || raid.error != null) stack else restoreRoutes(stack,
+            raid.devices.filter { it.raid == null }.mapTo(mutableSetOf()) { it.id },
+            raid.devices.filter { it.raid != null }.mapTo(mutableSetOf()) { it.id })
+    }
     LaunchedEffect(restored) { if (stack != restored) stack = restored }
     val route = restored.last()
     val cpuDetail = route == "metric:Cpu" || route == "metric:Temperature"
@@ -200,6 +204,16 @@ internal fun NexoraApp(
         else -> null
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val storageRoute = route == "Storage" || route.startsWith("drive:") || route.startsWith("array:")
+    val performance = remember(route) { mutableStateOf<String?>(null) }
+    if (storageRoute || route == "Home" || route == "Hardware" || route == "metric:Temperature") {
+        val selection by rememberUpdatedState(performance.value)
+        LaunchedEffect(metrics, lifecycle, auth.session.id) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                metrics.observeStorage(auth.session.id, snapshotFlow { selection })
+            }
+        }
+    }
     val network by metrics.network.collectAsStateWithLifecycle()
     val networkDetail = route == "Network" || route == "metric:Network"
     if (route == "Home" || networkDetail) {
@@ -229,7 +243,6 @@ internal fun NexoraApp(
     }
     LaunchedEffect(route) { if (route in sections) systemSection = route }
     if (files != null) FilesTransferClock(files)
-    if (storage != null && demo.powerState == "Running") StorageClock(storage.raid)
     var toolsMenu by remember { mutableStateOf(false) }
     var hostSheet by rememberSaveable { mutableStateOf(false) }
     var powerSheet by rememberSaveable { mutableStateOf(false) }
@@ -248,7 +261,10 @@ internal fun NexoraApp(
             stack = ArrayList(stack.dropLast(1))
         }
     }
-    fun inspectStorage(id: String) { val latest = storage?.raid?.state?.value; when { latest?.drive(id) != null -> open("drive:$id"); latest?.array(id) != null -> open("array:$id") } }
+    fun inspectStorage(id: String) {
+        val device = raid.devices.find { it.id == id } ?: return
+        open(if (device.raid != null) "array:$id" else "drive:$id")
+    }
     fun switchRoot(dest: Destination) {
         routeDirection = dest.ordinal.compareTo(rootFor(route).ordinal)
         linkedNic = null
@@ -363,8 +379,8 @@ internal fun NexoraApp(
     val isRoot = route in listOf("Home", "Apps", "Files", "Terminal") || isSection
     val inspected = route.substringAfter(':')
     val title = when {
-        route.startsWith("drive:") -> raid?.drive(inspected)?.model ?: "Drive"
-        route.startsWith("array:") -> raid?.array(inspected)?.name ?: "RAID array"
+        route.startsWith("drive:") -> raid.devices.find { it.id == inspected }?.let { it.model.ifBlank { it.name } } ?: "Drive"
+        route.startsWith("array:") -> raid.devices.find { it.id == inspected }?.name ?: "RAID array"
         route.startsWith("unit:") -> inspected
         route.startsWith("metric:") -> MonitorResource.valueOf(inspected).title
         else -> route
@@ -459,8 +475,8 @@ internal fun NexoraApp(
                     Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
                 }
             }
-            if (!cpuDetail && !memoryDetail && !networkDetail) Text(
-                if (route == "Home" || route == "Hardware") "CPU, memory and network live · Other data in preview" else "Preview data",
+            if (!cpuDetail && !memoryDetail && !networkDetail && !storageRoute) Text(
+                if (route == "Home" || route == "Hardware") "Live resources · Management in preview" else "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
@@ -786,13 +802,14 @@ internal fun NexoraApp(
                     )
                     route == "Services" || route == FAILED || route.startsWith("unit:") -> DemoServicesScreen(projection ?: model.demo, content,
                         selected = inspected.takeIf { route.startsWith("unit:") }, initialStatus = ServiceStatus.Failed.takeIf { route == FAILED }) { open("unit:$it") }
-                    route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> if (storage != null) RaidStorageScreen(storage.raid, demo, content,
-                        inspected.takeIf { route != "Storage" }, ::inspectStorage, ::back) else LinearProgressIndicator(Modifier.fillMaxWidth())
-                    route == "Network" || route.startsWith("metric:") -> ResourceScreen(demo, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
+                    route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> RaidStorageScreen(
+                        raid, content, inspected.takeIf { route != "Storage" }, ::inspectStorage,
+                        onPerformance = { performance.value = it })
+                    route == "Network" || route.startsWith("metric:") -> ResourceScreen(raid, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
                         prefs.range, network, { range -> model.display { it.copy(range = range) } },
                         { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory)
                     route == "Processes" -> DemoProcessesScreen(model.demo, content)
-                    route == "Hardware" -> DemoHardwareScreen(model.demo, content, cpu.current, memory.current)
+                    route == "Hardware" -> DemoHardwareScreen(model.demo, content, cpu.current, memory.current, raid)
                     route == "Logs" -> DemoJournalScreen(model.demo, content)
                     route == "Files" -> if (files != null) FilesScreen(files, profile.name, content)
                         else LinearProgressIndicator(Modifier.fillMaxWidth())

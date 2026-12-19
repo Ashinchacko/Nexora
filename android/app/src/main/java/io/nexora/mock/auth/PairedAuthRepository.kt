@@ -28,7 +28,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-internal enum class MetricEndpoint(val path: String) { Cpu("metrics/cpu"), Memory("metrics/memory"), Network("metrics/network") }
+internal enum class MetricEndpoint(val path: String) { Cpu("metrics/cpu"), Memory("metrics/memory"), Network("metrics/network"), Storage("storage/devices") }
 
 internal data class PairedServer(
     val name: String, val platform: String,
@@ -247,15 +247,18 @@ internal class PairedAuthRepository(
     }
 
     /** Keep the bearer private. The caller can only select a predefined metric. */
-    suspend fun metricRequest(sessionId: String, endpoint: MetricEndpoint, range: MonitorRange? = null, interfaceIndex: Int? = null): JSONObject = serialized {
+    suspend fun metricRequest(sessionId: String, endpoint: MetricEndpoint, range: MonitorRange? = null, interfaceIndex: Int? = null, deviceId: String? = null): JSONObject = serialized {
         val epoch = currentGeneration()
         check(hasCurrentAccess() && session?.id == sessionId)
         val paired = checkNotNull(connection.value)
         val bearer = checkNotNull(token)
         require((endpoint == MetricEndpoint.Network && range != null) == (interfaceIndex != null))
         require(interfaceIndex == null || interfaceIndex > 0)
+        require((endpoint == MetricEndpoint.Storage && range != null) == (deviceId != null))
+        require(deviceId == null || io.nexora.mock.storageId.matches(deviceId))
         val path = if (range == null) endpoint.path else buildString {
             append("${endpoint.path}/history?range=${range.label}")
+            if (deviceId != null) append("&id=$deviceId")
             if (interfaceIndex != null) append("&interface=$interfaceIndex")
         }
         try {

@@ -18,12 +18,12 @@ import androidx.compose.ui.unit.dp
 import io.nexora.mock.CpuUiState
 import io.nexora.mock.MemoryUiState
 import io.nexora.mock.NetworkUiState
-import io.nexora.mock.demo.*
+import io.nexora.mock.StorageUiState
 import io.nexora.mock.design.*
 import java.time.Instant
 
 @Composable
-internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: MonitorRange, network: NetworkUiState,
+internal fun ResourceScreen(storage: StorageUiState, resource: MonitorResource, range: MonitorRange, network: NetworkUiState,
                            onRange: (MonitorRange) -> Unit, onNic: (String) -> Unit, modifier: Modifier = Modifier,
                            cpu: CpuUiState, memory: MemoryUiState) {
     val nic = network.selected
@@ -101,7 +101,7 @@ internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: 
             MonitorResource.Ram -> InfoList("Memory breakdown", memory.breakdown())
             MonitorResource.Swap -> InfoList("Swap allocation", memory.swapAllocation())
             MonitorResource.Temperature -> InfoList("Thermal sensors", listOf("CPU package" to (packageTemp?.let(::temperature) ?: cpu.missingLabel)) +
-                state.drives.map { "${it.model} · Preview" to temperature(it.temperatureC) })
+                storage.devices.filter { it.raid == null && it.kind != "Logical" }.map { it.model.ifBlank { it.name } to temperature(it.health?.temperatureC) })
         }
     }
 }

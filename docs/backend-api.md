@@ -41,13 +41,15 @@ Successful responses use HTTP 200. JSON errors have an `error` field.
 | GET | `/api/v1/metrics/memory/history?range=5m` | Bearer | Recorded RAM and swap usage |
 | GET | `/api/v1/metrics/network` | Bearer | Current inventory, counters and rates |
 | GET | `/api/v1/metrics/network/history?interface=2&range=5m` | Bearer | Recorded rates for a current Linux interface index |
+| GET | `/api/v1/storage/devices` | Bearer | Current disks, volumes, MD members, rates and observed events |
+| GET | `/api/v1/storage/devices/history?id=<id>&range=15m` | Bearer | One device or member I/O series |
 | GET | `/api/v1/server` | Bearer | Configured `name`, `platform`, API `version`, Linux `hostname` and nullable integer `uptime_seconds` |
 
 Login accepts `application/json` with `username` and `password`, within a 4 KiB request limit. Usernames are case-insensitive and contain 3–32 ASCII letters, digits, underscores, dots, or dashes, beginning with a letter or digit. Protected requests pass `Authorization: Bearer <token>`. Tokens expire after 24 hours and SQLite retains only their SHA-256 digests.
 
 | Status | Codes |
 | --- | --- |
-| 400 | `invalid_request`, `invalid_range`, `invalid_query`, `invalid_interface_or_range` |
+| 400 | `invalid_request`, `invalid_range`, `invalid_query`, `invalid_interface_or_range`, `invalid_device_or_range` |
 | 401 | `invalid_credentials`, `invalid_session` |
 | 404 | `not_found` |
 | 405 | `method_not_allowed` |
@@ -55,11 +57,21 @@ Login accepts `application/json` with `username` and `password`, within a 4 KiB 
 | 415 | `expected_json` |
 | 429 | `login_rate_limited` |
 | 500 | `server_error` |
-| 503 | `cpu_unavailable`, `memory_unavailable` or `network_unavailable` |
+| 503 | `cpu_unavailable`, `memory_unavailable`, `network_unavailable`, `storage_unavailable` |
 
 The process accepts at most six login attempts per source IP per minute, forty across the service per minute, and two simultaneous Argon2id operations. Clients should honor `Retry-After` on HTTP 429. Login limits use the direct socket address.
 
 The first administrator is provisioned locally. Account management, host operations, other telemetry, certificate renewal, and NetBird Management API access are outside this API version.
+
+## Read-only storage
+
+The inventory response includes `timestamp_ms`, `devices` and up to 64 recent `events`. Unsupported measurements are null. The server has no storage mutation routes.
+
+- Device fields include `id` (opaque 32-character lowercase hex), `name` (kernel basename or Btrfs group identifier), `vendor`, `model`, `serial`, `kind`, `transport`, `system`, `removable`, `child_ids`, `capacity_bytes`, `unallocated_bytes`, `filesystems`, `health`, `raid`, `read_bytes_per_second` and `write_bytes_per_second`. Raw device and logical array capacity come from Linux 512-byte size units. Unallocated measures space outside known partitions and can include alignment and metadata.
+- Each filesystem reports `type`, `mounts`, `profile`, `total_bytes`, `used_bytes` and `available_bytes`. Multiply statfs blocks, blocks minus free, and available blocks respectively by the filesystem block size. Reserved and unavailable blocks can make used plus available smaller than total. Mounted usage is summed once per attributable filesystem. Bind mounts and Btrfs subvolumes share a row. Multi-device Btrfs groups own their usage separately from member disks. Usage stays unknown on unmounted volumes.
+- Health reports `status`, `temperature_c`, `power_on_hours`, `wear_percent` and `warning` when available. Detection alone provides no evidence of SMART health.
+- MD reports `uuid`, `level`, `state`, `health`, `sync_action`, `configured`, `active`, `failed` (degraded slots), `spares`, `progress_percent` and `members`. Each member has `slot`, `device_id`, `io_id`, `name`, `state` and `capacity_bytes`. A partition may use a distinct I/O ID. Events contain `timestamp_ms`, `device_id` and `message` for observed changes since startup. No journal access.
+- History requires one known device or member ID and one CPU range. It returns `id`, `timestamp_ms` and `samples` containing `timestamp_ms` and both byte rates. Every three seconds the sampler divides diskstats sector deltas × 512 by monotonic elapsed seconds. Zero is idle. Null breaks paths on new, reset or interrupted series. Up to 128 series share the volatile 24-hour ring, with 300 points per response. Inventory and filesystem refresh approximately every 15 seconds and on disk changes. MD refreshes about every six seconds.
 
 ## Network
 

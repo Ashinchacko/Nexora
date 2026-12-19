@@ -1,6 +1,6 @@
 # Nexora
 
-Nexora is an Android home server manager for Arch Linux. The Go service provides secure pairing, administrator sign-in and CPU, RAM, swap and per-interface network monitoring over NetBird. Metrics history starts when the backend starts and covers up to 24 hours in memory. The Android app opens the existing dashboard after sign-in and labels its simulated data and controls.
+Nexora is an Android home server manager for Arch Linux. The Go service provides secure pairing, administrator sign-in and CPU, RAM, swap, per-interface network and read-only storage monitoring over NetBird. Metrics history starts when the backend starts and covers up to 24 hours in memory. The Android app opens the existing dashboard after sign-in and labels its simulated data and controls.
 
 ## Server setup
 
@@ -66,3 +66,9 @@ bash tests/install-tls-test.sh
 ```
 
 The fixtures use simulated NetBird and Management API responses. TLS checks run the real OpenSSL and qrencode in temporary directories. See the [handoff](NEXORA_CONTEXT.md) for verification status.
+
+## Read-only storage and optional SMART summaries
+
+The server reads Linux disk, filesystem and MD statistics without granting Nexora raw device permissions. The Home picker and System → Storage use the same inventory. Unmounted disks can show capacity with usage unavailable. Btrfs groups and Linux MD arrays are distinct.
+
+SMART is optional. The HTTPS service never runs smartctl. On systems with smartmontools and the nexora group, an administrator can build the separate collector from the server directory using `go build -o nexora-smart ./cmd/nexora-smart`. If desired, install the reviewed binary as root-owned and run it locally with no arguments on a ten-minute schedule. Do not give the service account sudo access. The collector checks eligible whole disks, requests standby protection on ATA/SCSI drives, skips inactive NVMe controllers and publishes only short-lived summaries in /run/nexora-smart. Some USB bridges cannot report power state or SMART safely. Missing support leaves health unavailable. No helper or schedule is installed automatically.
