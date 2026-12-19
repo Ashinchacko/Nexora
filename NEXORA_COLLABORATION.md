@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship | Live systemd services (2026-12-19 21:17:53 UTC) | server/internal/nexora/{api.go,services*.go}, android/app/src/{main,test}/java/io/nexora/mock/{system/,NexoraApp.kt,ServerMetrics.kt,auth/PairedAuthRepository.kt}, docs/backend-api.md, docs/service-management.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/live-services | In progress | 2026-12-19 21:17:53 UTC |
 
 ## Handle conflicts
 
