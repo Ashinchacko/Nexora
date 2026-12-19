@@ -73,7 +73,7 @@ This is the project context for a new development session, not a transcript. It 
 
 ## Latest verification and deliverables
 
-- **Demo-only restoration (2026-12-19):** Android application code, tests, and Gradle configuration match the offline baseline at `027d117`. Removed the retired HTTPS client, session transport, Live telemetry adapters, contract fixtures, and protocol docs. The debug build and all **105 JVM tests across 22 suites** passed with zero skips. The APK has no Internet permission or Live implementation. The Android runtime dependencies, demo models, saved profiles, and mock authentication retain the baseline behavior. Physical phone verification is pending.
+- **Demo-only restoration (2026-12-19):** Android application code, tests, and Gradle configuration match the offline baseline at `027d117`. Removed the retired HTTPS client, session transport, Live telemetry adapters, contract fixtures, and protocol docs. The debug build and all **105 JVM tests across 22 suites** passed with zero skips. The APK has no Internet permission or Live implementation. The Android runtime dependencies, demo models, saved profiles, and mock authentication retain the baseline behavior. ADB installed the matching debug APK in place on the USB phone. The bundled offline administrator sign-in opened Demo Home with simulated resources. The device tools menu omitted the retired server entry.
 
 - **Shared Android baseline (2026-12-18):** Commit `027d117` published the offline Android client. The debug build and 105 JVM tests across 22 suites passed.
 
