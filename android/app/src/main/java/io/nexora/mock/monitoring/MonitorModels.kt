@@ -72,9 +72,6 @@ internal fun CpuUiState.processorDetails(): List<Pair<String, String>> {
         "Topology" to topology(),
         "Inventory clock" to mhz(current?.inventoryMhz),
         "Current frequency" to mhz(current?.frequencyMhz),
-        "Load average (1 / 5 / 15 min)" to (current?.loadAverage?.joinToString(" / ", postfix = " tasks") {
-            "%.2f".format(java.util.Locale.ROOT, it)
-        } ?: missingLabel),
     )
 }
 

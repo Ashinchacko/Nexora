@@ -31,3 +31,34 @@ func TestHealthCacheExpiresAndFollowsDiskSequence(t *testing.T) {
 		t.Fatal("reused health of removed drive")
 	}
 }
+
+func TestTemperatureUsesOnlyDriveHwmon(t *testing.T) {
+	root := t.TempDir()
+	writeCPUFixture(t, root, map[string]string{
+		"sys/class/block/sda/diskseq":                         "2",
+		"sys/class/block/sda/device/hwmon/hwmon0/name":        "drivetemp",
+		"sys/class/block/sda/device/hwmon/hwmon0/temp1_input": "38750",
+		"sys/class/block/sdb/device/hwmon/hwmon1/name":        "coretemp",
+		"sys/class/block/sdb/device/hwmon/hwmon1/temp1_input": "60000",
+		"sys/class/block/sdc/device/hwmon/hwmon2/name":        "drivetemp",
+		"sys/class/block/sdc/device/hwmon/hwmon2/temp1_input": "150000",
+		"sys/class/nvme/nvme0/hwmon/hwmon3/name":              "nvme",
+		"sys/class/nvme/nvme0/hwmon/hwmon3/temp1_input":       "42000",
+		"run/nexora-smart/2.json":                             `{"status":"Warning","temperature_c":null,"power_on_hours":815}`,
+	})
+	r := NewReader(root)
+	sata := r.StorageHealthFor(StorageDevice{Name: "sda"})
+	if sata == nil || sata.TemperatureC == nil || *sata.TemperatureC != 38.75 ||
+		sata.Status != "Warning" || sata.PowerOnHours == nil || *sata.PowerOnHours != 815 {
+		t.Fatalf("expected SATA temperature and cached SMART health, got %+v", sata)
+	}
+	nvme := r.StorageHealthFor(StorageDevice{Name: "nvme0n1"})
+	if nvme == nil || nvme.TemperatureC == nil || *nvme.TemperatureC != 42 || nvme.Status != "Unavailable" {
+		t.Fatalf("expected NVMe controller temperature, got %+v", nvme)
+	}
+	for _, name := range []string{"sdb", "sdc", "sdd"} {
+		if health := r.StorageHealthFor(StorageDevice{Name: name}); health != nil {
+			t.Errorf("expected no reading for %s, got %+v", name, health)
+		}
+	}
+}

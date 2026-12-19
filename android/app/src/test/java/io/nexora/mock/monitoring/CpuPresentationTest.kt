@@ -50,18 +50,18 @@ class CpuPresentationTest {
         assertTrue(missing.sensorLine(MonitorResource.Cpu, MonitorRange.Minute, Color.White).points.isEmpty())
     }
 
-    @Test fun partialInventoryKeepsReportedFieldsAndIndependentLoadValues() {
+    @Test fun processorDetailsExcludeLoadAverageEvenWhenReported() {
         val state = CpuUiState(loading = false, current = CpuReading(
             at = end, usagePercent = 0.0, temperatureC = null, model = "Test CPU",
             cores = null, threads = 2, inventoryMhz = null, frequencyMhz = null,
             loadAverage = listOf(0.0, 1.25, 12.0), perCpu = mapOf(3 to null, 8 to 0.0),
         ))
         val details = state.processorDetails().toMap()
+        assertEquals(setOf("Model", "Topology", "Inventory clock", "Current frequency"), details.keys)
         assertEquals("Test CPU", details["Model"])
         assertEquals("2 threads", details["Topology"])
         assertEquals("2T", state.topology(compact = true))
         assertEquals("Unavailable", details["Inventory clock"])
         assertEquals("Unavailable", details["Current frequency"])
-        assertEquals("0.00 / 1.25 / 12.00 tasks", details["Load average (1 / 5 / 15 min)"])
     }
 }

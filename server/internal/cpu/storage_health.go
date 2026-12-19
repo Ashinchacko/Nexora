@@ -25,13 +25,17 @@ func (r *Reader) StorageHealthFor(d StorageDevice) *StorageHealth {
 	}
 	dir := filepath.Join(r.root, "sys/class/block", d.Name)
 	seq, err := strconv.ParseUint(readText(filepath.Join(dir, "diskseq")), 10, 64)
-	var health StorageHealth
+	var health *StorageHealth
 	if err == nil && seq > 0 {
 		path := filepath.Join(r.root, "run/nexora-smart", strconv.FormatUint(seq, 10)+".json")
 		if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() && st.Size() < 4096 {
 			if age := time.Since(st.ModTime()); age >= 0 && age < 15*time.Minute {
-				if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &health) == nil {
-					return &health
+				var summary StorageHealth
+				if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &summary) == nil {
+					if summary.TemperatureC != nil {
+						return &summary
+					}
+					health = &summary
 				}
 			}
 		}
@@ -48,15 +52,20 @@ func (r *Reader) StorageHealthFor(d StorageDevice) *StorageHealth {
 	for _, pattern := range patterns {
 		nodes, _ := filepath.Glob(pattern)
 		for _, node := range nodes {
-			if readText(filepath.Join(node, "name")) != "nvme" {
+			name := readText(filepath.Join(node, "name"))
+			if name != "nvme" && name != "drivetemp" {
 				continue
 			}
 			temp, err := strconv.ParseInt(readText(filepath.Join(node, "temp1_input")), 10, 64)
 			if err == nil && temp > -50000 && temp < 150000 {
 				c := float64(temp) / 1000
-				return &StorageHealth{Status: "Unavailable", TemperatureC: &c}
+				if health == nil {
+					health = &StorageHealth{Status: "Unavailable"}
+				}
+				health.TemperatureC = &c
+				return health
 			}
 		}
 	}
-	return nil
+	return health
 }
