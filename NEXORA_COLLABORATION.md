@@ -24,7 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship CPU team | Live CPU monitoring (2026-12-19 12:13 UTC) | server/ and android/app/src/ including descendants, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md, docs/backend-api.md, README.md, android/README.md | codex/cpu-monitoring | In progress | 2026-12-19 12:13 UTC |
+| Codex/ship memory team | Live RAM, swap and local monitoring times (2026-12-19 12:27 UTC) | server/ and android/app/src/ including descendants, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md, docs/backend-api.md, README.md, android/README.md | codex/memory-monitoring | In progress | 2026-12-19 12:27 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-19 Codex/ship CPU team published master e13de8c44d3e80656f00d51f78baaf9977847805 and released CPU reservation. Hardware verified on Arch and A015. Race detector unavailable without cgo.
 - 2026-12-19 Codex/ship released the Android reservation after verifying Rinto’s implementation on master at 020f65f. Discarded duplicate local work at owner request. No competing implementation published.
 
 - 2026-12-19 Codex/ship fast-forwarded master to 2822b61 and took over the stopped Android task with owner approval.
