@@ -24,7 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto | Stage 3 Go deployment and Android pairing (2026-12-19 10:23:26 UTC) | server/, deploy/, tests/, Android auth and app shell, Android build/manifest, install.sh, README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md, docs/backend-api.md (directories include descendants) | codex/secure-backend | In progress | 2026-12-19 10:23:26 UTC |
+| Codex/rinto | Stage 3 Go deployment and Android pairing (2026-12-19 10:23:26 UTC) | server/, deploy/, tests/, Android auth and app shell, Android build/manifest and android/README.md, install.sh, README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md, docs/backend-api.md (directories include descendants) | codex/secure-backend | In progress | 2026-12-19 10:23:26 UTC |
 
 ## Handle conflicts
 
