@@ -53,7 +53,8 @@ internal val StorageDevice.isBtrfsPool: Boolean get() = name.startsWith("btrfs-"
 internal val StorageDevice.identifier: String get() = if (isBtrfsPool) name else "/dev/$name"
 
 internal val StorageDevice.displayName: String
-    get() = model.ifBlank { name }
+    get() = filesystems.singleOrNull { it.mounts.isNotEmpty() }?.label
+        ?.takeIf { it.isNotBlank() } ?: model.ifBlank { name }
 
 internal fun String.storageLabel() = ifBlank { "Unavailable" }.replace('_', ' ').replaceFirstChar { it.uppercase() }
 

@@ -134,3 +134,52 @@ func TestLongATAName(t *testing.T) {
 		t.Fatal("unsafe or truncated model")
 	}
 }
+
+func TestMountedBtrfsMonitoring(t *testing.T) {
+	root := t.TempDir()
+	writeCPUFixture(t, root, map[string]string{
+		"sys/class/block/sda/dev": "8:0", "sys/class/block/sda/size": "500",
+		"sys/class/block/sdb/dev": "8:16", "sys/class/block/sdb/size": "500",
+		"sys/class/block/sdc/dev": "8:32", "sys/class/block/sdc/size": "300",
+		"sys/fs/btrfs/mirror/devices/sda/dev": "8:0", "sys/fs/btrfs/mirror/devices/sdb/dev": "8:16",
+		"sys/fs/btrfs/mirror/label": "General_Storage", "sys/fs/btrfs/mirror/allocation/data/raid1/used_bytes": "1",
+		"sys/fs/btrfs/mirror/allocation/data/size_classes/test": "1", "sys/fs/btrfs/mirror/allocation/metadata/raid1/used_bytes": "1",
+		"sys/fs/btrfs/mirror/devinfo/1/missing": "0", "sys/fs/btrfs/mirror/devinfo/2/missing": "0",
+		"sys/fs/btrfs/temp/devices/sdc/dev": "8:32", "sys/fs/btrfs/temp/label": "Temp_Storage",
+		"sys/fs/btrfs/temp/allocation/data/single/used_bytes": "1",
+		"proc/self/mountinfo": "1 1 0:11 /main_pool /main rw - btrfs /dev/sda rw\n2 1 0:12 /temp_pool /temp rw - btrfs /dev/sdc rw\n",
+		"main/test":           "", "temp/test": "",
+	})
+	r := NewReader(root)
+	devices, err := r.ReadStorage()
+	if err != nil || len(devices) != 4 {
+		t.Fatal(devices, err)
+	}
+	r.refreshStorageRAID(devices)
+	byName := map[string]StorageDevice{}
+	for _, d := range devices {
+		byName[d.Name] = d
+	}
+	pool := byName["btrfs-mirror"]
+	a := pool.RAID
+	if a == nil || pool.Model != "General_Storage" || pool.CapacityBytes == nil || a.Level != "Btrfs RAID 1" || a.Health != "all present" || len(a.Members) != 2 || a.State != "mounted" {
+		t.Fatal(pool, a)
+	}
+	for _, m := range a.Members {
+		if m.IOID != byName[m.Name].ID || m.Slot != nil || len(byName[m.Name].Filesystems) != 0 {
+			t.Fatal(m)
+		}
+	}
+	tmp := byName["sdc"]
+	if tmp.RAID != nil || len(tmp.Filesystems) != 1 || tmp.Filesystems[0].Label != "Temp_Storage" {
+		t.Fatal(tmp)
+	}
+	writeCPUFixture(t, root, map[string]string{"sys/fs/btrfs/mirror/devinfo/2/missing": "1"})
+	degraded := r.btrfsArray(&btrfsVolume{id: "mirror", profile: "data raid1, metadata raid1"}, nil)
+	if degraded.Health != "degraded" || *degraded.Failed != 1 {
+		t.Fatal(degraded)
+	}
+	if r.btrfsArray(&btrfsVolume{profile: "data raid1, data single, metadata raid1"}, nil) != nil {
+		t.Fatal("mixed profile assigned a RAID level")
+	}
+}

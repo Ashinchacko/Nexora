@@ -22,7 +22,7 @@ internal fun dashboardSelection(host: DemoState, s: RaidState, spaces: List<Spac
 /** Never infer filesystem usage from raw disk size, partition tables or another member. */
 internal fun liveSpaces(devices: List<StorageDevice>): List<Space> = devices.map { device ->
     val status = device.statusLabel
-    val detail = listOfNotNull(device.identifier, device.raid?.level?.ifBlank { null } ?: device.kind.ifBlank { null },
+    val detail = listOfNotNull(device.filesystems.singleOrNull()?.mounts?.firstOrNull()?.takeIf { device.isBtrfsPool } ?: device.identifier, device.raid?.level?.ifBlank { null } ?: device.kind.ifBlank { null },
         "System".takeIf { device.system }, status).joinToString(" · ")
     val total = device.fsTotal
     val used = device.fsUsed?.takeIf { total != null && it in 0L..total }

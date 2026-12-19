@@ -38,7 +38,7 @@ internal data class StorageDevice(
 
 internal data class StorageFilesystem(
     val type: String = "", val mounts: List<String> = emptyList(), val totalBytes: Long? = null,
-    val usedBytes: Long? = null, val availableBytes: Long? = null, val profile: String = "",
+    val usedBytes: Long? = null, val availableBytes: Long? = null, val profile: String = "", val label: String = "",
 )
 internal data class StorageRaid(
     val uuid: String = "", val level: String = "", val state: String = "", val health: String = "",
@@ -84,7 +84,7 @@ private fun JSONObject.device() = StorageDevice(
         val used = quantity("used_bytes")
         val available = quantity("available_bytes")
         require(total == null || (used ?: 0) <= total && (available ?: 0) <= total)
-        StorageFilesystem(text("type"), strings("mounts"), total, used, available, text("profile"))
+        StorageFilesystem(text("type"), strings("mounts"), total, used, available, text("profile"), text("label"))
     },
     health = optJSONObject("health")?.run {
         StorageHealth(text("status"), measurement("temperature_c"), quantity("power_on_hours"), measurement("wear_percent"), text("warning"))

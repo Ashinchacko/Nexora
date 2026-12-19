@@ -105,6 +105,7 @@ import io.nexora.mock.R
     device.filesystems.forEach { fs ->
         HorizontalDivider()
         Field("Filesystem", fs.type.ifBlank { "Unavailable" })
+        if (fs.label.isNotBlank()) Field("Label", fs.label)
         if (fs.profile.isNotBlank()) Field("Profile", fs.profile)
         Field("Mount", fs.mounts.joinToString("\n").ifBlank { "Unmounted" })
         if (device.filesystems.size > 1) {
@@ -208,6 +209,7 @@ import io.nexora.mock.R
             StorageCard {
                 SectionTitle("Drive information")
                 Field("Identifier", d.id)
+                if (d.displayName != d.model && d.model.isNotBlank()) Field("Model", d.model)
                 Field("Manufacturer", d.vendor.ifBlank { "Unavailable" })
                 Field("Serial", d.serial.ifBlank { "Unavailable" })
                 Field("Type", d.kind.storageLabel())
@@ -267,7 +269,7 @@ import io.nexora.mock.R
                         item {
                             StorageCard {
                                 Field("Members", "${array.active ?: "—"} / ${array.configured ?: "—"} active")
-                                Field("Spares", array.spares?.toString() ?: "Unavailable")
+                                if (!device.isBtrfsPool) Field("Spares", array.spares?.toString() ?: "Unavailable")
                                 Field("Failed or missing", array.failed?.toString() ?: "Unavailable")
                                 Field("State", array.state.storageLabel())
                                 Field("Device", device.identifier)
@@ -284,7 +286,7 @@ import io.nexora.mock.R
                             val drive = storage.devices.find { it.id == member.deviceId && !member.state.equals("missing", true) }
                             StorageCard(onClick = drive?.let { { inspect(it.id) } },
                                 modifier = Modifier.animateItem(placementSpec = NexoraMotion.placement)) {
-                                val slot = member.slot?.let { "Slot $it" } ?: if (member.state.equals("spare", true)) "Spare" else "Slot unknown"
+                                val slot = if (device.isBtrfsPool) "Member" else member.slot?.let { "Slot $it" } ?: if (member.state.equals("spare", true)) "Spare" else "Slot unknown"
                                 Field(slot, drive?.displayName ?: member.name.ifBlank { "Unavailable" })
                                 val path = member.name.takeIf { it.isNotBlank() }?.let { "/dev/$it" } ?: drive?.identifier
                                 MetricLabel(listOfNotNull(path, drive?.serial?.ifBlank { drive.id } ?: member.deviceId.ifBlank { null },

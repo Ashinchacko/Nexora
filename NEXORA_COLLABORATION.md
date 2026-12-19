@@ -51,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/ship integrated read-only mounted Btrfs monitoring on codex/btrfs-monitoring. Verified both live pools and member histories. No storage configuration changes.
 - 2026-12-20 Codex/ship integrated optional Btrfs provisioning and isolated verification on codex/btrfs-install. Reservation tracked on coordination.
 - 2026-12-20 Codex/ship completed owner-reassigned read-only storage and MD monitoring. Arch HTTPS and filesystem comparisons, Go checks, Android assembly and 139 JVM tests passed. SMART and MD tested with fixtures. No phone test.
 - 2026-12-19 Codex/ship integrated network monitoring. Arch HTTPS, Go checks, Android build and 133 JVM tests passed. No phone run.

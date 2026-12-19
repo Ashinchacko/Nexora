@@ -71,4 +71,15 @@ class LiveStoragePresentationTest {
         assertEquals("1 MiB/s", ioRate(1048576.0))
         assertEquals("1 GiB/s", ioRate(1073741824.0))
     }
+
+    @Test fun mountedBtrfsLabelsAndMemberPerformance() {
+        val mirror = array.copy(name = "btrfs-uuid", model = "Btrfs",
+            filesystems = listOf(StorageFilesystem("btrfs", listOf("/Storage/main"), 100, 15, 80, label = "General_Storage")),
+            raid = StorageRaid(level = "Btrfs RAID 1", members = listOf(StorageMember(deviceId = data.id, name = data.name, state = "present", ioId = data.id))))
+        val temp = data.copy(id = "temp", filesystems = listOf(StorageFilesystem("btrfs", listOf("/Storage/temp"), label = "Temp_Storage")))
+        assertEquals("Temp_Storage", temp.displayName)
+        assertEquals("General_Storage", mirror.displayName)
+        assertEquals(data, mirror.members(listOf(data)).single())
+        assertTrue(liveSpaces(listOf(mirror)).single().detail.contains("Btrfs RAID 1"))
+    }
 }

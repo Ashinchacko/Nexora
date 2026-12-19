@@ -35,6 +35,7 @@ type StorageDevice struct {
 }
 
 type StorageFilesystem struct {
+	Label          string   `json:"label,omitempty"`
 	Type           string   `json:"type"`
 	Mounts         []string `json:"mounts"`
 	TotalBytes     *int64   `json:"total_bytes"`
@@ -297,8 +298,9 @@ func readStorageUsage(fs *StorageFilesystem, path string) {
 var storageEscapes = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
 
 type btrfsVolume struct {
-	id, profile string
-	members     []string
+	id, profile, label string
+	active             []string
+	members            []string
 }
 
 func (r *Reader) storageVolumes(props map[string]map[string]string) map[string]*btrfsVolume {
@@ -326,10 +328,17 @@ func (r *Reader) storageVolumes(props map[string]map[string]string) map[string]*
 		if vol == nil {
 			continue
 		}
+		vol.active = storageEntries(filepath.Join(dir, id, "devices"))
+		vol.label = readText(filepath.Join(dir, id, "label"))
 		var profiles []string
 		for _, category := range []string{"data", "metadata", "system"} {
 			path := filepath.Join(dir, id, "allocation", category)
 			for _, profile := range storageEntries(path) {
+				switch profile {
+				case "single", "dup", "raid0", "raid1", "raid10", "raid1c3", "raid1c4", "raid5", "raid6":
+				default:
+					continue
+				}
 				if st, err := os.Stat(filepath.Join(path, profile)); err == nil && st.IsDir() {
 					profiles = append(profiles, category+" "+profile)
 				}
@@ -366,6 +375,8 @@ func (r *Reader) attachFilesystems(devices, owners map[string]*StorageDevice, by
 				logical.ChildIDs = append(logical.ChildIDs, d.ID)
 			}
 		}
+		logical.Model = storageFirst(vol.label, "Btrfs")
+		logical.RAID = r.btrfsArray(vol, owners)
 		if len(logical.ChildIDs) > 0 {
 			devices[name] = logical
 		}
@@ -381,11 +392,11 @@ func (r *Reader) attachFilesystems(devices, owners map[string]*StorageDevice, by
 			return nil
 		}
 		key := name
-		profile := ""
+		profile, label := "", ""
 		if kind == "btrfs" {
 			if vol := volumes[name]; vol != nil {
 				key = "btrfs:" + vol.id
-				profile = vol.profile
+				profile, label = vol.profile, vol.label
 				if len(vol.members) > 1 {
 					d = devices["btrfs-"+vol.id]
 				}
@@ -395,7 +406,7 @@ func (r *Reader) attachFilesystems(devices, owners map[string]*StorageDevice, by
 			return nil
 		}
 		if unique[key] == nil {
-			unique[key] = &ownedFS{d, StorageFilesystem{Type: kind, Mounts: []string{}, Profile: profile}}
+			unique[key] = &ownedFS{d, StorageFilesystem{Type: kind, Mounts: []string{}, Profile: profile, Label: label}}
 		}
 		return unique[key]
 	}
@@ -447,6 +458,66 @@ func (r *Reader) attachFilesystems(devices, owners map[string]*StorageDevice, by
 	}
 	for _, f := range unique {
 		slices.Sort(f.fs.Mounts)
+		if f.device.Transport == "Btrfs" && f.device.RAID != nil && len(f.fs.Mounts) > 0 {
+			f.device.CapacityBytes = f.fs.TotalBytes
+			f.device.RAID.State = "mounted"
+		}
 		f.device.Filesystems = append(f.device.Filesystems, f.fs)
 	}
+}
+
+// A mounted Btrfs profile is independent of MD. Use the existing member
+// history contract without assigning MD slots or inferring SMART health.
+func (r *Reader) btrfsArray(v *btrfsVolume, owners map[string]*StorageDevice) *StorageRAID {
+	var data, meta []string
+	for _, entry := range strings.Split(v.profile, ", ") {
+		category, profile, _ := strings.Cut(entry, " ")
+		switch category {
+		case "data":
+			data = append(data, profile)
+		case "metadata":
+			meta = append(meta, profile)
+		}
+	}
+	if len(data) != 1 || !slices.Equal(data, meta) || !strings.HasPrefix(data[0], "raid") {
+		return nil
+	}
+	a := &StorageRAID{UUID: v.id, Level: "Btrfs RAID " + strings.ToUpper(strings.TrimPrefix(data[0], "raid")), Health: "unavailable", Members: []StorageMember{}}
+	dir := filepath.Join(r.root, "sys/fs/btrfs", v.id, "devinfo")
+	entries := storageEntries(dir)
+	missing := 0
+	complete := len(entries) > 0
+	for _, id := range entries {
+		switch readText(filepath.Join(dir, id, "missing")) {
+		case "0":
+		case "1":
+			missing++
+		default:
+			complete = false
+		}
+	}
+	if complete {
+		count := len(entries)
+		present := count - missing
+		a.Configured = &count
+		a.Active = &present
+		a.Failed = &missing
+		if missing > 0 {
+			a.Health = "degraded"
+		} else {
+			a.Health = "all present"
+		}
+	}
+	for _, name := range v.active {
+		d := owners[name]
+		if d == nil {
+			continue
+		}
+		ioID := d.ID
+		if name != d.Name {
+			ioID = storageID("btrfs-member:" + v.id + ":" + d.ID + ":" + name)
+		}
+		a.Members = append(a.Members, StorageMember{DeviceID: d.ID, IOID: ioID, Name: name, State: "present", CapacityBytes: storageMemberSize(filepath.Join(r.root, "sys/class/block", name, "size"))})
+	}
+	return a
 }
