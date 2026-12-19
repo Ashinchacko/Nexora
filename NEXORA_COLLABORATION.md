@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship | Mounted Btrfs monitoring (2026-12-19 21:04:45 UTC) | server/internal/cpu/storage*.go, android/app/src/main/java/io/nexora/mock/{StorageMetrics.kt,raid/ui/Storage*.kt,home/RaidDashboard.kt}, android/app/src/test/java/io/nexora/mock/{StorageMetricsTest.kt,raid/ui/LiveStoragePresentationTest.kt}, docs/backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/btrfs-monitoring | In progress | 2026-12-19 21:04:45 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/ship published Btrfs monitoring on codex/btrfs-monitoring at fb63a6a. Verified both pools, Go checks and Android build plus 140 JVM tests. Temporary backend only. Reservation released.
 - 2026-12-20 Codex/ship published CPU tab and drive temperature follow-up on codex/monitoring-readings at 39a5869b525fb5091117b50e914a9b126467b21e. Android debug assembly, 154 JVM tests, Go build, full Go tests and vet passed. A015 detected without a device walkthrough. Live Arch sensor verification and deployment pending. Reservation released.
 - 2026-12-20 Codex/ship published optional Btrfs setup on master 864c5bc. 35 Python tests, installer fixtures and sparse RAID1 and RAID10 images passed. Real mounts and fstab changes remain untested. Reservations released.
 - 2026-12-20 Codex/ship published read-only storage and RAID monitoring on master 08e488b. Arch HTTPS, Go checks, Android assembly and 139 JVM tests passed. MD and SMART fixture-tested. No phone run. Storage reservations released.
