@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship | Home identity and uptime | server/internal/nexora/api*.go, android/app/src/**/PairedAuthRepository*.kt, DemoHomeScreen.kt, NexoraApp.kt, DashboardDataTest.kt, docs/backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/home-identity | In progress | 2026-12-19 12:35 UTC |
 
 ## Handle conflicts
 
