@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship-processes | Read-only process monitoring (2026-12-19 21:36:11 UTC) | server/internal/nexora/processes*.go, android/app/src/{main,test}/java/io/nexora/mock/extras/LiveProcesses*.kt, android/app/src/main/java/io/nexora/mock/ServerMetrics.kt | codex/live-processes | In progress. Shared integration pending Files release. | 2026-12-19 21:36:11 UTC |
 | Codex/ship-files | Live Files manager (2026-12-19 21:23:27 UTC) | server/internal/files/ (descendants), server/internal/cpu/storage_linux.go, server/internal/nexora/{api_test.go,https.go}, server/cmd/nexora/main.go, server/go.mod, android/app/src/main/java/io/nexora/mock/files/{live/,ui/} (descendants), android/app/src/test/java/io/nexora/mock/files/live/ (descendants), docs/file-management.md, server/internal/nexora/api.go, android/app/src/main/java/io/nexora/mock/{NexoraApp.kt,auth/{PairedApi.kt,PairedAuthRepository.kt}}, android/app/src/test/java/io/nexora/mock/auth/PairedAuthRepositoryTest.kt, docs/backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/live-files | In progress. Services reservation released. | 2026-12-19 21:27:44 UTC |
 
 ## Handle conflicts
