@@ -24,8 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship | Fast-forward master to published Stage 3 and coordinate Android follow-up (2026-12-19 11:40 UTC) | master ref only, no source edits | master | Android paths pending coordination | 2026-12-19 11:40 UTC |
-| Codex/rinto | Android pairing-only startup, recovery and administrator access (2026-12-19 11:16:08 UTC) | Android app auth, shell, widgets, notification authorization, manifest, visible app labels and tests; README.md, android/README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md, docs/backend-api.md | codex/secure-backend | In progress | 2026-12-19 11:16:08 UTC |
+| Codex/ship | Pairing-only startup, recovery and administrator authentication (2026-12-19 11:40 UTC) | android/app/ including descendants, android/README.md, README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md, docs/backend-api.md | codex/paired-access | In progress, owner authorized transfer from stopped Codex/rinto | 2026-12-19 11:41 UTC |
 
 ## Handle conflicts
 
@@ -53,6 +52,8 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+
+- 2026-12-19 Codex/ship fast-forwarded master to 2822b61 and took over the stopped Android task with owner approval.
 
 Record only actual task updates here, with the date, agent, task, status, published commit if available, and remaining issues.
 
