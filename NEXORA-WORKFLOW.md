@@ -15,3 +15,16 @@ Keep the simulated Home, Apps, System, Files, and Terminal flows usable offline.
 ## Backend rebuild
 
 The future backend script belongs in this repository, alongside `android/`. The rebuild will define its own interface. Once Android consumes shared data, update the backend script, Android models and tests together for changes to that interface.
+
+## Stage 1 installer work plan
+
+**Status:** Planned for the next implementation commit on `master`. This installer is separate from the Android runtime. Future integrations will use the existing Demo Mode interface.
+
+| File | Planned change |
+| --- | --- |
+| `install.sh` | Add the interactive Arch Linux preflight, native NetBird installer and SSO flow, optional Cloud Management API validation and credential storage, and consent-based per-peer session settings. |
+| `tests/install-test.sh` | Exercise existing and fresh installations, dependencies, API errors, identity checks, declined and accepted updates, and interruption using local fixtures. |
+| `README.md` | Document prerequisites, installer usage, credential handling and scope. |
+| `NEXORA_CONTEXT.md` | Record the implemented boundaries, test evidence and remaining work. |
+
+Use the official NetBird installer for a fresh native installation. Preserve existing NetBird connections. Use read requests to verify the Cloud token and the local peer. Re-read the peer before an approved update, preserve the other writable settings, and confirm the resulting state. Keep credential input and storage outside the Android application and the repository. Go deployment, TLS setup, Android changes, and access policy management are later work.
