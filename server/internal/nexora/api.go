@@ -66,6 +66,7 @@ func (a *api) routes() http.Handler {
 		mux.HandleFunc(route, serveFiles)
 	}
 	a.serviceRoutes(mux)
+	a.processRoutes(mux)
 	mux.HandleFunc("GET /api/v1/metrics/cpu", a.authenticated(func(w http.ResponseWriter, _ *http.Request, _ administrator, _ []byte) {
 		snapshot := a.cpu.Current()
 		if snapshot.TimestampMS == 0 || time.Since(time.UnixMilli(snapshot.TimestampMS)) > 10*time.Second {

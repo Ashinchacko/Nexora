@@ -205,6 +205,15 @@ internal fun NexoraApp(
         else -> null
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val processesRoute = route == "Processes"
+    val processes by metrics.processes.collectAsStateWithLifecycle()
+    if (processesRoute) {
+        LaunchedEffect(metrics, lifecycle, auth.session.id) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                metrics.observeProcesses(auth.session.id)
+            }
+        }
+    }
     val servicesRoute = route == "Services" || route == FAILED || route.startsWith("unit:")
     val services by metrics.services.collectAsStateWithLifecycle()
     if (servicesRoute) {
@@ -484,7 +493,7 @@ internal fun NexoraApp(
                     Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
                 }
             }
-            if (!cpuDetail && !memoryDetail && !networkDetail && !storageRoute && !servicesRoute && route != "Files") Text(
+            if (!cpuDetail && !memoryDetail && !networkDetail && !storageRoute && !servicesRoute && !processesRoute && route != "Files") Text(
                 if (route == "Home" || route == "Hardware") "Live resources · Management in preview" else "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
@@ -819,7 +828,7 @@ internal fun NexoraApp(
                     route == "Network" || route.startsWith("metric:") -> ResourceScreen(raid, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
                         prefs.range, network, { range -> model.display { it.copy(range = range) } },
                         { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory)
-                    route == "Processes" -> DemoProcessesScreen(model.demo, content)
+                    processesRoute -> LiveProcessesScreen(processes, content)
                     route == "Hardware" -> DemoHardwareScreen(model.demo, content, cpu.current, memory.current, raid)
                     route == "Logs" -> DemoJournalScreen(model.demo, content)
                     route == "Files" -> {

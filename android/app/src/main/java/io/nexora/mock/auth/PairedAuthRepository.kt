@@ -261,6 +261,10 @@ internal class PairedAuthRepository(
         protectedRequest(sessionId, path)
     }
 
+    suspend fun processInventory(sessionId: String): JSONObject = serialized {
+        protectedRequest(sessionId, "processes")
+    }
+
     suspend fun serviceInventory(sessionId: String): JSONObject = serialized {
         protectedRequest(sessionId, "services")
     }

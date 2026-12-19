@@ -1,5 +1,7 @@
 package io.nexora.mock
 
+import io.nexora.mock.extras.ProcessesUi
+import io.nexora.mock.extras.decodeProcesses
 import io.nexora.mock.system.ServicesUi
 import io.nexora.mock.system.decodeServices
 import kotlinx.coroutines.flow.flowOf
@@ -31,6 +33,16 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
 
     private val storageState = MutableStateFlow(StorageUiState())
     val storage = storageState.asStateFlow()
+
+    private val processState = MutableStateFlow(ProcessesUi())
+    val processes = processState.asStateFlow()
+
+    suspend fun observeProcesses(sessionId: String) = poll(
+        flowOf(Unit), processState, ProcessesUi(), "Processes", { state, _ -> state },
+        { ProcessesUi(loading = false, error = it) },
+    ) {
+        decodeProcesses(auth.processInventory(sessionId))
+    }
 
     private val serviceState = MutableStateFlow(ServicesUi())
     private val serviceRevision = MutableStateFlow(0L)

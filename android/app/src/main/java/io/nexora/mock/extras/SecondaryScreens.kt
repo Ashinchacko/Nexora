@@ -53,32 +53,6 @@ private fun number(value: Double?): String = value?.let { String.format(Locale.R
     NexoraDialog(onDismissRequest = onDismiss, title = { Text(title) }, text = { Text("$detail\n\nOffline simulation only. No real host operation will occur.") }, confirmButton = { MotionTextButton(onClick = onConfirm) { Text("Confirm simulation") } }, dismissButton = { MotionTextButton(onClick = onDismiss) { Text("Cancel") } })
 }
 
-@Composable fun DemoProcessesScreen(repository: DemoRepository, modifier: Modifier = Modifier) {
-    val state by repository.state.collectAsStateWithLifecycle()
-    var query by rememberSaveable { mutableStateOf("") }
-    var sort by rememberSaveable { mutableStateOf("CPU") }
-    var pending by remember { mutableStateOf<DemoProcess?>(null) }
-    var message by rememberSaveable { mutableStateOf("") }
-    val matching = state.processes.filter { it.running && (it.name.contains(query, true) || it.user.contains(query, true) || it.pid.toString().contains(query)) }
-    val rows = when (sort) { "Memory" -> matching.sortedByDescending { it.memoryBytes ?: -1 }; "PID" -> matching.sortedBy { it.pid }; "Name" -> matching.sortedBy { it.name }; else -> matching.sortedByDescending { it.cpuPercent ?: -1.0 } }
-    LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { Header("Processes", "${rows.size} matching · shared demo runtime") }
-        item { NexoraSearchBar(query, { query = it }, prompt = "Search name, user or PID") }
-        item { Chips(listOf("CPU", "Memory", "PID", "Name"), sort) { sort = it } }
-        item { Notice(message) }
-        if (rows.isEmpty()) item { Text("No matching running demo processes") }
-        items(rows, key = { it.pid }) { process -> InfoCard("${process.name} · PID ${process.pid}", Modifier.animateItem(
-            fadeInSpec = NexoraMotion.spec(NexoraMotion.Fast), placementSpec = NexoraMotion.placement,
-            fadeOutSpec = NexoraMotion.spec(NexoraMotion.Fast),
-        )) {
-            Text("${process.user} · CPU ${number(process.cpuPercent)}% · ${bytes(process.memoryBytes)}", style = MaterialTheme.typography.bodySmall)
-            process.serviceId?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
-            MotionTextButton(onClick = { pending = process }, enabled = state.powerState == "Running") { Text("Stop demo process") }
-        } }
-    }
-    pending?.let { process -> Confirm("Stop ${process.name}?", "PID ${process.pid}${process.serviceId?.let { " belongs to $it; that service will also stop." } ?: " will stop in the demo."}", { pending = null }) { message = repository.stopProcess(process.pid).message; pending = null } }
-}
-
 @Composable internal fun DemoHardwareScreen(repository: DemoRepository, modifier: Modifier, cpu: CpuReading?, memory: MemoryReading?, storage: StorageUiState) {
     val state by repository.state.collectAsStateWithLifecycle()
     LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

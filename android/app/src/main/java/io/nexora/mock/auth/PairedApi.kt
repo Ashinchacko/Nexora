@@ -113,9 +113,11 @@ internal class PairedApi(context: Context) : PairedTransport {
                 }
                 throw ApiFailure(status, message, code)
             }
-            val maxBytes = if (path.startsWith("metrics/") || path.startsWith("storage/") || path == "services" || filesRequest) {
-                512 * 1024
-            } else 8192
+            val maxBytes = when {
+                path == "processes" -> 4 * 1024 * 1024
+                path.startsWith("metrics/") || path.startsWith("storage/") || path == "services" || filesRequest -> 512 * 1024
+                else -> 8192
+            }
             return connection.inputStream.use { readBounded(it, maxBytes) }
         } catch (failure: ApiFailure) {
             throw failure
