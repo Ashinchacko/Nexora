@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship | Live interface metrics | server/ and android/app/src/ including descendants, docs/backend-api.md, README.md, android/README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/network-monitoring | In progress | 2026-12-19 12:40 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-19 Codex/ship published master 4675b78. Network rates verified on Arch, Go and 133 JVM tests passed. Reservations released.
 - 2026-12-19 Codex/ship published Home identity on master 2af88ed. Go checks, restart, 125 JVM tests and A015 Home verified. Released dashboard reservation.
 - 2026-12-19 Codex/ship memory team published master 88efb31 with RAM, swap and phone-local monitoring times. Go checks, Arch HTTPS, Android build, 124 JVM tests and A015 Home passed. Full-day history tested with fixtures. Reservations released.
 - 2026-12-19 Codex/ship CPU team published master e13de8c44d3e80656f00d51f78baaf9977847805 and released CPU reservation. Hardware verified on Arch and A015. Race detector unavailable without cgo.
