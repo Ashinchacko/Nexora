@@ -1,0 +1,193 @@
+package nexora
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+const Version = "0.1.0"
+
+type api struct {
+	store    *Store
+	ca       []byte
+	name     string
+	now      func() time.Time
+	mu       sync.Mutex
+	window   time.Time
+	attempts int
+	peers    map[string]int
+	hashing  chan struct{}
+}
+
+func Handler(store *Store, ca []byte, name string) http.Handler {
+	a := &api{store: store, ca: ca, name: name, now: time.Now, hashing: make(chan struct{}, 2)}
+	return a.routes()
+}
+
+func (a *api) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		reply(w, http.StatusOK, map[string]string{"service": "nexora", "status": "online", "version": Version})
+	})
+	mux.HandleFunc("GET /api/v1/tls/ca", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-pem-file")
+		w.Write(a.ca)
+	})
+	mux.HandleFunc("POST /api/v1/auth/login", a.login)
+	mux.HandleFunc("GET /api/v1/auth/me", a.authenticated(func(w http.ResponseWriter, _ *http.Request, account administrator, _ []byte) {
+		reply(w, http.StatusOK, account)
+	}))
+	mux.HandleFunc("POST /api/v1/auth/logout", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, digest []byte) {
+		if _, err := a.store.db.ExecContext(r.Context(), "DELETE FROM sessions WHERE digest = ?", digest); err != nil {
+			apiError(w, http.StatusInternalServerError, "server_error")
+			return
+		}
+		reply(w, http.StatusOK, map[string]bool{"revoked": true})
+	}))
+	mux.HandleFunc("GET /api/v1/server", a.authenticated(func(w http.ResponseWriter, _ *http.Request, _ administrator, _ []byte) {
+		reply(w, http.StatusOK, map[string]string{"name": a.name, "platform": "Arch Linux", "version": Version})
+	}))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		handler, pattern := mux.Handler(r)
+		if pattern == "" {
+			for _, method := range []string{"GET", "POST"} {
+				probe := r.Clone(r.Context())
+				probe.Method = method
+				if _, match := mux.Handler(probe); match != "" {
+					w.Header().Set("Allow", method)
+					apiError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+					return
+				}
+			}
+			apiError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+}
+
+func reply(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(value)
+}
+
+func apiError(w http.ResponseWriter, status int, code string) {
+	reply(w, status, map[string]string{"error": code})
+}
+
+func DecodeJSON(reader io.Reader, value any) error {
+	decoder := json.NewDecoder(reader)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		return err
+	}
+	switch err := decoder.Decode(new(any)); err {
+	case io.EOF:
+		return nil
+	case nil:
+		return errors.New("expected a single JSON value")
+	default:
+		return err
+	}
+}
+
+func (a *api) allowLogin(remote string) bool {
+	ip, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	if a.window.IsZero() || now.Sub(a.window) >= time.Minute {
+		a.window, a.attempts, a.peers = now, 0, make(map[string]int)
+	}
+	if a.attempts >= 40 || a.peers[ip] >= 6 {
+		return false
+	}
+	a.attempts++
+	a.peers[ip]++
+	return true
+}
+
+func (a *api) login(w http.ResponseWriter, r *http.Request) {
+	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if mediaType != "application/json" {
+		apiError(w, http.StatusUnsupportedMediaType, "expected_json")
+		return
+	}
+	var credentials Credentials
+	if err := DecodeJSON(http.MaxBytesReader(w, r.Body, 4096), &credentials); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			apiError(w, http.StatusRequestEntityTooLarge, "request_too_large")
+		} else {
+			apiError(w, http.StatusBadRequest, "invalid_request")
+		}
+		return
+	}
+	if !a.allowLogin(r.RemoteAddr) {
+		w.Header().Set("Retry-After", "60")
+		apiError(w, http.StatusTooManyRequests, "login_rate_limited")
+		return
+	}
+	select {
+	case a.hashing <- struct{}{}:
+		defer func() { <-a.hashing }()
+	default:
+		w.Header().Set("Retry-After", "2")
+		apiError(w, http.StatusTooManyRequests, "login_rate_limited")
+		return
+	}
+	account, token, err := a.store.login(r.Context(), credentials, a.now())
+	switch {
+	case errors.Is(err, errInvalidCredentials):
+		apiError(w, http.StatusUnauthorized, "invalid_credentials")
+	case err != nil:
+		apiError(w, http.StatusInternalServerError, "server_error")
+	default:
+		reply(w, http.StatusOK, struct {
+			administrator
+			Token string `json:"token"`
+		}{account, token})
+	}
+}
+
+func (a *api) authenticated(next func(http.ResponseWriter, *http.Request, administrator, []byte)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		header := r.Header.Get("Authorization")
+		encoded, found := strings.CutPrefix(header, "Bearer ")
+		if !found || len(encoded) != 43 {
+			apiError(w, http.StatusUnauthorized, "invalid_session")
+			return
+		}
+		token, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
+		if err != nil || len(token) != 32 {
+			apiError(w, http.StatusUnauthorized, "invalid_session")
+			return
+		}
+		digest := sha256.Sum256(token)
+		account, err := a.store.session(r.Context(), digest[:], a.now())
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			apiError(w, http.StatusUnauthorized, "invalid_session")
+		case err != nil:
+			apiError(w, http.StatusInternalServerError, "server_error")
+		default:
+			next(w, r, account, digest[:])
+		}
+	}
+}

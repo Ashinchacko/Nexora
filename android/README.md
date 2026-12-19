@@ -1,6 +1,6 @@
-# Nexora · offline Android dashboard
+# Nexora Android
 
-A native Jetpack Compose / Material 3 demo for an Arch Linux server. In a debug build, use **Demo accounts** on the sign-in screen to load the bundled offline administrator. The application ID is `io.nexora.mock`. See the [project handoff](../NEXORA_CONTEXT.md) for the current feature and verification status.
+A native Jetpack Compose and Material 3 dashboard for an Arch Linux server. Install the [Nexora Go service](../README.md#permanent-deployment), connect the phone to NetBird, then use **Pair a Nexora server** to scan the installer QR or enter its HTTPS address and fingerprint. Verify the pairing and sign in with the administrator created during server setup. In a debug build, **Demo accounts** opens the original offline demo before pairing. The application ID is `io.nexora.mock`.
 
 ## Try it
 
@@ -13,11 +13,11 @@ A native Jetpack Compose / Material 3 demo for an Arch Linux server. In a debug 
 
 ## Data and safety
 
-Demo Mode is the Android app's only mode. It uses a local profile, fixtures, and simulated operations. The future backend script will live alongside `android/` in the Nexora repository.
+Paired mode uses the server for identity and administrator sessions. The paired dashboard labels its telemetry and operations as simulated. It uses a separate simulation profile from the offline demo. Its account data stays on the server, and widgets and notification deep links retain the offline demo's authorization rules.
 
 The activity-scoped ViewModel owns the shared host simulation and loads the persistent virtual filesystem for the stable profile ID. The host simulation has deterministic telemetry and advances every five foreground seconds. Host runtime mutations reset on process recreation. Profile labels, drive/NIC/range/theme preferences and virtual filesystem changes survive restarts. File operations are separate from the terminal’s fixed demo fixture. Transfer progress advances once per second while the activity is started, including on other tabs. It pauses in the background and resumes from the saved state, not from elapsed wall-clock time.
 
-There is no internet or external storage permission, SSH, remote command execution, privileged operation or host filesystem access. SMART is a summary, not raw attributes or a self-test. Mount paths are not independent capacities. Android reads the bundled sample and app-private preferences; virtual paths never address the real filesystem. Uploads/downloads simulate records and progress, not device bytes. Image previews are original procedural illustrations; media, archives and binaries show sample metadata.
+The app requests network access for the paired HTTPS API and camera access when scanning a QR code. Manual pairing works without the camera. The CA fingerprint binds the connection to the paired server, and remembered sessions are encrypted with Android Keystore. Terminal commands and virtual file operations stay within the simulation. See the [API contract](../docs/backend-api.md) and [project handoff](../NEXORA_CONTEXT.md).
 
 ## Build and verification
 

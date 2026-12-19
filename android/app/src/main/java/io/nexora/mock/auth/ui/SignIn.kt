@@ -101,6 +101,8 @@ internal fun SignInScreen(
     showBrand: Boolean = true,
     demoServerAvailable: Boolean = true,
     onDemoServerAvailableChange: (Boolean) -> Unit = {},
+    onPairServer: (() -> Unit)? = null,
+    paired: Boolean = false,
 ) {
     var username by rememberSaveable(initialUsername) { mutableStateOf(initialUsername) }
     var password by remember { mutableStateOf("") }
@@ -114,7 +116,9 @@ internal fun SignInScreen(
     val submit = {
         if (canSubmit) {
             focus.clearFocus()
-            onSignIn(username, password, remembered)
+            val submittedPassword = password
+            password = ""
+            onSignIn(username, submittedPassword, remembered)
         }
     }
     NexoraTheme {
@@ -175,9 +179,13 @@ internal fun SignInScreen(
                         }
                         DropdownMenu(expanded = serverMenu, onDismissRequest = { serverMenu = false },
                             containerColor = scheme.surfaceContainerHigh) {
-                            DropdownMenuItem(
+                            if (!paired) DropdownMenuItem(
                                 text = { Text("Configure server") },
                                 onClick = { serverMenu = false; configure = true },
+                            )
+                            if (paired && onPairServer != null) DropdownMenuItem(
+                                text = { Text("Manage pairing") },
+                                onClick = { serverMenu = false; onPairServer() },
                             )
                         }
                     }
@@ -239,6 +247,9 @@ internal fun SignInScreen(
                     if (demoAccounts.isNotEmpty()) {
                         MotionTextButton(onClick = { showDemoAccounts = true }, enabled = !busy) { Text("Demo accounts") }
                     }
+                    if (!paired && onPairServer != null) {
+                        MotionTextButton(onClick = onPairServer, enabled = !busy) { Text("Pair a Nexora server") }
+                    }
                 }
             }
         }
@@ -247,7 +258,8 @@ internal fun SignInScreen(
             NexoraDialog(
                 onDismissRequest = { recovery = false },
                 title = { Text("Forgot password?") },
-                text = { Text("Ask another administrator to reset your password, or follow your server’s secure recovery procedure.") },
+                text = { Text(if (paired) "Contact the server owner for local administrator recovery."
+                    else "Ask another administrator to reset your password, or follow your server’s secure recovery procedure.") },
                 confirmButton = { MotionTextButton(onClick = { recovery = false }) { Text("Done") } },
             )
         }

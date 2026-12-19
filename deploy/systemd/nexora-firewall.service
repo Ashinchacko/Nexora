@@ -1,0 +1,17 @@
+[Unit]
+Description=Restrict the Nexora API to the NetBird interface
+After=nftables.service firewalld.service
+Before=nexora.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/nft -f /etc/nexora/firewall.nft
+RemainAfterExit=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes

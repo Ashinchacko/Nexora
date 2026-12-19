@@ -1,5 +1,6 @@
 package io.nexora.mock
 
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -11,12 +12,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import io.nexora.mock.auth.AuthState
 import io.nexora.mock.auth.MockAuthRepository
+import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.demo.InMemoryDemoRepository
 import io.nexora.mock.design.ProvideNexoraMotion
 import io.nexora.mock.files.data.PreferencesFilesStore
@@ -32,6 +35,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
@@ -56,16 +60,20 @@ class MainActivity : ComponentActivity() {
         val launchLink = if (savedInstanceState == null) NexoraLinks.read(intent) else null
         setIntent(Intent(this, MainActivity::class.java))
 
-        val model = ViewModelProvider(this, object : ViewModelProvider.Factory {
+        fun dashboard(key: String, profileFile: String, displayFile: String, profileId: String) = ViewModelProvider(this, object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T = DashboardViewModel(
-                BundledSnapshotSource(assets), DemoProfileStore(getSharedPreferences("demo_server", MODE_PRIVATE)),
-                DisplayPreferenceStore(getSharedPreferences("demo_ui_preferences", MODE_PRIVATE)), InMemoryDemoRepository(),
+                BundledSnapshotSource(assets), DemoProfileStore(getSharedPreferences(profileFile, MODE_PRIVATE)),
+                DisplayPreferenceStore(getSharedPreferences(displayFile, MODE_PRIVATE)), InMemoryDemoRepository(),
                 PreferencesFilesStore(applicationContext), io.nexora.mock.raid.data.PreferencesRaidStore(applicationContext),
                 development,
                 io.nexora.mock.apps.data.PreferencesAppsStore(applicationContext),
+                profileId,
             ) as T
-        })[DashboardViewModel::class.java]
+        })[key, DashboardViewModel::class.java]
+        val model = dashboard("demo-dashboard", "demo_server", "demo_ui_preferences", ServerProfile.DEMO_ID)
+        val pairedDashboard = dashboard("paired-dashboard", "paired_simulation_profile", "paired_simulation_display", "paired-simulation")
+        val live = ViewModelProvider(this)[PairedAuthViewModel::class.java].repository
 
         lifecycleScope.launch {
             val restored = auth.refresh()
@@ -91,8 +99,28 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    while (isActive) {
+                        val current = live.refresh() as? AuthState.SignedIn
+                        val untilExpiry = current?.session?.expiresAt?.minus(System.currentTimeMillis()) ?: 30_000L
+                        delay(untilExpiry.coerceIn(100L, 30_000L))
+                    }
+                }
+                launch {
+                    live.state.map { it is AuthState.SignedIn }.distinctUntilChanged().collectLatest { signedIn ->
+                        while (signedIn && isActive) {
+                            delay(5_000)
+                            val profile = pairedDashboard.state.value.profile ?: continue
+                            pairedDashboard.demo.advance(5)
+                            if (pairedDashboard.demo.state.value.powerState == "Running") {
+                                pairedDashboard.storageFor(profile.id).apps.advance(5)
+                            }
+                        }
+                    }
+                }
                 auth.refresh()
-                auth.state.map { it is AuthState.SignedIn }.distinctUntilChanged().collectLatest { signedIn ->
+                combine(auth.state, live.pairing) { demoAuth, pairing -> demoAuth is AuthState.SignedIn && pairing == null }
+                    .distinctUntilChanged().collectLatest { signedIn ->
                     if (signedIn) coroutineScope {
                         launch {
                             while (isActive) {
@@ -117,7 +145,7 @@ class MainActivity : ComponentActivity() {
             setContent {
                 ProvideNexoraMotion {
                     AuthenticatedApp(
-                        model, auth, notifications, development, startup, incomingLink,
+                        model, pairedDashboard, auth, live, notifications, development, startup, incomingLink,
                         onLinkHandled = { incomingLink.compareAndSet(it, null) },
                         updateSystemBars = { dark ->
                             WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -147,4 +175,8 @@ class MainActivity : ComponentActivity() {
                 PreferencesNotificationStore(context), NotificationDispatcher(context),
             ).also { repository = it }
     }
+}
+
+internal class PairedAuthViewModel(application: Application) : AndroidViewModel(application) {
+    val repository = PairedAuthRepository(application)
 }

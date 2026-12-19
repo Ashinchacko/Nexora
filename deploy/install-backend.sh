@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# Invoked by install.sh after the operator approves the firewall rules.
+set +x
+set +v
+set -euo pipefail
+umask 077
+
+bundle=$1
+address=$2
+interface=$3
+netbird_unit=$4
+name=$5
+bin=/usr/local/bin/nexora-server
+configuration=/etc/nexora
+units=/etc/systemd/system
+state=/var/lib/nexora-data
+
+fail() { printf 'Error: %s\n' "$1" >&2; exit 1; }
+
+[[ $EUID == 0 && $interface =~ ^[A-Za-z0-9_.-]{1,15}$ && $interface != lo &&
+    $address =~ ^100\.[0-9]{2,3}\.[0-9]{1,3}\.[0-9]{1,3}$ &&
+    $netbird_unit =~ ^[A-Za-z0-9_.@-]+\.service$ ]] || fail 'Invalid deployment parameters.'
+exec 3<>/dev/tty
+exec 9>/run/nexora-deploy.lock
+flock -n 9 || fail 'A Nexora deployment is already running.'
+
+install -d -m 0755 /usr/local/bin
+stage=$(mktemp -d /usr/local/bin/.nexora-deploy.XXXXXXXX)
+chmod 0711 "$stage"
+declare -a targets=() backups=()
+changed=no
+enabled_by_us=no
+previously_active=no
+existing_firewall=no
+firewall_applied=no
+
+finish() {
+    local result=$? index target backup
+    trap - EXIT HUP INT TERM
+    set +e
+    if ((result != 0)) && [[ $changed == yes ]]; then
+        printf 'Deployment failed. Restoring the previous service and files.\n' >&2
+        systemctl stop nexora.service nexora-firewall.service
+        if [[ $enabled_by_us == yes ]]; then systemctl disable nexora.service; fi
+        for ((index = ${#targets[@]} - 1; index >= 0; index--)); do
+            target=${targets[index]}
+            backup=${backups[index]}
+            if [[ -e $backup ]]; then
+                install -p -m "$(stat -c '%a' "$backup")" "$backup" "$target.rollback" &&
+                    mv -fT "$target.rollback" "$target" || printf 'Could not restore %s\n' "$target" >&2
+            else
+                rm -f -- "$target"
+            fi
+        done
+        if [[ $firewall_applied == yes && $existing_firewall == no ]]; then
+            nft delete table inet nexora_api
+        fi
+        systemctl daemon-reload
+        if [[ $previously_active == yes ]]; then systemctl start nexora.service; fi
+    fi
+    rm -rf -- "$stage"
+    exit "$result"
+}
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
+
+install -m 0755 "$bundle/nexora-server" "$stage/candidate"
+jq -n --arg address "$address" --arg interface "$interface" --arg name "$name" \
+    '{address:$address,interface:$interface,name:$name}' > "$stage/config.json"
+"$stage/candidate" --mode=check --config="$stage/config.json" --tls-dir="$configuration/tls"
+
+# Require a dedicated local account with exactly one group.
+if ! getent passwd nexora >/dev/null; then
+    useradd --system --user-group --home-dir "$state" --no-create-home --shell /usr/bin/nologin nexora
+fi
+IFS=: read -r _ _ uid _ _ home shell < <(getent passwd nexora)
+IFS=: read -r _ locked_password _ < <(getent shadow nexora)
+[[ $uid != 0 && $home == "$state" && $shell == /usr/bin/nologin &&
+    ( $locked_password == '!'* || $locked_password == '*'* ) &&
+    $(id -gn nexora) == nexora && $(id -Gn nexora) == nexora ]] ||
+    fail 'The existing nexora account does not match the service account requirements.'
+if command -v sudo >/dev/null && sudo -n -l -U nexora >/dev/null 2>&1; then
+    fail 'The nexora account has sudo permissions.'
+fi
+if [[ ! -e $state && ! -L $state ]]; then
+    install -d -m 0700 -o nexora -g nexora "$state"
+fi
+[[ -d $state && ! -L $state && $(stat -c '%U:%G:%a' "$state") == nexora:nexora:700 ]] ||
+    fail 'Unexpected Nexora data directory permissions.'
+if [[ -e $state/nexora.db || -L $state/nexora.db ]]; then
+    [[ -f $state/nexora.db && ! -L $state/nexora.db &&
+        $(stat -c '%U:%G:%a' "$state/nexora.db") == nexora:nexora:600 ]] ||
+        fail 'Unexpected Nexora database permissions.'
+fi
+
+admin_state=$(runuser -u nexora -- "$stage/candidate" --mode=admin-status)
+case "$admin_state" in
+    existing) ;;
+    missing)
+        printf 'Create the first Nexora administrator? [y/N] '
+        IFS= read -ru 3 answer
+        [[ ${answer,,} == y || ${answer,,} == yes ]] || fail 'Administrator provisioning declined.'
+        printf 'Administrator username: '
+        IFS= read -ru 3 username
+        printf 'Choose a passphrase with at least 15 characters: '
+        IFS= read -rsu 3 password
+        printf '\nConfirm passphrase: '
+        IFS= read -rsu 3 confirmation
+        printf '\n'
+        [[ $password == "$confirmation" ]] || fail 'The passwords do not match.'
+        admin_state=$(
+            printf '%s\0%s\0' "$username" "$password" |
+                jq -Rs 'split("\u0000") | {username:.[0], password:.[1]}' |
+                runuser -u nexora -- "$stage/candidate" --mode=provision-admin
+        )
+        unset password confirmation
+        [[ $admin_state == created || $admin_state == existing ]] || fail 'Administrator provisioning failed.'
+        ;;
+    *) fail 'Unknown administrator provisioning status.' ;;
+esac
+
+if [[ -e $configuration/config.json ]] && ! cmp -s "$stage/config.json" "$configuration/config.json"; then
+    fail 'The deployed server configuration differs. Resolve the address, interface or identity change before upgrading.'
+fi
+
+nft -j list ruleset > "$stage/current-firewall.json"
+if jq -e '.nftables[] | .table? | select(.family=="inet" and .name=="nexora_api")' "$stage/current-firewall.json" >/dev/null; then
+    [[ -f $configuration/firewall.nft && ! -L $configuration/firewall.nft &&
+        $(stat -c '%U:%G:%a' "$configuration/firewall.nft") == root:root:600 &&
+        -f $units/nexora-firewall.service ]] || fail 'The nftables table inet nexora_api has an unknown owner.'
+    existing_firewall=yes
+fi
+
+cat > "$stage/firewall.nft" <<EOF
+add table inet nexora_api
+delete table inet nexora_api
+create table inet nexora_api
+add chain inet nexora_api input { type filter hook input priority -5; policy accept; }
+add rule inet nexora_api input ip daddr $address tcp dport 8443 iifname != "$interface" iifname != "lo" counter drop comment "nexora-netbird-only"
+EOF
+if [[ $existing_firewall == yes ]] && ! cmp -s "$stage/firewall.nft" "$configuration/firewall.nft"; then
+    fail 'The deployed Nexora firewall rules differ. Resolve the difference before upgrading.'
+fi
+nft -c -f "$stage/firewall.nft" || fail 'Could not validate the Nexora firewall transaction.'
+
+cp "$bundle/nexora.service" "$stage/nexora.service"
+cp "$bundle/nexora-firewall.service" "$stage/nexora-firewall.service"
+printf '[Unit]\nWants=%s\nAfter=%s\n\n[Service]\nRestrictNetworkInterfaces=lo %s\n' \
+    "$netbird_unit" "$netbird_unit" "$interface" > "$stage/netbird.conf"
+stage_exec=$(sed "s|^ExecStart=/usr/local/bin/nexora-server |ExecStart=$stage/candidate |" "$stage/nexora.service")
+printf '%s\n' "$stage_exec" > "$stage/nexora.service"
+# Preflight systemd syntax with the actual executable and the NetBird unit.
+mkdir "$stage/nexora.service.d"
+cp "$stage/netbird.conf" "$stage/nexora.service.d/"
+systemd-analyze verify "$stage/nexora.service" "$stage/nexora-firewall.service" "$netbird_unit"
+
+publish() {
+    local source=$1 target=$2 mode=$3 relative replacement backup
+    relative=$(printf '%s' "$target" | tr '/' '_')
+    backup="$stage/old$relative"
+    [[ ! -L $target ]] || fail "Unexpected symbolic link at $target."
+    if [[ -e $target ]]; then
+        [[ -f $target && $(stat -c '%u' "$target") == 0 ]] || fail "Unexpected file at $target."
+        cp -p -- "$target" "$backup"
+    fi
+    targets+=("$target")
+    backups+=("$backup")
+    replacement=$(mktemp "${target%/*}/.nexora.XXXXXXXX")
+    if ! install -m "$mode" -- "$source" "$replacement" || ! mv -fT -- "$replacement" "$target"; then
+        rm -f -- "$replacement"
+        fail "Could not install $target."
+    fi
+}
+
+verify_https() {
+    local attempt body pid
+    for ((attempt=0; attempt<15; attempt++)); do
+        if systemctl is-active --quiet nexora.service && systemctl is-active --quiet nexora-firewall.service &&
+            pid=$(systemctl show --property=MainPID --value nexora.service) &&
+            ss -H -ltnp 'sport = :8443' | awk -v endpoint="$address:8443" -v marker="pid=$pid," '
+                index($0, marker) { total++; if ($4 == endpoint) correct++ }
+                END { exit !(total == 1 && correct == 1) }' &&
+            body=$(curl -qfsS --noproxy '*' --connect-timeout 1 --max-time 2 \
+                --cacert "$configuration/tls/ca.crt" "https://$address:8443/api/v1/health" 2>/dev/null) &&
+            jq -e '.service=="nexora" and .status=="online"' >/dev/null <<< "$body"; then
+            return 0
+        fi
+        sleep 1
+    done
+    fail 'HTTPS service health or certificate verification failed.'
+}
+
+systemctl is-active --quiet nexora.service && previously_active=yes
+changed=yes
+install -d -m 0755 "$units/nexora.service.d"
+publish "$stage/config.json" "$configuration/config.json" 0600
+publish "$stage/firewall.nft" "$configuration/firewall.nft" 0600
+publish "$stage/nexora-firewall.service" "$units/nexora-firewall.service" 0644
+publish "$stage/netbird.conf" "$units/nexora.service.d/10-netbird.conf" 0644
+publish "$stage/nexora.service" "$units/nexora.service" 0644
+
+systemctl daemon-reload
+systemctl stop nexora.service
+systemctl restart nexora-firewall.service
+firewall_applied=yes
+nft -j list chain inet nexora_api input | jq -e \
+    'any(.nftables[]; .rule?.comment == "nexora-netbird-only" and any(.rule.expr[]; has("drop")))' >/dev/null ||
+    fail 'The installed firewall drop rule could not be verified.'
+systemctl start nexora.service
+verify_https
+
+# Keep the previous binary in place until the candidate passes HTTPS verification.
+publish "$stage/candidate" "$bin" 0755
+# Replacing the candidate unit is covered by the previous unit backup.
+install -m 0644 "$bundle/nexora.service" "$units/.nexora.service.new"
+mv -fT "$units/.nexora.service.new" "$units/nexora.service"
+systemctl daemon-reload
+systemctl restart nexora.service
+verify_https
+if ! systemctl is-enabled --quiet nexora.service; then
+    enabled_by_us=yes
+    systemctl enable nexora.service
+fi
+systemctl is-enabled --quiet nexora.service
+printf 'Nexora service: active and enabled\nHTTPS certificate: verified\nAdministrator: %s\n' "$admin_state"

@@ -1,0 +1,48 @@
+[Unit]
+Description=Nexora HTTPS API
+After=network-online.target nexora-firewall.service
+Wants=network-online.target
+BindsTo=nexora-firewall.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=nexora
+Group=nexora
+ExecStart=/usr/local/bin/nexora-server --config=%d/config.json
+LoadCredential=config.json:/etc/nexora/config.json
+LoadCredential=ca.crt:/etc/nexora/tls/ca.crt
+LoadCredential=server.crt:/etc/nexora/tls/server.crt
+LoadCredential=server.key:/etc/nexora/tls/server.key
+StateDirectory=nexora-data
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SocketBindDeny=any
+SocketBindAllow=ipv4:tcp:8443
+InaccessiblePaths=-/etc/nexora/credentials -/var/lib/nexora
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

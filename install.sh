@@ -717,7 +717,6 @@ show_pairing() {
     local ip=$1 fingerprint=$2 address payload format qr
     address="https://$ip:8443"
     printf 'Server HTTPS address: %s\nCA fingerprint: SHA256:%s\n' "$address" "$fingerprint"
-    printf 'Certificates and pairing information are ready. The HTTPS backend and Android pairing are future stages.\n'
     printf -v payload '{"version":1,"address":"%s","ca_fingerprint":"SHA256:%s"}' "$address" "$fingerprint"
     format=ANSIUTF8
     if [[ ${NEXORA_QR_FORMAT:-} == UTF8 || ${TERM:-} == dumb || -n ${NO_COLOR:-} ]]; then
@@ -760,7 +759,108 @@ setup_tls() {
     fi
     printf 'Local CA: %s\nCA expiration: %s\nServer certificate: server.crt: OK\nServer expiration: %s\n' \
         "$ca_state" "$ca_expiry" "$server_expiry"
-    show_pairing "$ip" "$fingerprint"
+    pairing_ip=$ip
+    pairing_fingerprint=$fingerprint
+    if [[ ${1:-} != defer-qr ]]; then
+        show_pairing "$ip" "$fingerprint"
+    fi
+}
+
+find_backend_network() {
+    local links units unit load sub rest pid process binary
+    local -a matching=()
+    links=$(ip -j -4 address show up) || return 1
+    backend_interface=$(jq -er --arg address "$pairing_ip" '
+        [ .[] | select(.ifname != "lo" and any(.addr_info[]?; .local == $address)) | .ifname ]
+        | select(length == 1) | .[0] | select(test("^[A-Za-z0-9_.-]{1,15}$"))' <<< "$links") ||
+        { error 'The NetBird address does not map to one active kernel network interface.'; return 1; }
+
+    binary=$(readlink -f "$(command -v netbird)") || return 1
+    units=$(systemctl list-units --type=service --state=running --no-legend --plain --no-pager) || return 1
+    while read -r unit load sub rest; do
+        [[ -n $load && -n $sub && -n $rest && $unit =~ ^[A-Za-z0-9_.@-]+\.service$ ]] || continue
+        pid=$(systemctl show --property=MainPID --value "$unit") || continue
+        [[ $pid =~ ^[1-9][0-9]*$ ]] || continue
+        process=$(as_root readlink -f "/proc/$pid/exe" 2>/dev/null) || continue
+        if [[ $process == "$binary" ]]; then matching+=("$unit"); fi
+    done <<< "$units"
+    if (( ${#matching[@]} != 1 )); then
+        error 'Could not identify exactly one running native NetBird systemd service.'
+        return 1
+    fi
+    backend_netbird_unit=${matching[0]}
+}
+
+deploy_backend() {
+    local source_dir bundle go_binary builder build_path rules name
+    local -a missing=()
+    heading 'Go HTTPS service'
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || return 1
+    if [[ ! -f $source_dir/server/go.mod || ! -f $source_dir/deploy/install-backend.sh ]]; then
+        error 'Run install.sh from a complete Nexora repository checkout.'
+        return 1
+    fi
+    command -v go >/dev/null || missing+=(go)
+    command -v nft >/dev/null || missing+=(nftables)
+    if (( ${#missing[@]} )); then
+        printf 'Required Arch packages: %s\n' "${missing[*]}"
+        confirm 'Install these packages with pacman -S --needed?' || return 1
+        as_root pacman -S --needed "${missing[@]}" <&3 || return 1
+        hash -r
+    fi
+    go_binary=$(command -v go) || return 1
+    find_backend_network || return 1
+    bundle="$work_dir/backend"
+    mkdir -m 0700 "$bundle" || return 1
+    build_path="$bundle/nexora-server"
+    if (( EUID == 0 )); then
+        builder=${SUDO_USER:-nobody}
+        if [[ $builder == root ]]; then builder=nobody; fi
+        [[ $(id -u "$builder") != 0 ]] || return 1
+        mkdir -m 0700 "$work_dir/build" || return 1
+        cp -R "$source_dir/server" "$work_dir/build/server" || return 1
+        chmod 0711 "$work_dir" || return 1
+        chown -R "$builder" "$work_dir/build" || return 1
+        if ! (cd "$work_dir/build/server" && runuser -u "$builder" -- env \
+            GOCACHE="$work_dir/build/cache" GOPATH="$work_dir/build/gopath" CGO_ENABLED=0 \
+            "$go_binary" build -mod=readonly -trimpath -o "$work_dir/build/nexora-server" ./cmd/nexora); then
+            error 'Go compilation failed. Existing service files have been preserved.'
+            return 1
+        fi
+        install -m 0700 "$work_dir/build/nexora-server" "$build_path" || return 1
+    elif ! (cd "$source_dir/server" && CGO_ENABLED=0 "$go_binary" build -mod=readonly -trimpath -o "$build_path" ./cmd/nexora); then
+        error 'Go compilation failed. Existing service files have been preserved.'
+        return 1
+    fi
+    cp "$source_dir/deploy/systemd/"nexora{,-firewall}.service "$bundle/" || return 1
+
+    rules=$(as_root nft -j list ruleset) || { error 'Could not inspect the existing nftables firewall.'; return 1; }
+    if command -v iptables-save >/dev/null; then
+        as_root iptables-save > "$work_dir/iptables-before" ||
+            { error 'Could not inspect the existing IPv4 iptables firewall.'; return 1; }
+    fi
+    printf 'Existing nftables tables inspected: %s\n' "$(jq '[.nftables[] | select(has("table"))] | length' <<< "$rules")"
+    printf 'NetBird service: %s\nNetBird interface: %s\n' "$backend_netbird_unit" "$backend_interface"
+    printf 'Nexora will drop traffic to %s:8443 arriving outside %s, with local loopback allowed for health checks.\n' \
+        "$pairing_ip" "$backend_interface"
+    printf 'Keep a separate LAN SSH session or local console available for recovery.\n'
+    if ! confirm 'Apply the persistent Nexora firewall restriction?'; then
+        error 'Firewall approval is required before starting the HTTPS service.'
+        return 1
+    fi
+    name=$(jq -r '.fqdn | if length > 0 then sub("\\.$"; "") else "Nexora Server" end' <<< "$nb_status") || return 1
+    if ! as_root bash "$source_dir/deploy/install-backend.sh" "$bundle" "$pairing_ip" "$backend_interface" "$backend_netbird_unit" "$name"; then
+        printf '%s\n' 'Inspect the service with systemctl status nexora.service and journalctl -u nexora.service.' >&2
+        return 1
+    fi
+    printf 'Nexora HTTPS port: 8443\n'
+    show_pairing "$pairing_ip" "$pairing_fingerprint" || return 1
+    printf '%s\n' \
+        '1. Install the NetBird Android app.' \
+        '2. Connect the phone to the same authorized NetBird network.' \
+        '3. Open Nexora.' \
+        '4. Scan the server pairing QR code.' \
+        '5. Sign in with the administrator account you configured.'
 }
 
 main() {
@@ -780,7 +880,7 @@ main() {
     fi
     heading 'NEXORA'
     printf '%s\n' 'Server setup' \
-        'Nexora is a home server manager. This wizard connects NetBird and prepares local TLS and pairing information.' \
+        'This wizard connects NetBird and deploys the Nexora HTTPS service with local TLS and administrator pairing.' \
         "Run this over SSH from a PC on the server's local network so you can open the NetBird sign-in link in its browser." \
         'A local terminal also works. SSH settings stay under your control.' \
         "Nexora SSH guide: ${NEXORA_SSH_DOC_URL:-[link pending]}"
@@ -810,7 +910,8 @@ main() {
         return 1
     fi
     show_summary
-    setup_tls || return 1
+    setup_tls defer-qr || return 1
+    deploy_backend || return 1
     return "$result"
 }
 
