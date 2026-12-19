@@ -13,6 +13,8 @@ A native Jetpack Compose / Material 3 demo for an Arch Linux server. In a debug 
 
 ## Data and safety
 
+Demo Mode is the Android app's only mode. It uses a local profile, fixtures, and simulated operations. The future backend script will live alongside `android/` in the Nexora repository.
+
 The activity-scoped ViewModel owns the shared host simulation and loads the persistent virtual filesystem for the stable profile ID. The host simulation has deterministic telemetry and advances every five foreground seconds. Host runtime mutations reset on process recreation. Profile labels, drive/NIC/range/theme preferences and virtual filesystem changes survive restarts. File operations are separate from the terminal’s fixed demo fixture. Transfer progress advances once per second while the activity is started, including on other tabs. It pauses in the background and resumes from the saved state, not from elapsed wall-clock time.
 
 There is no internet or external storage permission, SSH, remote command execution, privileged operation or host filesystem access. SMART is a summary, not raw attributes or a self-test. Mount paths are not independent capacities. Android reads the bundled sample and app-private preferences; virtual paths never address the real filesystem. Uploads/downloads simulate records and progress, not device bytes. Image previews are original procedural illustrations; media, archives and binaries show sample metadata.
