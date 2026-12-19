@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | Android pairing-only startup, recovery and administrator access (2026-12-19 11:16:08 UTC) | Android app auth, shell, widgets, notification authorization, manifest, visible app labels and tests; README.md, android/README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md, docs/backend-api.md | codex/secure-backend | In progress | 2026-12-19 11:16:08 UTC |
 
 ## Handle conflicts
 
