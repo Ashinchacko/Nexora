@@ -1,5 +1,9 @@
 package io.nexora.mock
 
+import io.nexora.mock.system.ServicesUi
+import io.nexora.mock.system.decodeServices
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.combine
 import io.nexora.mock.auth.ApiFailure
 import io.nexora.mock.auth.MetricEndpoint
 import io.nexora.mock.auth.PairedAuthRepository
@@ -27,6 +31,26 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
 
     private val storageState = MutableStateFlow(StorageUiState())
     val storage = storageState.asStateFlow()
+
+    private val serviceState = MutableStateFlow(ServicesUi())
+    private val serviceRevision = MutableStateFlow(0L)
+    val services = serviceState.asStateFlow()
+
+    suspend fun observeServices(sessionId: String) = poll(
+        flowOf(Unit).combine(serviceRevision) { _, revision -> revision },
+        serviceState, ServicesUi(), "Services", { state, _ -> state },
+        { ServicesUi(loading = false, error = it) }, intervalMs = 7_000,
+    ) {
+        ServicesUi(units = decodeServices(auth.serviceInventory(sessionId)), loading = false)
+    }
+
+    suspend fun serviceAction(sessionId: String, id: String, action: String) {
+        try {
+            auth.serviceAction(sessionId, id, action)
+        } finally {
+            serviceRevision.value++
+        }
+    }
 
     suspend fun observeStorage(sessionId: String, selections: Flow<String?>) = poll(
         selections, storageState, StorageUiState(), "Storage",
@@ -101,7 +125,7 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
 
     private suspend fun <Request, State> poll(
         requests: Flow<Request>, state: MutableStateFlow<State>, empty: State, label: String,
-        loading: (State, Request) -> State, failed: (String) -> State, fetch: suspend (Request) -> State,
+        loading: (State, Request) -> State, failed: (String) -> State, intervalMs: Long = 3_000, fetch: suspend (Request) -> State,
     ) {
         try {
             requests.collectLatest { request ->
@@ -121,7 +145,7 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
                             else -> "$label readings unavailable · Retrying"
                         })
                     }
-                    delay(3_000)
+                    delay(intervalMs)
                 }
             }
         } finally {

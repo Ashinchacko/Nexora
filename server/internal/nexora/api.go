@@ -51,6 +51,7 @@ func (a *api) routes() http.Handler {
 		w.Write(a.ca)
 	})
 	mux.HandleFunc("POST /api/v1/auth/login", a.login)
+	a.serviceRoutes(mux)
 	mux.HandleFunc("GET /api/v1/metrics/cpu", a.authenticated(func(w http.ResponseWriter, _ *http.Request, _ administrator, _ []byte) {
 		snapshot := a.cpu.Current()
 		if snapshot.TimestampMS == 0 || time.Since(time.UnixMilli(snapshot.TimestampMS)) > 10*time.Second {
@@ -148,7 +149,7 @@ func (a *api) routes() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		handler, pattern := mux.Handler(r)
+		_, pattern := mux.Handler(r)
 		if pattern == "" {
 			for _, method := range []string{"GET", "POST"} {
 				probe := r.Clone(r.Context())
@@ -162,7 +163,7 @@ func (a *api) routes() http.Handler {
 			apiError(w, http.StatusNotFound, "not_found")
 			return
 		}
-		handler.ServeHTTP(w, r)
+		mux.ServeHTTP(w, r)
 	})
 }
 

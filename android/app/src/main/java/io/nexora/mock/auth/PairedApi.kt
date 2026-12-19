@@ -75,7 +75,7 @@ internal class PairedApi(context: Context) : PairedTransport {
             connection.instanceFollowRedirects = false
             connection.useCaches = false
             connection.connectTimeout = 3_000
-            connection.readTimeout = 3_000
+            connection.readTimeout = when { path.startsWith("services/") -> 8_000; path == "services" -> 5_000; else -> 3_000 }
             connection.setRequestProperty("Accept", if (path == "tls/ca") "application/x-pem-file" else "application/json")
             connection.setRequestProperty("Connection", "close")
             if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
@@ -102,7 +102,7 @@ internal class PairedApi(context: Context) : PairedTransport {
             return connection.inputStream.use { input ->
                 val output = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(1024)
-                val maxBytes = if (path.startsWith("metrics/") || path.startsWith("storage/")) 512 * 1024 else 8192
+                val maxBytes = if (path.startsWith("metrics/") || path.startsWith("storage/") || path == "services") 512 * 1024 else 8192
                 val started = System.nanoTime()
                 while (true) {
                     val length = input.read(buffer)

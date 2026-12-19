@@ -248,10 +248,6 @@ internal class PairedAuthRepository(
 
     /** Keep the bearer private. The caller can only select a predefined metric. */
     suspend fun metricRequest(sessionId: String, endpoint: MetricEndpoint, range: MonitorRange? = null, interfaceIndex: Int? = null, deviceId: String? = null): JSONObject = serialized {
-        val epoch = currentGeneration()
-        check(hasCurrentAccess() && session?.id == sessionId)
-        val paired = checkNotNull(connection.value)
-        val bearer = checkNotNull(token)
         require((endpoint == MetricEndpoint.Network && range != null) == (interfaceIndex != null))
         require(interfaceIndex == null || interfaceIndex > 0)
         require((endpoint == MetricEndpoint.Storage && range != null) == (deviceId != null))
@@ -261,8 +257,26 @@ internal class PairedAuthRepository(
             if (deviceId != null) append("&id=$deviceId")
             if (interfaceIndex != null) append("&interface=$interfaceIndex")
         }
-        try {
-            val response = api.request(paired, path, bearer)
+        protectedRequest(sessionId, path)
+    }
+
+    suspend fun serviceInventory(sessionId: String): JSONObject = serialized {
+        protectedRequest(sessionId, "services")
+    }
+
+    suspend fun serviceAction(sessionId: String, id: String, action: String): JSONObject = serialized {
+        require(Regex("[A-Za-z0-9_:][A-Za-z0-9_:.@-]{0,246}\\.service").matches(id))
+        require(action in setOf("start", "stop", "restart", "reload"))
+        protectedRequest(sessionId, "services/$id/actions", JSONObject().put("action", action))
+    }
+
+    private fun protectedRequest(sessionId: String, path: String, payload: JSONObject? = null): JSONObject {
+        val epoch = currentGeneration()
+        check(hasCurrentAccess() && session?.id == sessionId)
+        val paired = checkNotNull(connection.value)
+        val bearer = checkNotNull(token)
+        return try {
+            val response = api.request(paired, path, bearer, payload)
             requireCurrent(epoch)
             check(hasCurrentAccess())
             response
