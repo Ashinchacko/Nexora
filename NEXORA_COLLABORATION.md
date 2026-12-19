@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-processes | Read-only process monitoring (2026-12-19 21:36:11 UTC) | server/internal/nexora/processes*.go, android/app/src/{main,test}/java/io/nexora/mock/extras/LiveProcesses*.kt, android/app/src/main/java/io/nexora/mock/ServerMetrics.kt, server/internal/nexora/api.go, android/app/src/main/java/io/nexora/mock/{NexoraApp.kt,auth/{PairedApi.kt,PairedAuthRepository.kt},extras/SecondaryScreens.kt}, docs/backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/live-processes | In progress | 2026-12-19 21:36:11 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/ship-processes published live read-only Processes on codex/live-processes at 1918dff0be22bb82108d8cb0627471c835917bb0. Arch comparison, Go checks, 157 JVM tests and A015 live display verified. Reservations released.
 - 2026-12-20 Codex/ship-files published the live Files manager on codex/live-files at c39b86d55c2e54dad29d09ab9de6bf32f7aa2d4f. Android debug assembly and 154 JVM tests, the full Go suite, vet, and backend build passed. Go file mutations used disposable directories. Live Arch deployment and phone verification remain pending. Reservations released.
 - 2026-12-20 Codex/ship published Services on codex/live-services at fcc3d901cb468106a1094bceb6c250a7ace8b455. Arch inventory matched systemctl, 142 JVM tests passed and owner confirmed the A015 screen. Runtime policy and live actions remain unconfigured. Reservation released.
 - 2026-12-20 Codex/ship published Btrfs monitoring on codex/btrfs-monitoring at fb63a6a. Verified both pools, Go checks and Android build plus 140 JVM tests. Temporary backend only. Reservation released.
