@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship | Optional Btrfs initial configuration (2026-12-19 20:50:03 UTC) | install.sh, deploy/storage/ and tests/ including descendants, README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/btrfs-install | Tested, publishing | 2026-12-19 20:50:03 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/ship published optional Btrfs setup on master 864c5bc. 35 Python tests, installer fixtures and sparse RAID1 and RAID10 images passed. Real mounts and fstab changes remain untested. Reservations released.
 - 2026-12-20 Codex/ship published read-only storage and RAID monitoring on master 08e488b. Arch HTTPS, Go checks, Android assembly and 139 JVM tests passed. MD and SMART fixture-tested. No phone run. Storage reservations released.
 - 2026-12-19 Codex/ship published master 4675b78. Network rates verified on Arch, Go and 133 JVM tests passed. Reservations released.
 - 2026-12-19 Codex/ship published Home identity on master 2af88ed. Go checks, restart, 125 JVM tests and A015 Home verified. Released dashboard reservation.
