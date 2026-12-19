@@ -24,7 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship | Optional Btrfs initial configuration (2026-12-19 20:50:03 UTC) | install.sh, deploy/storage/ and tests/ including descendants, README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/btrfs-install | In progress | 2026-12-19 20:50:03 UTC |
+| Codex/ship | Optional Btrfs initial configuration (2026-12-19 20:50:03 UTC) | install.sh, deploy/storage/ and tests/ including descendants, README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/btrfs-install | Tested, publishing | 2026-12-19 20:50:03 UTC |
 
 ## Handle conflicts
 
