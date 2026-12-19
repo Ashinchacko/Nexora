@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto | Stage 3 Go deployment and Android pairing (2026-12-19 10:23:26 UTC) | server/, deploy/, tests/, Android auth and app shell, Android build/manifest and android/README.md, install.sh, README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md, docs/backend-api.md (directories include descendants) | codex/secure-backend | In progress | 2026-12-19 10:23:26 UTC |
 
 ## Handle conflicts
 
@@ -54,6 +53,8 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 ## Work log
 
 Record only actual task updates here, with the date, agent, task, status, published commit if available, and remaining issues.
+
+- 2026-12-19 11:00:27 UTC — Codex/rinto published Stage 3 on codex/secure-backend at `2822b619e35a79256fb4919ed7280c3429a6720b`. Released the file reservation. Go, Android JVM, emulator smoke checks, installer fixtures, systemd verification and isolated Linux network checks passed. Target Arch installation, boot/reconnect with NetBird and phone QR pairing/sign-in remain unverified.
 
 ## Git and sub-agent safety
 
