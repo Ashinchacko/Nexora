@@ -24,3 +24,7 @@ Use AgentTeams for coordinated multi-step Nexora work when independent delegatio
 3. Review the integrated changes, then build and test the affected functionality. For the Android debug build and JVM suite, run `./tools/nexora-build.sh :app:assembleDebug :app:testDebugUnitTest` from the workspace root. The wrapper serializes Gradle builds. Resolve discovered issues or report concrete blockers. Distinguish JVM/build results from device verification.
 4. Check that the permanent handoff maintenance requirement above is satisfied before delivery.
 5. Report what actually changed, models and subagents used if applicable, build/test results, remaining issues, and whether the handoff was updated.
+
+## Collaboration
+
+Every agent must follow [NEXORA_COLLABORATION.md](NEXORA_COLLABORATION.md), verify and publish file reservations before making changes, and maintain [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md).
