@@ -53,7 +53,7 @@ func run() error {
 			return errors.New("provision the initial administrator before starting the server")
 		}
 		address := net.JoinHostPort(config.Address, "8443")
-		sampler := cpu.NewSampler(cpu.NewReader("/"))
+		sampler := cpu.NewSampler(cpu.NewReader("/"), config.Interface)
 		server := nexora.HTTPServer(address, pair, nexora.Handler(store, ca, config.Name, sampler))
 		listener, err := net.Listen("tcp4", address)
 		if err != nil {

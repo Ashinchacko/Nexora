@@ -18,12 +18,11 @@ class WidgetSnapshotTest {
     @Test
     fun projectsExistingTelemetryAndDoesNotCountMirrorMembers() {
         val host = demo.state.value
-        val snapshot = projectWidgetSnapshot(host, raid, apps, "enp3s0", 100)
+        val snapshot = projectWidgetSnapshot(host, raid, apps, null, 100)
         assertEquals(host.host.name, snapshot.hostname)
         assertEquals(host.current.cpuPercent, snapshot.cpuPercent)
         assertEquals(host.current.at.toEpochMilli(), snapshot.samples.last().atMillis)
-        assertEquals(host.current.network.getValue("enp3s0").readBytesPerSecond,
-            snapshot.interfaces.single { it.id == "enp3s0" }.downBytesPerSecond)
+        assertTrue(snapshot.interfaces.isEmpty())
         assertEquals(7, snapshot.runningContainers)
         assertEquals(100L, snapshot.updatedAtMillis)
         val members = raid.arrays.flatMap { it.members }.map { it.driveId }.toSet()
@@ -44,7 +43,7 @@ class WidgetSnapshotTest {
         assertTrue(snapshot.interfaces.all { it.downBytesPerSecond == null && it.upBytesPerSecond == null })
         assertTrue(snapshot.samples.all { it.cpuPercent == null })
         assertTrue(snapshot.samples.all { it.ramPercent == null })
-        assertTrue(snapshot.samples.any { it.network.isNotEmpty() })
+        assertTrue(snapshot.samples.all { it.network.isEmpty() })
         assertEquals(snapshot, WidgetSnapshotCodec.decode(WidgetSnapshotCodec.encode(snapshot)))
     }
 

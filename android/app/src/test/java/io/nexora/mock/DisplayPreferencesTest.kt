@@ -27,6 +27,10 @@ class DisplayPreferencesTest {
         assertEquals("Original", values["display_name"]); assertEquals("stored locally", values["address"])
         assertFalse(values.containsKey("profile_id"))
     }
+    @Test fun legacyPreviewSelectionDoesNotOverrideTheRealUplink() {
+        val values = mutableMapOf("profile.1.a.nic" to "old-preview")
+        assertEquals("", DisplayPreferenceStore(prefs(values)).read("a").nicId)
+    }
     @Test fun missingAndUnsupportedValuesUseSafeDefaults() {
         val values = mutableMapOf<String, String>(); val store = DisplayPreferenceStore(prefs(values))
         store.write("a", DisplayPreferences("tmpfs", "docker0", MonitorRange.Hour, Appearance.System))

@@ -17,29 +17,37 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.nexora.mock.CpuUiState
 import io.nexora.mock.MemoryUiState
+import io.nexora.mock.NetworkUiState
 import io.nexora.mock.demo.*
 import io.nexora.mock.design.*
 import java.time.Instant
 
 @Composable
-internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: MonitorRange, nicId: String,
+internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: MonitorRange, network: NetworkUiState,
                            onRange: (MonitorRange) -> Unit, onNic: (String) -> Unit, modifier: Modifier = Modifier,
                            cpu: CpuUiState, memory: MemoryUiState) {
-    val nic = state.interfaces.find { it.id == nicId } ?: state.interfaces.firstOrNull()
+    val nic = network.selected
     val tint = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.tertiary
-    val history = rememberMonitorHistory(state, cpu, memory, resource, range, nic?.id.orEmpty())
+    val history = rememberMonitorHistory(cpu, memory, network, resource, range)
     val lines = history.lines
     val packageTemp = cpu.current?.temperatureC
-    val network = state.current.network[nic?.id]
     Column(modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (resource == MonitorResource.Network && nic != null) {
+        if (resource == MonitorResource.Network) {
             var open by remember { mutableStateOf(false) }
             Box {
-                MotionOutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth()) { Text("${nic.name} · ${nic.kind}  ▾") }
-                DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-                    state.interfaces.forEach { item -> DropdownMenuItem(text = { Text("${item.name} · ${item.kind}") }, onClick = { onNic(item.id); open = false }) }
+                MotionOutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth(),
+                    enabled = network.interfaces.isNotEmpty()) {
+                    val choice = nic?.let { "${it.name} · ${it.kind}" }
+                        ?: if (network.interfaces.isEmpty()) network.missingLabel else "Select interface"
+                    Text("$choice  ▾")
+                }
+                DropdownMenu(expanded = open && network.interfaces.isNotEmpty(), onDismissRequest = { open = false }) {
+                    network.interfaces.forEach { item ->
+                        DropdownMenuItem(text = { Text("${item.name} · ${item.kind}") },
+                            onClick = { open = false; onNic(item.name) })
+                    }
                 }
             }
         }
@@ -53,7 +61,7 @@ internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: 
         val (updated, error, emptyMessage) = when {
             resource.usesCpu -> Triple(cpu.current?.at, cpu.error, cpu.missingLabel)
             resource.usesMemory -> Triple(memory.current?.at, memory.error, memory.missingLabel)
-            else -> Triple(null, null, "No samples in this window")
+            else -> Triple(network.at.takeIf { nic != null }, network.error, network.missingLabel)
         }
         updated?.let { MetricLabel("Updated · ${stampLabel.format(it)}") }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
@@ -66,7 +74,7 @@ internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: 
                 "Capacity" to memory.byteLabel(memory.current?.swapTotalBytes))
             MonitorResource.Temperature -> listOf("CPU package" to (packageTemp?.let(::temperature) ?: cpu.missingLabel),
                 "Window peak" to (lines.first().points.mapNotNull { it.value }.maxOrNull()?.let(::temperature) ?: cpu.missingLabel))
-            MonitorResource.Network -> listOf("↓ Download" to rate(network?.readBytesPerSecond), "↑ Upload" to rate(network?.writeBytesPerSecond))
+            MonitorResource.Network -> listOf("↓ Download" to network.downloadLabel, "↑ Upload" to network.uploadLabel)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             values.forEachIndexed { i, (title, value) -> MonitorPanel(Modifier.weight(1f)) {
@@ -85,14 +93,11 @@ internal fun ResourceScreen(state: DemoState, resource: MonitorResource, range: 
         val max = history.maximum ?: niceCeiling(lines.maxOfOrNull { line ->
             line.points.maxOfOrNull { it.value ?: 0.0 } ?: 0.0
         } ?: 0.0)
-        InspectHistory(lines, range, history.unit, max, Triple(resource, range, nic?.id.takeIf { resource == MonitorResource.Network }),
+        InspectHistory(lines, range, history.unit, max, Triple(resource, range, network.selectionKey.takeIf { resource == MonitorResource.Network }),
             timeWindow = history.window, emptyMessage = emptyMessage)
         when (resource) {
             MonitorResource.Cpu -> CpuDetails(cpu)
-            MonitorResource.Network -> if (nic != null) InfoList("Interface details", listOf(
-                "Link" to (if (state.powerState == "Off") "Host offline" else if (nic.up) "Up" else "Down"), "Interface" to nic.name, "Type" to nic.kind,
-                "IP address" to (nic.address ?: "Unavailable"), "Link speed" to (nic.speedMbps?.let { "$it Mb/s" } ?: "Unavailable"),
-                "Total download" to formatBytes(nic.receivedBytes), "Total upload" to formatBytes(nic.sentBytes)))
+            MonitorResource.Network -> InfoList("Interface details", network.interfaceDetails())
             MonitorResource.Ram -> InfoList("Memory breakdown", memory.breakdown())
             MonitorResource.Swap -> InfoList("Swap allocation", memory.swapAllocation())
             MonitorResource.Temperature -> InfoList("Thermal sensors", listOf("CPU package" to (packageTemp?.let(::temperature) ?: cpu.missingLabel)) +
@@ -113,7 +118,15 @@ private fun InspectHistory(lines: List<TelemetryLine>, range: MonitorRange, unit
     val inspecting = timestamp?.takeIf { it in points.first().at.toEpochMilli()..points.last().at.toEpochMilli() }
     val index = inspecting?.let { nearestAtMillis(points, it) } ?: points.lastIndex
     val at = points[index].at
-    fun summary(i: Int) = lines.joinToString(" · ") { line -> "${line.name}: ${line.points[i].value?.let { "${formatNumber(it)} $unit" } ?: "Unavailable"}" }
+    fun summary(i: Int) = lines.joinToString(" · ") { line ->
+        val value = line.points[i].value
+        val reading = when {
+            value == null -> "Unavailable"
+            unit.endsWith("/s") -> formatRate(value, unit)
+            else -> "${formatNumber(value)} $unit"
+        }
+        "${line.name}: $reading"
+    }
     MonitorPanel {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("History", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f)); MetricLabel("${range.label} · $unit")

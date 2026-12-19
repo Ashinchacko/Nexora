@@ -22,6 +22,28 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
     private val memoryState = MutableStateFlow(MemoryUiState())
     val memory = memoryState.asStateFlow()
 
+    private val networkState = MutableStateFlow(NetworkUiState())
+    val network = networkState.asStateFlow()
+
+    suspend fun observeNetwork(sessionId: String, requests: Flow<Pair<MonitorRange, String>>) = poll(
+        requests, networkState, NetworkUiState(), "Network",
+        { state, (_, name) ->
+            if (name.isEmpty() || name == state.selected?.name) state.copy(history = emptyList(), historyEnd = null)
+            else NetworkUiState(interfaces = state.interfaces)
+        },
+        { NetworkUiState(loading = false, error = it) },
+    ) { (range, name) ->
+        val endpoint = MetricEndpoint.Network
+        val current = decodeNetwork(auth.metricRequest(sessionId, endpoint), name)
+        val index = current.selected?.index ?: return@poll current
+        currentCoroutineContext().ensureActive()
+        val data = auth.metricRequest(sessionId, endpoint, range, index)
+        val (end, samples) = decodeNetworkHistory(data, range, index)
+        // A delayed history request can outlive the inventory sample.
+        require(end in requireNotNull(current.at)..current.at.plusSeconds(10))
+        current.copy(history = samples, historyEnd = end)
+    }
+
     suspend fun observeCpu(sessionId: String, ranges: Flow<MonitorRange?>) = observe(
         sessionId, ranges, MetricEndpoint.Cpu, cpuState, CpuUiState(),
         { CpuUiState(current = it.current) }, ::decodeCpu, ::decodeHistory,
@@ -43,19 +65,27 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
         history: (JSONObject, MonitorRange) -> Pair<Instant, List<Point>>,
         ready: (Reading, Pair<Instant, List<Point>>?) -> State,
         failed: (String) -> State,
+    ) = poll(ranges, state, empty, if (endpoint == MetricEndpoint.Cpu) "CPU" else "Memory",
+        { value, _ -> loading(value) }, failed,
+    ) { range ->
+        val current = decode(auth.metricRequest(sessionId, endpoint))
+        currentCoroutineContext().ensureActive()
+        ready(current, range?.let { history(auth.metricRequest(sessionId, endpoint, it), it) })
+    }
+
+    private suspend fun <Request, State> poll(
+        requests: Flow<Request>, state: MutableStateFlow<State>, empty: State, label: String,
+        loading: (State, Request) -> State, failed: (String) -> State, fetch: suspend (Request) -> State,
     ) {
-        val label = if (endpoint == MetricEndpoint.Cpu) "CPU" else "Memory"
         try {
-            ranges.collectLatest { range ->
-                state.value = loading(state.value)
+            requests.collectLatest { request ->
+                state.value = loading(state.value, request)
                 while (true) {
                     try {
-                        val current = decode(auth.metricRequest(sessionId, endpoint))
-                        currentCoroutineContext().ensureActive()
-                        val points = range?.let { history(auth.metricRequest(sessionId, endpoint, it), it) }
+                        val next = fetch(request)
                         currentCoroutineContext().ensureActive()
                         if (!auth.hasCurrentAccess()) return@collectLatest
-                        state.value = ready(current, points)
+                        state.value = next
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {

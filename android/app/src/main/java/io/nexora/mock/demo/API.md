@@ -13,14 +13,14 @@ val demo: DemoRepository = InMemoryDemoRepository()
 
 `InMemoryDemoRepository(clock: DemoClock = FixedDemoClock, seed: Long = 5600L)` accepts `DemoClock { instant }`. It samples that clock once, then uses explicit simulation time. Default time is 2026-12-08T14:50:00Z. Host boot time begins three days earlier. Seed and time reproduce identical data, independent of wall clock.
 
-`advance(seconds: Long = 5)` advances 1–86400 seconds per call. Startup contains 1441 one-minute samples spanning exactly 24 hours. Subsequent samples arrive every five simulation seconds (plus the exact endpoint); rolling history retains at most 24h / 17281 samples. `current` is the latest sample. Aggregate CPU, RAM and swap fields stay empty. ServerMetrics supplies authenticated measurements separately. Preview samples expose NIC RX/TX and physical drive read/write **bytes/second**. `Rate.readBytesPerSecond/writeBytesPerSecond` mean RX/TX for network series. Every sample has a timestamp; null is unavailable, including deliberate sensor gaps; zero is real. Do not filter nulls before drawing a continuous line: break the path. Histories have stable NIC/drive keys, even when unavailable.
+`advance(seconds: Long = 5)` advances 1–86400 seconds per call. Startup contains 1441 one-minute samples spanning exactly 24 hours. Subsequent samples arrive every five simulation seconds (plus the exact endpoint); rolling history retains at most 24h / 17281 samples. `current` is the latest sample. Aggregate CPU, RAM, swap and network fields stay empty. ServerMetrics supplies authenticated measurements separately. Preview samples expose physical drive read/write **bytes/second**. Every sample has a timestamp; null is unavailable, including deliberate sensor gaps; zero is real. Do not filter nulls before drawing a continuous line: break the path. Histories have stable drive keys, even when unavailable.
 
 For lifecycle-driven live ticks, the concrete implementation has `startTicker(scope, intervalMillis = 5000): Job`. Start exactly once in an owned scope and cancel that job/scope with its owner. There is no global/background worker. Alternatively call `advance()` from a lifecycle-owned coroutine. Never tick separately per screen.
 
 ## State fields
 
 - `host`: Arch Linux, boot time.
-- `interfaces`: three NICs with link/address/capacity and cumulative RX/TX counters; addresses are documentation-only ranges.
+- `interfaces`: empty. The paired server supplies interface inventory and history.
 - `drives`: four physical drives, decimal manufacturer capacities, model/media/temperature/health/standby. Not mounts or partitions.
 - `partitions`: reference drive IDs; sizes never exceed the physical drive.
 - `filesystems`: reference partition IDs or null for tmpfs; capacity/used/available bytes. Known used + available = total. Archive readings are explicitly unknown; tmpfs used is explicitly zero.

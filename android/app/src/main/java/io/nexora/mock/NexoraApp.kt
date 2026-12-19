@@ -200,6 +200,17 @@ internal fun NexoraApp(
         else -> null
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val network by metrics.network.collectAsStateWithLifecycle()
+    val networkDetail = route == "Network" || route == "metric:Network"
+    if (route == "Home" || networkDetail) {
+        val range = if (networkDetail) prefs.range else MonitorRange.FifteenMinutes
+        val request by rememberUpdatedState(range to (linkedNic ?: prefs.nicId))
+        LaunchedEffect(metrics, lifecycle, auth.session.id) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                metrics.observeNetwork(auth.session.id, snapshotFlow { request })
+            }
+        }
+    }
     if (cpuRange != null || route == "Hardware") {
         val visibleRange by rememberUpdatedState(cpuRange)
         LaunchedEffect(metrics, lifecycle, auth.session.id) {
@@ -276,7 +287,7 @@ internal fun NexoraApp(
             if (routeStack.lastOrNull() != next) routeStack.add(next)
             routeStack
         }
-        linkedNic = link.resourceId?.takeIf { id -> link.destination == "network" && demo.interfaces.any { it.id == id } }
+        linkedNic = link.resourceId?.takeIf { id -> link.destination == "network" && id.length in 1..15 && id.none(Char::isISOControl) }
         link.eventId?.let { id -> scope.launch(Dispatchers.IO) { notifications.markRead(id) } }
     }
     LaunchedEffect(incomingLink, profile?.id) {
@@ -448,8 +459,8 @@ internal fun NexoraApp(
                     Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
                 }
             }
-            if (!cpuDetail && !memoryDetail) Text(
-                if (route == "Home" || route == "Hardware") "CPU, RAM and swap live · Other data in preview" else "Preview data",
+            if (!cpuDetail && !memoryDetail && !networkDetail) Text(
+                if (route == "Home" || route == "Hardware") "CPU, memory and network live · Other data in preview" else "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
@@ -499,7 +510,7 @@ internal fun NexoraApp(
             holder.SaveableStateProvider("${profile.id}:$route") {
                 val content = Modifier.fillMaxSize()
                 when {
-                    route == "Home" -> HomeScreen(projected, connection, prefs.nicId, prefs.storageId,
+                    route == "Home" -> HomeScreen(projected, connection, network, prefs.storageId,
                         { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, raid, ::inspectStorage, cpu = cpu, memory = memory)
                     route == "Apps" -> if (storage != null && appState != null) {
                         val actions: AppsStoreActions = storage.apps as AppsStoreActions
@@ -778,7 +789,7 @@ internal fun NexoraApp(
                     route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> if (storage != null) RaidStorageScreen(storage.raid, demo, content,
                         inspected.takeIf { route != "Storage" }, ::inspectStorage, ::back) else LinearProgressIndicator(Modifier.fillMaxWidth())
                     route == "Network" || route.startsWith("metric:") -> ResourceScreen(demo, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
-                        prefs.range, linkedNic ?: prefs.nicId, { range -> model.display { it.copy(range = range) } },
+                        prefs.range, network, { range -> model.display { it.copy(range = range) } },
                         { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory)
                     route == "Processes" -> DemoProcessesScreen(model.demo, content)
                     route == "Hardware" -> DemoHardwareScreen(model.demo, content, cpu.current, memory.current)

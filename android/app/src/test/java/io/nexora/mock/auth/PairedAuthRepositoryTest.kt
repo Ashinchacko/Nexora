@@ -1,5 +1,11 @@
 package io.nexora.mock.auth
 
+import io.nexora.mock.ServerMetrics
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.runBlocking
 import io.nexora.mock.monitoring.MonitorRange
 import org.json.JSONObject
@@ -38,11 +44,21 @@ class PairedAuthRepositoryTest {
                     if (badCredentials) throw ApiFailure(401, "Invalid credentials")
                     account().put("token", bearer)
                 }
-                "metrics/cpu", "metrics/cpu/history?range=24h", "metrics/memory", "metrics/memory/history?range=24h" -> {
+                "metrics/network/history?range=1m&interface=8", "metrics/network/history?range=1m&interface=7" -> {
+                    assertEquals(bearer, token)
+                    val index = path.substringAfterLast('=').toInt()
+                    JSONObject("""{"index":$index,"timestamp_ms":$time,"samples":[
+                        {"timestamp_ms":$time,"download_bytes_per_second":$index}]}""")
+                }
+                "metrics/cpu", "metrics/cpu/history?range=24h", "metrics/memory", "metrics/memory/history?range=24h",
+                "metrics/network", "metrics/network/history?range=24h&interface=7" -> {
                     assertEquals(bearer, token)
                     assertEquals("verified-ca", connection.ca)
                     if (invalidSession) throw ApiFailure(401, "Session expired")
-                    JSONObject()
+                    if (path == "metrics/network") JSONObject("""{"timestamp_ms":$time,"primary_index":7,"interfaces":[
+                        {"index":7,"name":"wired","type":"Ethernet","link_status":"up"},
+                        {"index":8,"name":"overlay","type":"NetBird","link_status":"up"}]}""")
+                    else JSONObject()
                 }
                 "auth/me" -> {
                     assertEquals(bearer, token)
@@ -225,6 +241,33 @@ class PairedAuthRepositoryTest {
         assertTrue(repository.state.value is AuthState.SignedOut)
     }
 
+    @Test fun switchingNetworkReplacesBothInventorySelectionAndHistory() = runBlocking {
+        val f = Fixture()
+        val repo = f.repository()
+        assertTrue(repo.pair(f.first).success)
+        assertTrue(repo.signIn("owner", "fixture password", true).success)
+        val id = (repo.state.value as AuthState.SignedIn).session.id
+        val requests = MutableStateFlow(MonitorRange.Minute to "")
+        val metrics = ServerMetrics(repo)
+        val job = launch { metrics.observeNetwork(id, requests) }
+        try {
+            withTimeout(5000) {
+                for ((name, index) in listOf("" to 7, "overlay" to 8)) {
+                    requests.value = MonitorRange.Minute to name
+                    val state = metrics.network.first { it.selected?.index == index && it.history.isNotEmpty() }
+                    assertEquals(index.toDouble(), state.history.single().download)
+                }
+                requests.value = MonitorRange.Minute to "removed"
+                val missing = metrics.network.first { it.error != null }
+                assertNull(missing.selected)
+                assertTrue(missing.history.isEmpty())
+            }
+        } finally {
+            job.cancelAndJoin()
+        }
+        assertNull(metrics.network.value.selected)
+    }
+
     @Test fun metricRequestsAreSessionBoundAndFailClosed() = runBlocking {
         for (endpoint in MetricEndpoint.entries) {
             val f = Fixture()
@@ -235,8 +278,10 @@ class PairedAuthRepositoryTest {
             val id = (repo.state.value as AuthState.SignedIn).session.id
             assertTrue(runCatching { repo.metricRequest("wrong session", endpoint) }.isFailure)
             repo.metricRequest(id, endpoint)
-            repo.metricRequest(id, endpoint, MonitorRange.Day)
-            assertEquals(listOf(endpoint.path, "${endpoint.path}/history?range=24h"), f.calls.takeLast(2))
+            val index = if (endpoint == MetricEndpoint.Network) 7 else null
+            repo.metricRequest(id, endpoint, MonitorRange.Day, index)
+            val suffix = if (index == null) "" else "&interface=7"
+            assertEquals(listOf(endpoint.path, "${endpoint.path}/history?range=24h$suffix"), f.calls.takeLast(2))
             f.offline = true
             assertTrue(runCatching { repo.metricRequest(id, endpoint) }.isFailure)
             assertTrue(repo.state.value is AuthState.ConnectionLost)

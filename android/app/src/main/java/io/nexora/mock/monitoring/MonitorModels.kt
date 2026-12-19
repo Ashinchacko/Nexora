@@ -6,6 +6,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import io.nexora.mock.CpuUiState
 import io.nexora.mock.MemoryUiState
+import io.nexora.mock.NetworkUiState
 import io.nexora.mock.demo.*
 import io.nexora.mock.design.*
 import java.time.Instant
@@ -29,7 +30,6 @@ internal val clockLabel: DateTimeFormatter get() = clockPattern.withZone(ZoneId.
 internal val stampLabel: DateTimeFormatter get() = stampPattern.withZone(ZoneId.systemDefault())
 internal fun percent(value: Double?) = value?.let { "${formatNumber(it)}%" } ?: "Unavailable"
 internal fun temperature(value: Double?) = value?.let { "${formatNumber(it)} °C" } ?: "Unavailable"
-internal fun rate(value: Long?) = value?.let { "${formatBytes(it)}/s" } ?: "Unavailable"
 internal fun percentOf(value: Long?, total: Long) = value?.takeIf { total > 0 }?.let { it * 100.0 / total }
 internal fun List<MetricSample>.window(end: Instant, seconds: Long): List<MetricSample> {
     val start = end.minusSeconds(seconds)
@@ -101,7 +101,7 @@ internal data class MonitorHistory(
 
 @Composable
 internal fun rememberMonitorHistory(
-    state: DemoState, cpu: CpuUiState, memory: MemoryUiState, resource: MonitorResource, range: MonitorRange, nicId: String,
+    cpu: CpuUiState, memory: MemoryUiState, network: NetworkUiState, resource: MonitorResource, range: MonitorRange,
 ): MonitorHistory {
     val color = MaterialTheme.colorScheme.primary
     val second = MaterialTheme.colorScheme.tertiary
@@ -115,13 +115,8 @@ internal fun rememberMonitorHistory(
             remember(memory.history, memory.historyEnd, memory.capacity(resource), range, resource, color) {
                 memory.monitorHistory(resource, range, color)
             }
-        MonitorResource.Network -> remember(state.history, range, nicId, color, second) {
-            val samples = state.history.window(state.now, range.seconds)
-            fun line(name: String, tint: Color, rate: (Rate) -> Long?) = TelemetryLine(name, tint, samples.map {
-                TelemetryPoint(it.at, it.network[nicId]?.let(rate)?.div(1024.0))
-            })
-            MonitorHistory(listOf(line("Download", color) { it.readBytesPerSecond },
-                line("Upload", second) { it.writeBytesPerSecond }), "KiB/s")
+        MonitorResource.Network -> remember(network.history, network.historyEnd, network.selectionKey, range, color, second) {
+            network.monitorHistory(range, color, second)
         }
     }
 }

@@ -39,13 +39,15 @@ Successful responses use HTTP 200. JSON errors have an `error` field.
 | GET | `/api/v1/metrics/cpu/history?range=5m` | Bearer | Recorded CPU utilization and package temperature |
 | GET | `/api/v1/metrics/memory` | Bearer | Current RAM and swap |
 | GET | `/api/v1/metrics/memory/history?range=5m` | Bearer | Recorded RAM and swap usage |
+| GET | `/api/v1/metrics/network` | Bearer | Current inventory, counters and rates |
+| GET | `/api/v1/metrics/network/history?interface=2&range=5m` | Bearer | Recorded rates for a current Linux interface index |
 | GET | `/api/v1/server` | Bearer | Configured `name`, `platform`, API `version`, Linux `hostname` and nullable integer `uptime_seconds` |
 
 Login accepts `application/json` with `username` and `password`, within a 4 KiB request limit. Usernames are case-insensitive and contain 3–32 ASCII letters, digits, underscores, dots, or dashes, beginning with a letter or digit. Protected requests pass `Authorization: Bearer <token>`. Tokens expire after 24 hours and SQLite retains only their SHA-256 digests.
 
 | Status | Codes |
 | --- | --- |
-| 400 | `invalid_request`, `invalid_range` |
+| 400 | `invalid_request`, `invalid_range`, `invalid_query`, `invalid_interface_or_range` |
 | 401 | `invalid_credentials`, `invalid_session` |
 | 404 | `not_found` |
 | 405 | `method_not_allowed` |
@@ -53,11 +55,17 @@ Login accepts `application/json` with `username` and `password`, within a 4 KiB 
 | 415 | `expected_json` |
 | 429 | `login_rate_limited` |
 | 500 | `server_error` |
-| 503 | `cpu_unavailable` or `memory_unavailable` |
+| 503 | `cpu_unavailable`, `memory_unavailable` or `network_unavailable` |
 
 The process accepts at most six login attempts per source IP per minute, forty across the service per minute, and two simultaneous Argon2id operations. Clients should honor `Retry-After` on HTTP 429. Login limits use the direct socket address.
 
 The first administrator is provisioned locally. Account management, host operations, other telemetry, certificate renewal, and NetBird Management API access are outside this API version.
+
+## Network
+
+Current returns `timestamp_ms`, `primary_index` (zero when unknown) and `interfaces`. Each entry has `index`, `name`, `type`, `link_status` (up, down or unknown), `addresses` (IPv4 and IPv6 prefixes), nullable `link_speed_mbps`, `total_received_bytes`, `total_transmitted_bytes`, `download_bytes_per_second` and `upload_bytes_per_second`. Totals last for the current kernel counters and can reset. Physical and overlay traffic can overlap.
+
+History takes exactly one positive decimal interface index and one of the CPU ranges. Use the inventory index for the selected name. It returns `index`, `timestamp_ms` and chronological `samples` containing `timestamp_ms` and both rate fields. Null breaks the corresponding graph. Recreated interfaces start fresh. The shared volatile ring retains 24 hours and returns up to 300 points.
 
 ## Home identity
 

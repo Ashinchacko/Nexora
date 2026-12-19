@@ -80,7 +80,14 @@ func TestAdministratorSessionLifecycle(t *testing.T) {
 	request("GET", "/api/v1/metrics/memory", "", "", 401)
 	request("GET", "/api/v1/metrics/cpu/history?range=5m", "", "", 401)
 	request("GET", "/api/v1/metrics/memory/history?range=5m", "", "", 401)
+	const network = "/api/v1/metrics/network"
+	request("GET", network, "", "", 401)
+	request("GET", network+"/history?interface=2&range=1m", "", "", 401)
 	first := login()
+	request("GET", network, "", first, 503)
+	for _, query := range []string{"", "?interface=2&range=1m", "?interface=-1&range=1m", "?interface=../../etc&range=5m", "?interface=1&range=1h&interface=2", "?interface=1&range=invalid", "?interface=1&range=1m&bad=%GG"} {
+		request("GET", network+"/history"+query, "", first, 400)
+	}
 	request("GET", "/api/v1/metrics/cpu", "", first, 503)
 	request("GET", "/api/v1/metrics/memory", "", first, 503)
 	for _, period := range []string{"1m", "5m", "15m", "1h", "24h"} {
@@ -97,6 +104,7 @@ func TestAdministratorSessionLifecycle(t *testing.T) {
 	request("GET", "/api/v1/auth/me", "", first, 401)
 	request("GET", "/api/v1/metrics/cpu", "", first, 401)
 	request("GET", "/api/v1/metrics/memory", "", first, 401)
+	request("GET", network, "", first, 401)
 	second := login()
 	if first == second {
 		t.Fatal("session tokens are repeated")

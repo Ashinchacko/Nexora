@@ -32,10 +32,7 @@ class InMemoryDemoRepository(clock: DemoClock = FixedDemoClock, private val seed
         }.map { if (old.powerState == "Off") it.copy(cpuPercent = null, memoryUsedBytes = null, temperatureC = null, swapUsedBytes = null, perCorePercent = emptyList(), network = it.network.mapValues { Rate(null, null) }, diskIo = it.diskIo.mapValues { Rate(null, null) }, memoryCacheBytes = null, memoryBuffersBytes = null, memoryFreeBytes = null, cpuFrequencyMhz = null, loadAverage = null) else it }
         val cutoff = now.minusSeconds(86400)
         mutable.value = old.copy(now = now, history = (old.history + newSamples).filter { it.at >= cutoff }.takeLast(MAX_HISTORY),
-            interfaces = old.interfaces.map { nic ->
-                val rate = newSamples.last().network[nic.id]
-                nic.copy(receivedBytes = nic.receivedBytes + (rate?.readBytesPerSecond ?: 0) * seconds, sentBytes = nic.sentBytes + (rate?.writeBytesPerSecond ?: 0) * seconds)
-            }, generation = old.generation + 1)
+            generation = old.generation + 1)
     }
 
     private fun result(success: Boolean, message: String) = OperationResult(success, message)

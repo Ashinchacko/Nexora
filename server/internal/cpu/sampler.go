@@ -71,6 +71,7 @@ type observation struct {
 	timestampMS              int64
 	utilization, temperature *float64
 	used, swapUsed           *int64
+	network                  []networkObservation
 }
 
 type telemetryReader interface {
@@ -79,22 +80,36 @@ type telemetryReader interface {
 }
 
 type Sampler struct {
-	reader telemetryReader
-	now    func() time.Time
-	runMu  sync.Mutex
-	mu     sync.RWMutex
+	reader        telemetryReader
+	networkReader interface {
+		ReadNetwork(string) ([]NetworkInterface, int, error)
+	}
+	netbird string
+	now     func() time.Time
+	runMu   sync.Mutex
+	mu      sync.RWMutex
 
-	previous      Reading
-	current       Snapshot
-	currentMemory Memory
-	lastMS        int64
-	history       []observation
-	oldest        int
-	count         int
+	previous          Reading
+	current           Snapshot
+	currentMemory     Memory
+	currentNetwork    NetworkSnapshot
+	networkInterfaces map[int]networkInterfaceState
+	sampledAt         time.Time
+	lastMS            int64
+	history           []observation
+	oldest            int
+	count             int
 }
 
-func NewSampler(reader telemetryReader) *Sampler {
-	return &Sampler{reader: reader, now: time.Now, history: make([]observation, historyCapacity)}
+func NewSampler(reader telemetryReader, netbird ...string) *Sampler {
+	s := &Sampler{reader: reader, now: time.Now, history: make([]observation, historyCapacity)}
+	s.networkReader, _ = reader.(interface {
+		ReadNetwork(string) ([]NetworkInterface, int, error)
+	})
+	if len(netbird) > 0 {
+		s.netbird = netbird[0]
+	}
+	return s
 }
 
 // Run collects an immediate baseline and samples until the context is canceled.
@@ -119,31 +134,45 @@ func (s *Sampler) Run(ctx context.Context) {
 func (s *Sampler) sample() {
 	reading, err := s.reader.Read()
 	memory := s.reader.ReadMemory()
-	nowMS := s.now().UnixMilli()
+	var interfaces []NetworkInterface
+	var primary int
+	var networkErr error
+	if s.networkReader != nil {
+		interfaces, primary, networkErr = s.networkReader.ReadNetwork(s.netbird)
+	}
+	now := s.now()
+	nowMS := now.UnixMilli()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if nowMS == s.lastMS {
 		return
 	}
+	elapsedMS := nowMS - s.lastMS
+	elapsed := now.Sub(s.sampledAt)
 	if s.lastMS != 0 && nowMS < s.lastMS {
 		// A wall-clock correction invalidates ordering and the previous interval.
 		clear(s.history)
 		s.oldest = 0
 		s.count = 0
 		s.previous = Reading{}
+		s.networkInterfaces = nil
 	} else if s.lastMS != 0 && nowMS-s.lastMS > maxSampleDelay.Milliseconds() {
 		// Unix timestamps expose sleep even when the monotonic clock stops.
 		s.append(observation{timestampMS: s.lastMS + sampleInterval.Milliseconds()})
 		s.previous = Reading{}
 	}
 	s.lastMS = nowMS
+	s.sampledAt = now
 	memory.TimestampMS = 0
 	if memory != (Memory{}) {
 		memory.TimestampMS = nowMS
 	}
 	s.currentMemory = memory
 	point := observation{timestampMS: nowMS, used: memory.UsedBytes, swapUsed: memory.Swap.UsedBytes}
+	if s.networkReader != nil {
+		point.network = s.sampleNetwork(interfaces, primary, networkErr, nowMS, elapsedMS, elapsed)
+	}
 	if err != nil {
 		s.previous = Reading{}
 		s.current = Snapshot{}
@@ -317,25 +346,37 @@ type historyPoint[T int64 | float64] struct {
 }
 
 func historyPoints[T int64 | float64](s *Sampler, rangeName string, values func(observation) (*T, *T)) (int64, []historyPoint[T], bool) {
-	var window time.Duration
-	switch rangeName {
-	case "1m":
-		window = time.Minute
-	case "5m":
-		window = 5 * time.Minute
-	case "15m":
-		window = 15 * time.Minute
-	case "1h":
-		window = time.Hour
-	case "24h":
-		window = historyRetention
-	default:
+	window := rangeDuration(rangeName)
+	if window == 0 {
 		return 0, nil, false
 	}
-
 	s.mu.RLock()
+	endMS, points := historyWindow(s, window, 0, values)
+	s.mu.RUnlock()
+	return endMS, downsample(points), true
+}
+
+func rangeDuration(rangeName string) time.Duration {
+	switch rangeName {
+	case "1m":
+		return time.Minute
+	case "5m":
+		return 5 * time.Minute
+	case "15m":
+		return 15 * time.Minute
+	case "1h":
+		return time.Hour
+	case "24h":
+		return historyRetention
+	default:
+		return 0
+	}
+}
+
+// historyWindow requires the sampler read lock while projecting the shared ring.
+func historyWindow[T int64 | float64](s *Sampler, window time.Duration, minimumMS int64, values func(observation) (*T, *T)) (int64, []historyPoint[T]) {
 	endMS := s.now().UnixMilli()
-	startMS := endMS - window.Milliseconds()
+	startMS := max(minimumMS, endMS-window.Milliseconds())
 	first := sort.Search(s.count, func(i int) bool {
 		return s.history[(s.oldest+i)%historyCapacity].timestampMS >= startMS
 	})
@@ -354,9 +395,7 @@ func historyPoints[T int64 | float64](s *Sampler, rangeName string, values func(
 			points = append(points, historyPoint[T]{timestampMS: gapMS})
 		}
 	}
-	s.mu.RUnlock()
-
-	return endMS, downsample(points), true
+	return endMS, points
 }
 
 func downsample[T int64 | float64](points []historyPoint[T]) []historyPoint[T] {

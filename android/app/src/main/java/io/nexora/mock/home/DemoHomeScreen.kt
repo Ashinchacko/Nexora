@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import io.nexora.mock.CpuUiState
 import io.nexora.mock.MemoryUiState
+import io.nexora.mock.NetworkUiState
 import io.nexora.mock.R
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -33,13 +34,12 @@ import io.nexora.mock.raid.ui.bytes
 internal enum class HomeAction { Services, Processes, Apps, Logs, Terminal, Files, Power, Storage, Backup, Updates, FailedServices, Host }
 
 @Composable
-internal fun HomeScreen(state: DemoState, connection: PairedConnection, nicId: String, storageId: String,
+internal fun HomeScreen(state: DemoState, connection: PairedConnection, network: NetworkUiState, storageId: String,
                        onStorageId: (String) -> Unit, onResource: (MonitorResource) -> Unit,
                        onAction: (HomeAction) -> Unit, modifier: Modifier = Modifier, raid: RaidState?, inspectStorage: (String) -> Unit,
                        cpu: CpuUiState, memory: MemoryUiState) {
     val spaces = remember(state.drives, state.partitions, state.filesystems, raid) { raid?.let { dashboardSpaces(state, it) }.orEmpty() }
     val space = raid?.let { dashboardSelection(state, it, spaces, storageId) }
-    val nic = state.interfaces.find { it.id == nicId } ?: state.interfaces.firstOrNull()
     BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
         val single = maxWidth < 300.dp || LocalDensity.current.fontScale > 1.6f
         Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -53,7 +53,7 @@ internal fun HomeScreen(state: DemoState, connection: PairedConnection, nicId: S
                     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         pair.forEach { resource ->
                             val cell = Modifier.weight(1f).fillMaxHeight()
-                            if (resource != null) ResourceTile(state, cpu, memory, resource, nic?.id.orEmpty(), cell) { onResource(resource) }
+                            if (resource != null) ResourceTile(cpu, memory, resource, network, cell) { onResource(resource) }
                             else if (space != null) StorageTile(space, spaces, cell, onStorageId, { inspectStorage(space.id) })
                             else Tile(cell, { onAction(HomeAction.Storage) }) { MetricLabel("Storage"); Text("No volumes") }
                         }
@@ -153,9 +153,9 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
     }
 }
 
-@Composable private fun ResourceTile(state: DemoState, cpu: CpuUiState, memory: MemoryUiState, resource: MonitorResource, nicId: String, modifier: Modifier, onClick: () -> Unit) {
+@Composable private fun ResourceTile(cpu: CpuUiState, memory: MemoryUiState, resource: MonitorResource, network: NetworkUiState, modifier: Modifier, onClick: () -> Unit) {
     val range = MonitorRange.FifteenMinutes
-    val history = rememberMonitorHistory(state, cpu, memory, resource, range, nicId)
+    val history = rememberMonitorHistory(cpu, memory, network, resource, range)
     val lines = history.lines
     val bounds = remember(history) {
         history.maximum?.let { return@remember 0.0 to it }
@@ -164,12 +164,11 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
         val pad = ((hi - lo) * .12).coerceAtLeast(.02)
         (lo - pad).coerceAtLeast(0.0) to (hi + pad)
     }
-    val s = state.current
     val reading = cpu.current
     val updated = when {
         resource.usesCpu -> reading?.at
         resource.usesMemory -> memory.current?.at
-        else -> null
+        else -> network.at.takeIf { network.selected != null }
     }
     val (value, label) = when (resource) {
         MonitorResource.Cpu -> (reading?.usagePercent?.let(::percent) ?: cpu.missingLabel) to
@@ -179,14 +178,15 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
             memory.usageLabel(resource) to if (memory.current == null) "Used / capacity"
                 else "${memory.byteLabel(used)} / ${memory.byteLabel(memory.capacity(resource))}"
         }
-        MonitorResource.Network -> "↓ ${rate(s.network[nicId]?.readBytesPerSecond)}" to "↑ ${rate(s.network[nicId]?.writeBytesPerSecond)} · $nicId"
+        MonitorResource.Network -> "↓ ${network.downloadLabel}" to
+            ("↑ ${network.uploadLabel}" + (network.selected?.let { " · ${it.name}" } ?: ""))
         MonitorResource.Temperature -> (reading?.temperatureC?.let(::temperature) ?: cpu.missingLabel) to
             if (isCriticalTemperature(reading?.temperatureC)) "Critical temperature" else "CPU package"
     }
     Tile(modifier, onClick) {
         MetricLabel(if (updated != null) "${resource.title} · ${clockLabel.format(updated)}" else resource.title)
         val critical = resource == MonitorResource.Temperature && isCriticalTemperature(reading?.temperatureC)
-        MotionValue(value, animate = !critical && value != "Unavailable", enter = true) { reading ->
+        MotionValue(value, animate = !critical && !value.contains("Unavailable"), enter = true) { reading ->
             Text(
                 reading, style = if (resource == MonitorResource.Network) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
@@ -194,9 +194,9 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
             )
         }
         val chart = Modifier.fillMaxWidth().height(24.dp)
-        if (resource != MonitorResource.Network && lines.first().points.isEmpty()) Spacer(chart)
+        if (lines.first().points.isEmpty()) Spacer(chart)
         else TelemetryChart(lines, bounds.first, bounds.second, "${resource.title}, last 15 minutes. Current $value.",
-            chart, windowKey = if (resource == MonitorResource.Network) nicId else resource,
+            chart, windowKey = if (resource == MonitorResource.Network) network.selectionKey else resource,
             timeWindow = history.window)
         if (critical) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {

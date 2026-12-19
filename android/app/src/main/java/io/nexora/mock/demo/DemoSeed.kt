@@ -8,7 +8,7 @@ internal fun metric(at: Instant, seed: Long, origin: Instant): MetricSample {
     val wave = sin((tick + seed % 1000).toDouble() / 13)
     val gap = tick != 0L && Math.floorMod(tick, 97L) == 0L
     return MetricSample(at, null, null, null, null, emptyList(),
-        mapOf("enp3s0" to Rate(if (gap) null else (120000 + 40000 * wave).toLong(), if (gap) null else 32000), "wlp4s0" to Rate(0, 0), "docker0" to Rate(1800, 2400)),
+        emptyMap(),
         mapOf("nvme0n1" to Rate(if (gap) null else (600000 + wave * 200000).toLong(), if (gap) null else 128000), "sda" to Rate(24000, 8000), "sdb" to Rate(0, 0), "sdc" to Rate(null, null)))
 }
 
@@ -24,7 +24,7 @@ internal fun demoSeed(now: Instant, seed: Long): DemoState {
     val paths = listOf("/boot", "/", "/home", "/srv", "/backup", "/mnt/archive", "/run")
     return DemoState(now, Host(bootedAt = now.minusSeconds(3 * 86400)),
         (0..1440).map { metric(now.minusSeconds((1440L - it) * 60), seed, now) },
-        listOf(NetworkInterface("enp3s0", "enp3s0", "Ethernet", "192.0.2.10/24", 1000, true, 14 * GIB, 3 * GIB), NetworkInterface("wlp4s0", "wlp4s0", "Wi-Fi", null, null, false), NetworkInterface("docker0", "docker0", "Bridge", "198.51.100.1/24", 10000, true, GIB, GIB)), drives, partitions, fs,
+        emptyList(), drives, partitions, fs,
         paths.mapIndexed { i, path -> Mount(path, fs[i].id, partitions.getOrNull(i)?.let { "/dev/${it.id}" } ?: "tmpfs") }, services,
         services.mapIndexed { i, service -> JournalEntry(i.toLong(), now.minusSeconds(120L - i), service.id, if (service.status == ServiceStatus.Failed) "Error" else "Info", if (service.status == ServiceStatus.Failed) "Simulated backup destination unavailable" else "Demo ${service.status.name.lowercase()}") },
         services.filter { it.pid != null }.map { DemoProcess(it.pid!!, it.id.removeSuffix(".service"), it.user, it.cpuPercent, it.memoryBytes, it.id) } + DemoProcess(1900, "demo-worker", "nexora", 0.0, 0),

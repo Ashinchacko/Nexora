@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -64,6 +65,32 @@ func (a *api) routes() http.Handler {
 			return
 		}
 		reply(w, http.StatusOK, snapshot)
+	}))
+	mux.HandleFunc("GET /api/v1/metrics/network", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+		if r.URL.RawQuery != "" {
+			apiError(w, http.StatusBadRequest, "invalid_query")
+			return
+		}
+		snapshot := a.cpu.CurrentNetwork()
+		if snapshot.TimestampMS == 0 || time.Since(time.UnixMilli(snapshot.TimestampMS)) > 10*time.Second {
+			apiError(w, http.StatusServiceUnavailable, "network_unavailable")
+			return
+		}
+		reply(w, http.StatusOK, snapshot)
+	}))
+	mux.HandleFunc("GET /api/v1/metrics/network/history", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		index, parseErr := strconv.Atoi(q.Get("interface"))
+		if err != nil || len(q) != 2 || len(q["interface"]) != 1 || len(q["range"]) != 1 || parseErr != nil || index <= 0 || strconv.Itoa(index) != q.Get("interface") {
+			apiError(w, http.StatusBadRequest, "invalid_query")
+			return
+		}
+		history, ok := a.cpu.NetworkHistory(index, q.Get("range"))
+		if !ok {
+			apiError(w, http.StatusBadRequest, "invalid_interface_or_range")
+			return
+		}
+		reply(w, http.StatusOK, history)
 	}))
 	mux.HandleFunc("GET /api/v1/metrics/cpu/history", historyHandler(a, a.cpu.History))
 	mux.HandleFunc("GET /api/v1/metrics/memory/history", historyHandler(a, a.cpu.MemoryHistory))
