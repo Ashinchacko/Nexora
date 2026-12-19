@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship | Read-only disk RAID and IO monitoring (2026-12-19 20:34:46 UTC) | server/, android/app/src/ including descendants, docs/backend-api.md, README.md, android/README.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/storage-monitoring | Owner reassigned completion and master publication from Rinto to ship, owner notifying Rinto | 2026-12-19 20:34:46 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/ship published read-only storage and RAID monitoring on master 08e488b. Arch HTTPS, Go checks, Android assembly and 139 JVM tests passed. MD and SMART fixture-tested. No phone run. Storage reservations released.
 - 2026-12-19 Codex/ship published master 4675b78. Network rates verified on Arch, Go and 133 JVM tests passed. Reservations released.
 - 2026-12-19 Codex/ship published Home identity on master 2af88ed. Go checks, restart, 125 JVM tests and A015 Home verified. Released dashboard reservation.
 - 2026-12-19 Codex/ship memory team published master 88efb31 with RAM, swap and phone-local monitoring times. Go checks, Arch HTTPS, Android build, 124 JVM tests and A015 Home passed. Full-day history tested with fixtures. Reservations released.
