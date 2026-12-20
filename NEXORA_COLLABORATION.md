@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/raid0 | Post-install RAID 0 creation and deletion, started 2026-12-20 19:42 UTC | android/app/src/main/java/io/nexora/mock/raid/provision/StorageProvisioning.kt; android/app/src/main/java/io/nexora/mock/raid/ui/{LiveStorageProvision,RaidDeletionDialog,StorageViews}.kt; android/app/src/test/java/io/nexora/mock/raid/provision/StorageProvisioningTest.kt; deploy/storage-provision/{engine,mounting,decommission_inventory}.py; deploy/storage/stage.py (mkfs profile only); tests/storage-provision/{engine,images,mounting,decommission-images,decommission-inventory}-test.py; docs/storage-provisioning.md; NEXORA_CONTEXT.md (Storage handoff only) | `codex/raid-decommission` | Active | 2026-12-20 19:42 UTC |
 
 ## Handle conflicts
 
