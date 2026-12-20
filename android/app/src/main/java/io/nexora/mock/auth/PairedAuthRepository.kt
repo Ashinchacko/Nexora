@@ -267,13 +267,25 @@ internal class PairedAuthRepository(
             if (deviceId != null) append("&id=$deviceId")
             if (interfaceIndex != null) append("&interface=$interfaceIndex")
         }
+        return protectedRequest(sessionId, path)
+    }
+
+    suspend fun powerStatus(sessionId: String): JSONObject = protectedRequest(sessionId, "power/status")
+
+    suspend fun requestPower(sessionId: String, action: String, id: String): JSONObject {
+        require(action == "reboot" || action == "shutdown")
+        require(id.matches(Regex("[a-f0-9]{32}")))
+        return protectedRequest(sessionId, "power/$action", JSONObject().put("request_id", id))
+    }
+
+    private suspend fun protectedRequest(sessionId: String, path: String, payload: JSONObject? = null): JSONObject {
         val (epoch, paired, bearer) = mutex.withLock {
             val epoch = currentGeneration()
             check(hasCurrentAccess() && session?.id == sessionId)
             Triple(epoch, checkNotNull(connection.value), checkNotNull(token))
         }
         val response = try {
-            withContext(Dispatchers.IO) { api.request(paired, path, bearer) }
+            withContext(Dispatchers.IO) { api.request(paired, path, bearer, payload) }
         } catch (failure: ApiFailure) {
             if (failure.status == 401 || failure.status == 0) serialized {
                 if (currentGeneration() == epoch && session?.id == sessionId && token == bearer &&

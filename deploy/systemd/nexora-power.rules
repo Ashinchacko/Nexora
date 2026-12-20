@@ -1,0 +1,9 @@
+// Nexora can request two graceful operations via systemd-logind.
+polkit.addRule(function(action, subject) {
+    if (subject.user === "nexora" &&
+        subject.system_unit === "nexora.service" && subject.no_new_privileges === true &&
+        (action.id === "org.freedesktop.login1.reboot" ||
+         action.id === "org.freedesktop.login1.power-off")) {
+        return polkit.Result.YES;
+    }
+});

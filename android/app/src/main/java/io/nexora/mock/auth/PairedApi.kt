@@ -28,6 +28,7 @@ import javax.net.ssl.X509TrustManager
 
 internal class ApiFailure(
     val status: Int, message: String, val connectivityFailure: Boolean = false,
+    val code: String? = null,
 ) : IOException(message)
 
 internal interface PairedTransport {
@@ -94,7 +95,7 @@ internal class PairedApi(context: Context) : PairedTransport {
             connection.instanceFollowRedirects = false
             connection.useCaches = false
             connection.connectTimeout = 3_000
-            connection.readTimeout = 3_000
+            connection.readTimeout = if (path.startsWith("power/")) 5_000 else 3_000
             connection.setRequestProperty("Accept", if (path == "tls/ca") "application/x-pem-file" else "application/json")
             if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
             if (payload != null || path == "auth/logout") connection.requestMethod = "POST"
@@ -111,12 +112,28 @@ internal class PairedApi(context: Context) : PairedTransport {
                 }
             }
             val status = connection.responseCode
-            if (status != 200) throw ApiFailure(status, when (status) {
-                401 -> if (path == "auth/login") "The administrator username or password is incorrect."
-                    else "Your session has expired. Sign in again."
-                429 -> "Too many sign-in attempts. Wait a minute and try again."
-                else -> "The Nexora server returned an error (HTTP $status)."
-            })
+            if (status != 200 && !(status == 202 && (path == "power/reboot" || path == "power/shutdown"))) {
+                val code = if (path.startsWith("power/")) runCatching {
+                    connection.errorStream?.use { input ->
+                        val buffer = ByteArray(1025)
+                        var bytes = 0
+                        while (bytes < buffer.size) {
+                            val count = input.read(buffer, bytes, buffer.size - bytes)
+                            if (count < 0) break
+                            bytes += count
+                        }
+                        if (bytes < buffer.size) JSONObject(String(buffer, 0, bytes, Charsets.UTF_8)).optString("error")
+                        else null
+                    }
+                }.getOrNull() else null
+                val message = when (status) {
+                    401 -> if (path == "auth/login") "The administrator username or password is incorrect."
+                        else "Your session has expired. Sign in again."
+                    429 -> "Too many sign-in attempts. Wait a minute and try again."
+                    else -> "The Nexora server returned an error (HTTP $status)."
+                }
+                throw ApiFailure(status, message, code = code)
+            }
             val body = connection.inputStream.use { input ->
                 val output = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(1024)

@@ -100,3 +100,9 @@ Both reads require the existing administrator bearer over the paired HTTPS conne
 
 - The current response carries `timestamp_ms`, `utilization_percent`, `package_temperature_celsius`, `processor`, `load_average` and `threads`. Processor fields are `model`, `physical_cores`, `logical_threads`, `base_frequency_mhz` and `current_frequency_mhz`. The load keys `1m`, `5m` and `15m` describe task counts. Each thread has its Linux `id` and nullable `utilization_percent`. IDs need not be contiguous.
 - History accepts one `range` parameter with value `1m`, `5m`, `15m`, `1h` or `24h`. The response has `timestamp_ms` for the window end and a chronological `samples` array. Each sample has `timestamp_ms`, `utilization_percent` and `package_temperature_celsius`. Use the timestamps to position points and break lines at null values. No simulated backfill.
+
+## Power
+
+- `GET /api/v1/power/status` returns verified host metadata, `boot_id`, `can_reboot`, `can_shutdown`, an optional single-use `request_id`, and the latest operation state. Requires administrator authorization.
+- `POST /api/v1/power/reboot` and `POST /api/v1/power/shutdown` accept only a bounded JSON object with `request_id` from status. HTTP 202 acknowledges the operation. The outcome is not proven until a new boot is verified. A denied capability returns 403 and maintenance, invalid tickets or concurrent requests return 409.
+- The status operation states are accepted, dispatched and failed. The operation record is in memory and the backend records acceptance in its journal. No pending command survives a backend restart. [Power setup](power-management.md)

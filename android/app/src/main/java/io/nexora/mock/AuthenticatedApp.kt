@@ -30,6 +30,18 @@ import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.NexoraMotion
 import io.nexora.mock.design.NexoraTheme
 import io.nexora.mock.design.PrimaryButton
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import io.nexora.mock.auth.ApiFailure
+import io.nexora.mock.extras.PowerCommand
+import io.nexora.mock.extras.PowerStatus
+import io.nexora.mock.extras.powerMessage
+import io.nexora.mock.extras.verifiedPowerReturn
+import io.nexora.mock.notifications.data.ServerEventTemplates
+import io.nexora.mock.notifications.data.ServerEventType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import io.nexora.mock.notifications.data.PersistentNotificationsRepository
 import io.nexora.mock.monitoring.stampLabel
 import io.nexora.mock.settings.Appearance
@@ -78,6 +90,108 @@ internal fun AuthenticatedApp(
         savedSessionId = permitted
     }
 
+    val pairedKey = paired?.pairing?.let { "${it.address}#${it.fingerprint}" }
+    // Persist the submitted request identity through configuration changes. The
+    // authentication repository continues to own the pairing and session.
+    var power by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
+    var powerResult by rememberSaveable { mutableStateOf<String?>(null) }
+    var requestInFlight by remember { mutableStateOf(false) }
+    var observedOffline by rememberSaveable { mutableStateOf(false) }
+    val pending = power?.takeIf { it[0] == pairedKey }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val powerTitle = when {
+        pending == null -> null
+        pending[1] == "shutdown" && access is AuthState.ConnectionLost -> "Server offline"
+        pending[1] == "shutdown" -> "Shutting down server"
+        else -> "Restarting server"
+    }
+
+    fun powerEvent(id: String, type: ServerEventType, message: String) {
+        val profile = dashboardState.profile ?: return
+        notifications.accept(ServerEventTemplates.create(
+            "power:$id:${type.name}", profile.id, identity?.hostname ?: identity?.name ?: "Nexora server",
+            type, System.currentTimeMillis(), detail = message,
+        ))
+    }
+
+    fun requestPower(command: PowerCommand, verified: PowerStatus) {
+        val session = signedIn ?: return
+        val key = pairedKey ?: return
+        if (pending != null || requestInFlight || !verified.permits(command)) return
+        requestInFlight = true
+        observedOffline = false
+        powerResult = null
+        val cached = dashboard.metrics.cachedReadings(session.session.id).joinToString("\n") {
+            "${it.label} · ${it.value} · ${stampLabel.format(it.at)}"
+        }
+        power = arrayListOf(key, command.wire, verified.ticket, verified.boot, cached, System.currentTimeMillis().toString())
+        scope.launch {
+            try {
+                val reply = auth.requestPower(session.session.id, command.wire, verified.ticket)
+                check(reply.optString("id") == verified.ticket && reply.optString("state") == "accepted")
+                val type = if (command == PowerCommand.Restart) ServerEventType.SERVER_RESTART_REQUESTED else ServerEventType.SERVER_SHUTDOWN_REQUESTED
+                powerEvent(verified.ticket, type, "Nexora accepted the graceful power request.")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val failure = error as? ApiFailure
+                // A lost response is ambiguous. Never send the power request again.
+                if (failure != null && failure.status != 0) {
+                    power = null
+                    powerResult = powerMessage(failure.code)
+                    powerEvent(verified.ticket, ServerEventType.SERVER_POWER_FAILED, requireNotNull(powerResult))
+                } else {
+                    powerResult = "Acknowledgement unavailable. Nexora is checking the server."
+                }
+            } finally {
+                requestInFlight = false
+            }
+        }
+    }
+
+    LaunchedEffect(pending?.get(2), requestInFlight, lifecycle) {
+        val operation = pending ?: return@LaunchedEffect
+        if (requestInFlight) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var backoff = 2_000L
+            while (power?.get(2) == operation[2]) {
+                delay(backoff)
+                if (auth.state.value is AuthState.ConnectionLost) observedOffline = true
+                val state = auth.refresh()
+                if (state is AuthState.ConnectionLost) observedOffline = true
+                if (state is AuthState.Unpaired) {
+                    power = null
+                    break
+                }
+                if (state is AuthState.SignedIn && auth.hasCurrentAccess()) {
+                    val current = try {
+                        PowerStatus.decode(auth.powerStatus(state.session.id))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (current != null) {
+                        if (verifiedPowerReturn(operation[1], operation[3], current.boot, observedOffline)) {
+                            powerResult = if (operation[1] == "reboot") "Server restarted and is back online." else "Server is back online."
+                            powerEvent(operation[2], ServerEventType.SERVER_ONLINE, requireNotNull(powerResult))
+                            power = null
+                        } else if (current.operationId == operation[2] && current.state == "failed") {
+                            powerResult = powerMessage(current.reason)
+                            powerEvent(operation[2], ServerEventType.SERVER_POWER_FAILED, requireNotNull(powerResult))
+                            power = null
+                        } else if (System.currentTimeMillis() - operation[5].toLong() > 180_000) {
+                            powerResult = "The server is online, but the power operation could not be confirmed."
+                            powerEvent(operation[2], ServerEventType.SERVER_POWER_FAILED, requireNotNull(powerResult))
+                            power = null
+                        }
+                    }
+                }
+                backoff = (backoff * 2).coerceAtMost(30_000)
+            }
+        }
+    }
+
     fun reconnect() {
         if (busy) return
         auth.beginChecking()
@@ -85,6 +199,8 @@ internal fun AuthenticatedApp(
     }
 
     fun changeServer() {
+        power = null
+        powerResult = null
         signInError = null
         changingServer = true
         auth.beginChecking()
@@ -163,6 +279,10 @@ internal fun AuthenticatedApp(
                                     onSignOut = { endSession(signedIn.session.id) },
                                     onChangeServer = ::changeServer,
                                     onForgetServer = { confirmForget = true },
+                                    powerPending = pending != null,
+                                    powerMessage = powerTitle ?: powerResult,
+                                    loadPower = { PowerStatus.decode(auth.powerStatus(signedIn.session.id)) },
+                                    requestPower = ::requestPower,
                                     incomingLink = link.takeUnless { startup },
                                     onLinkHandled = onLinkHandled,
                                 )
@@ -192,7 +312,16 @@ internal fun AuthenticatedApp(
                         )
                         access is AuthState.SignedOut -> signIn(true)
                         else -> ConnectionRecovery(
-                            reason = (access as? AuthState.ConnectionLost)?.reason,
+                            reason = if (pending != null) {
+                                when {
+                                    pending[1] == "shutdown" -> "The backend is unreachable. Power-off cannot be verified remotely."
+                                    System.currentTimeMillis() - pending[5].toLong() > 180_000 ->
+                                        "The server has not returned. Retry or check its console."
+                                    else -> "Waiting to verify a new server boot over NetBird."
+                                }
+                            } else (access as? AuthState.ConnectionLost)?.reason,
+                            title = powerTitle,
+                            cached = pending?.get(4)?.takeIf { it.isNotBlank() },
                             lastReadings = recoverySession?.takeIf { it == auth.cachedSessionId() }
                                 ?.let(dashboard.metrics::cachedReadings).orEmpty(),
                             onRetry = ::reconnect,
@@ -245,7 +374,7 @@ internal fun AuthenticatedApp(
 
 @Composable
 private fun ConnectionRecovery(
-    reason: String?, lastReadings: List<OfflineReading>,
+    reason: String?, title: String?, cached: String?, lastReadings: List<OfflineReading>,
     onRetry: () -> Unit, onChangeServer: () -> Unit, onForget: () -> Unit,
 ) {
     Box(Modifier.fillMaxSize()) {
@@ -254,8 +383,9 @@ private fun ConnectionRecovery(
             .verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             NexoraWordmark(Modifier.size(132.dp, 32.dp))
-            Text(if (reason == null) "Verifying saved connection" else "Connection lost",
+            Text(title ?: if (reason == null) "Verifying saved connection" else "Connection lost",
                 style = MaterialTheme.typography.headlineSmall)
+            if (cached != null && lastReadings.isEmpty()) Text("Last readings · Stale\n$cached", color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (reason != null) {
                 Text(reason, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 for (reading in lastReadings) {

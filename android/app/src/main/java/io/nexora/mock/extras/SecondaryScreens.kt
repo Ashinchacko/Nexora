@@ -257,21 +257,3 @@ private fun applicable(container: DemoContainer): List<ContainerAction> = when (
         selected?.let { file -> item { InfoCard(file.path) { Text("Modified ${file.modifiedAt}", style = MaterialTheme.typography.labelSmall); SelectionContainer { Text(file.preview ?: "Binary metadata only · ${bytes(file.sizeBytes)}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }; MotionTextButton(onClick = { selected = null }) { Text("Close preview") } } } }
     }
 }
-
-@Composable fun DemoPowerSheet(repository: DemoRepository, onDismiss: () -> Unit, modifier: Modifier = Modifier) {
-    val state by repository.state.collectAsStateWithLifecycle()
-    var pending by remember { mutableStateOf<PowerAction?>(null) }
-    var message by rememberSaveable { mutableStateOf("") }
-    NexoraBottomSheet(onDismissRequest = onDismiss, modifier = modifier) {
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Header("Demo power", "${state.host.name} · ${state.powerState} · simulation only")
-            Text("These actions change only shared in-memory demo state. They cannot affect this device or any server.", style = MaterialTheme.typography.bodySmall)
-            Notice(message)
-            val actions = if (state.powerState == "Off") listOf(PowerAction.Wake) else listOf(PowerAction.Reboot, PowerAction.Shutdown)
-            actions.forEach { action -> MotionOutlinedButton(onClick = { pending = action }, modifier = Modifier.fillMaxWidth()) { Text("Simulate ${action.name.lowercase()}") } }
-            MotionTextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("Close") }
-            Spacer(Modifier.height(16.dp))
-        }
-    }
-    pending?.let { action -> Confirm("Simulate ${action.name.lowercase()}?", "Demo services and processes will transition together.", { pending = null }) { message = repository.power(action, confirmed = true).message; pending = null } }
-}
