@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/standalone-remove | Standalone Btrfs storage removal, started 2026-12-20 20:29 UTC | deploy/storage-provision/{engine,decommission,decommission_inventory}.py; tests/storage-provision/{decommission,decommission-inventory,engine}-test.py; android/app/src/main/java/io/nexora/mock/raid/{provision/StorageProvisioning.kt,ui/StorageViews.kt,ui/RaidDeletionDialog.kt,ui/LiveStorageProvision.kt}; android/app/src/test/java/io/nexora/mock/raid/provision/StorageProvisioningTest.kt; docs/storage-provisioning.md (standalone removal); NEXORA_CONTEXT.md (Storage handoff only) | codex/raid-decommission | Active | 2026-12-20 20:29 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 20:35 UTC Codex/standalone-remove published c2cfc0869cb55d6d540cc6b2870860a9a46da9b1 on codex/raid-decommission. Standalone Btrfs removal retires the mount and matching fstab entries and preserves filesystem signatures. 55 storage fixtures, 217 Android JVM tests and debug assembly passed. The updated helper produced an unblocked Temp_Storage review and the A015 displayed its confirmation dialog. No production removal or wipe was submitted. Reservation released.
 - 2026-12-20 20:33 UTC Codex/ship-files-lockout confirmed a temporary Linux PAM account lock after three failed authentication checks. The operator confirmed Files worked again after the lockout window on the deployed f5cabe3 build. No code, server authentication policy or credentials changed. Reservation released.
 - 2026-12-20 20:30 UTC Codex/ship-files-sudo-rejection published f5cabe3ecd4da713e864ddffc88bccd13b7a074a on codex/admin-files-system-backup. Both reported Root delete IDs were absent on the server and matched incorrect-password sudo logs. The Files UI now displays a confirmed rejection directly, preserves ambiguous receipts and keeps accepted deletes in the folder view. Android debug build, 236 JVM tests and A015 installation and launch passed. Live successful deletion was not verified. Reservation released.
 - 2026-12-20 20:22 UTC Codex/raid-wipe-adb verified A015 installation and launch of the final Wipe drive APK after reconnect. Paired walkthrough awaits Android device credentials. Handoff published at 21a7c6df04f0d3bd9f2bdaee788dcd3304e54f41 on codex/raid-decommission. Reservation released.
