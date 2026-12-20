@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | Post-install Btrfs provisioning (2026-12-20 14:48:38 UTC) | deploy/storage-provision/ and tests/storage-provision/ descendants, deploy/storage/stage.py (shared profile validation only), deploy/storage/pool.py (profile and configurable mount only, excluding access additions), android/app/src/{main,test}/java/io/nexora/mock/raid/{ui,provision}/ descendants, android/app/src/main/java/io/nexora/mock/{NexoraApp.kt,AuthenticatedApp.kt} (Storage-only hunks), docs/storage-provisioning.md, android/ARCH_STORAGE.md, NEXORA_CONTEXT.md (Storage provisioning section only), NEXORA_COLLABORATION.md | codex/storage-provisioning | In progress | 2026-12-20 14:48:38 UTC |
 | Codex/ship-files-recovery | Files transfer recovery and storage access (2026-12-20 14:38 UTC) | deploy/files-sftp/ and tests/files-sftp/ descendants, deploy/storage/ access-only additions, install.sh (storage and SSH-account handoff only), Android files/live/ and files/ui/ descendants, ssh/SftpConnection.kt, MainActivity.kt, AuthenticatedApp.kt and NexoraApp.kt (Files-only hunks), AndroidManifest.xml (transfer service), Android Files tests, docs/file-management.md, NEXORA_CONTEXT.md (Files section only) | codex/files-transfer-recovery | In progress | 2026-12-20 14:38 UTC |
 
 ## Handle conflicts
