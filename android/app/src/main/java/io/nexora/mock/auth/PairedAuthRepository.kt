@@ -261,6 +261,16 @@ internal class PairedAuthRepository(
         protectedRequest(sessionId, path)
     }
 
+    suspend fun powerStatus(sessionId: String): JSONObject = serialized {
+        protectedRequest(sessionId, "power/status")
+    }
+
+    suspend fun requestPower(sessionId: String, action: String, id: String): JSONObject = serialized {
+        require(action == "reboot" || action == "shutdown")
+        require(id.matches(Regex("[a-f0-9]{32}")))
+        protectedRequest(sessionId, "power/$action", JSONObject().put("request_id", id))
+    }
+
     suspend fun processInventory(sessionId: String): JSONObject = serialized {
         protectedRequest(sessionId, "processes")
     }

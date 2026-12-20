@@ -116,3 +116,9 @@ Both reads require the existing administrator bearer over the paired HTTPS conne
 `GET /api/v1/processes` requires an administrator bearer token. It returns `timestamp_ms`, `total` and a `processes` array with `name`, `pid`, `start_ticks`, `owner`, nullable `cpu_percent` and nullable `rss_bytes`. The kernel comm name is used without command arguments. The effective UID maps to a local account name where available and otherwise to its numeric string. Blank owner and null metrics indicate unavailable data.
 
 CPU uses the change in user plus system ticks divided by elapsed monotonic time and the kernel's procfs tick frequency. One saturated logical CPU is 100%. New, replaced or reset processes and gaps over 30 seconds have no CPU reading. Resident bytes come from VmRSS. Sleeping processes are included. Disappeared or unreadable stat entries are skipped. Samples are shared for 2.5 seconds between requests and are collected on demand only. The Android client bounds the response to 4 MiB.
+
+## Power
+
+- `GET /api/v1/power/status` returns verified host metadata, `boot_id`, `can_reboot`, `can_shutdown`, an optional single-use `request_id`, and the latest operation state. Requires administrator authorization.
+- `POST /api/v1/power/reboot` and `POST /api/v1/power/shutdown` accept only a bounded JSON object with `request_id` from status. HTTP 202 acknowledges the operation. The outcome is not proven until a new boot is verified. A denied capability returns 403 and maintenance, invalid tickets or concurrent requests return 409.
+- The status operation states are accepted, dispatched and failed. The operation record is in memory and the backend records acceptance in its journal. No pending command survives a backend restart. [Power setup](power-management.md)

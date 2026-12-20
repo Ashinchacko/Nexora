@@ -132,6 +132,10 @@ internal fun NexoraApp(
     onSignOut: () -> Unit,
     onChangeServer: () -> Unit,
     onForgetServer: () -> Unit,
+    powerPending: Boolean,
+    powerMessage: String?,
+    loadPower: suspend () -> PowerStatus,
+    requestPower: (PowerCommand, PowerStatus) -> Unit,
     incomingLink: NexoraLink?,
     onLinkHandled: (NexoraLink) -> Unit,
 ) {
@@ -493,6 +497,10 @@ internal fun NexoraApp(
                     Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
                 }
             }
+            if (powerPending && powerMessage != null) Text(
+                powerMessage, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
+            )
             if (!cpuDetail && !memoryDetail && !networkDetail && !storageRoute && !servicesRoute && !processesRoute && route != "Files") Text(
                 if (route == "Home" || route == "Hardware") "Live resources · Management in preview" else "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
@@ -859,6 +867,7 @@ internal fun NexoraApp(
             MotionTextButton(onClick = { hostSheet = false; open("Hardware") }) { Text("Inspect host hardware") }
         }
     }
-    if (powerSheet) DemoPowerSheet(model.demo, { powerSheet = false })
+    if (powerSheet) LivePowerSheet(connection.server?.hostname ?: connection.server?.name ?: connection.pairing.address,
+        powerPending, powerMessage, loadPower, requestPower, { powerSheet = false })
 }
 }

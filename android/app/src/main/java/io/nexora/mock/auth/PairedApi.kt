@@ -79,7 +79,7 @@ internal class PairedApi(context: Context) : PairedTransport {
             val filesRequest = path.startsWith("files/")
             connection.readTimeout = when {
                 path.startsWith("services/") -> 8_000
-                path == "services" || filesRequest -> 5_000
+                path == "services" || filesRequest || path.startsWith("power/") -> 5_000
                 else -> 3_000
             }
             connection.setRequestProperty("Accept", if (path == "tls/ca") "application/x-pem-file" else "application/json")
@@ -99,8 +99,8 @@ internal class PairedApi(context: Context) : PairedTransport {
                 }
             }
             val status = connection.responseCode
-            if (status != 200) {
-                val code = if (filesRequest) runCatching {
+            if (status != 200 && !(status == 202 && path in setOf("power/reboot", "power/shutdown"))) {
+                val code = if (filesRequest || path.startsWith("power/")) runCatching {
                     connection.errorStream?.use { input ->
                         JSONObject(readBounded(input, 1024).toString(Charsets.UTF_8)).optString("error")
                     }

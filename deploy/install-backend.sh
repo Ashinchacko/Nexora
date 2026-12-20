@@ -30,6 +30,7 @@ chmod 0711 "$stage"
 declare -a targets=() backups=()
 changed=no
 enabled_by_us=no
+netbird_enabled_by_us=no
 previously_active=no
 existing_firewall=no
 firewall_applied=no
@@ -42,6 +43,7 @@ finish() {
         printf 'Deployment failed. Restoring the previous service and files.\n' >&2
         systemctl stop nexora.service nexora-firewall.service
         if [[ $enabled_by_us == yes ]]; then systemctl disable nexora.service; fi
+        if [[ $netbird_enabled_by_us == yes ]]; then systemctl disable "$netbird_unit"; fi
         for ((index = ${#targets[@]} - 1; index >= 0; index--)); do
             target=${targets[index]}
             backup=${backups[index]}
@@ -203,6 +205,12 @@ publish "$stage/nexora-firewall.service" "$units/nexora-firewall.service" 0644
 publish "$stage/netbird.conf" "$units/nexora.service.d/10-netbird.conf" 0644
 publish "$stage/nexora.service" "$units/nexora.service" 0644
 
+if [[ -f $bundle/nexora-power.rules ]]; then
+    [[ -d /etc/polkit-1/rules.d && ! -L /etc/polkit-1/rules.d ]] ||
+        fail 'The polkit rules directory is unavailable.'
+    publish "$bundle/nexora-power.rules" /etc/polkit-1/rules.d/50-nexora-power.rules 0644
+fi
+
 systemctl daemon-reload
 systemctl stop nexora.service
 systemctl restart nexora-firewall.service
@@ -226,4 +234,15 @@ if ! systemctl is-enabled --quiet nexora.service; then
     systemctl enable nexora.service
 fi
 systemctl is-enabled --quiet nexora.service
+# A native NetBird unit can be static or independently enabled at boot.
+netbird_startup=$(systemctl is-enabled "$netbird_unit" 2>/dev/null) || true
+case "$netbird_startup" in
+    disabled|enabled-runtime)
+        netbird_enabled_by_us=yes
+        systemctl enable "$netbird_unit"
+        [[ $(systemctl is-enabled "$netbird_unit") == enabled ]] || fail 'Could not enable NetBird at boot.'
+        ;;
+    enabled|static|indirect|linked) ;;
+    *) fail "Could not verify NetBird boot startup ($netbird_startup)." ;;
+esac
 printf 'Nexora service: active and enabled\nHTTPS certificate: verified\nAdministrator: %s\n' "$admin_state"

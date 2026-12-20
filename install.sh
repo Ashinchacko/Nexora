@@ -852,6 +852,11 @@ deploy_backend() {
     fi
     cp "$source_dir/deploy/systemd/"nexora{,-firewall}.service "$bundle/" || return 1
 
+    if confirm 'Allow paired administrators to request graceful restart and shutdown?'; then
+        ensure_arch_packages pkcheck polkit busctl systemd || return 1
+        cp "$source_dir/deploy/systemd/nexora-power.rules" "$bundle/" || return 1
+    fi
+
     rules=$(as_root nft -j list ruleset) || { error 'Could not inspect the existing nftables firewall.'; return 1; }
     if command -v iptables-save >/dev/null; then
         as_root iptables-save > "$work_dir/iptables-before" ||
