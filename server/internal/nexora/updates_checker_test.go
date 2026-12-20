@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,6 +27,12 @@ func TestIsolatedUpdateChecker(t *testing.T) {
 		now:      func() time.Time { return time.Unix(clock.Load(), 0) },
 		news:     func(context.Context, time.Time) archUpdateNews { return unavailableArchNews() },
 		run: func(_ context.Context, _ []string, path string, _ ...string) ([]byte, []byte, int) {
+			if path == "/usr/bin/pacman-conf" {
+				return []byte("[options]\n"), nil, 0
+			}
+			if path == "/usr/bin/fakeroot" {
+				return nil, nil, 0
+			}
 			if path == "/usr/bin/checkupdates" {
 				if calls.Add(1) == 1 {
 					return nil, nil, 2
@@ -109,5 +116,58 @@ func TestCheckerRejectsInvalidSnapshot(t *testing.T) {
 		if err == nil {
 			t.Fatal("accepted invalid cache")
 		}
+	}
+}
+
+func TestCheckerPrivatePacmanConfig(t *testing.T) {
+	dir := t.TempDir()
+	var config string
+	const original = "[options]\nDBPath = /var/lib/pacman/\nDownloadUser = alpm\nSigLevel = Required\n[core]\nServer = https://mirror.invalid/core\n"
+	run := func(_ context.Context, _ []string, path string, args ...string) ([]byte, []byte, int) {
+		if path == "/usr/bin/pacman-conf" {
+			return []byte(original), nil, 0
+		}
+		if path != "/usr/bin/fakeroot" || len(args) != 10 || args[1] != "/usr/bin/pacman" || args[2] != "-Sy" || args[3] != "--config" || args[6] != "--dbpath" || args[7] != dir {
+			t.Fatalf("unsafe sync command %s %v", path, args)
+		}
+		config = args[4]
+		data, err := os.ReadFile(config)
+		if err != nil || string(data) != strings.Replace(original, "DownloadUser = alpm\n", "", 1) {
+			t.Fatal("configuration mismatch")
+		}
+		return nil, nil, 0
+	}
+	if err := syncArchDatabases(t.Context(), dir, run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(config); !os.IsNotExist(err) {
+		t.Fatal("temporary config not removed")
+	}
+	if target, err := os.Readlink(filepath.Join(dir, "local")); err != nil || target != "/var/lib/pacman/local" {
+		t.Fatal(target, err)
+	}
+	if err := syncArchDatabases(t.Context(), dir, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncArchDatabases(t.Context(), "/var/lib/pacman", run); err == nil {
+		t.Fatal("accepted host database")
+	}
+}
+
+func TestCheckerSyncFailureNeverReportsCurrent(t *testing.T) {
+	m := archUpdateMonitor{stateDir: t.TempDir(), run: func(_ context.Context, _ []string, path string, _ ...string) ([]byte, []byte, int) {
+		switch path {
+		case "/usr/bin/pacman-conf":
+			return []byte("[options]\nDownloadUser = alpm\n"), nil, 0
+		case "/usr/bin/fakeroot":
+			return nil, []byte("failed to chown temporary download directory"), 1
+		default:
+			t.Fatalf("unexpected command after failed sync: %s", path)
+			return nil, nil, 1
+		}
+	}}
+	_, status, reason := m.packages(t.Context())
+	if status != "repository_unavailable" || reason != "repository_check_failed" {
+		t.Fatal(status, reason)
 	}
 }
