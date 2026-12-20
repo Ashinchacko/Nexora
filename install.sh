@@ -919,10 +919,11 @@ configure_ssh_terminal() {
         "$source_dir/deploy/ssh/nexora-setup" /usr/local/bin/nexora-setup || return 1
     printf '\n========================================\n      NEXORA SSH TERMINAL SETUP\n========================================\n\n'
     printf '%s\n' 'Nexora includes a secure SSH terminal for managing your Arch Linux server.' \
+        'Nexora Files uses the OpenSSH SFTP subsystem with the same device key.' \
         'SSH authentication uses device-generated public and private keys.' \
         'Password authentication is not required.'
-    if ! confirm 'Would you like to configure SSH terminal access now?'; then
-        printf '%s\n' 'SSH setup skipped. Configure OpenSSH and use sudo nexora-setup ssh-add-key later.'
+    if ! confirm 'Would you like to configure SSH terminal and SFTP access now?'; then
+        printf '%s\n' 'SSH setup skipped. Configure OpenSSH and SFTP and use sudo nexora-setup ssh-add-key later.'
         return 0
     fi
     if ! command -v sshd >/dev/null; then ssh_options+=(--fresh-openssh); fi

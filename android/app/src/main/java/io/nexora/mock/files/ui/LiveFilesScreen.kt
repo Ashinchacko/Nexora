@@ -7,6 +7,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -39,7 +40,7 @@ private enum class LocationPicker { Browse, CreateFolder }
 /** The paired route mounts only inside the verified server's existing navigation scope. */
 @Composable
 internal fun FilesScreen(
-    client: LiveFilesClient,
+    client: FilesDataSource,
     history: LiveFilesHistory,
     serverName: String,
     modifier: Modifier = Modifier
@@ -53,9 +54,9 @@ internal fun FilesScreen(
     val haptic = rememberNexoraHaptics()
 
     var stack by rememberSaveable(stateSaver = navigationSaver) { mutableStateOf(emptyList<FileTarget>()) }
-    var overviewStack by rememberSaveable { mutableStateOf(arrayListOf<FilesOverview>()) }
     val target = stack.lastOrNull()
-    val overview = overviewStack.lastOrNull()
+    val directoryStates = rememberSaveableStateHolder()
+    var stateKeys by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     var direction by remember { mutableIntStateOf(1) }
     var pendingRecent by remember { mutableStateOf<FileTarget?>(null) }
     var order by rememberSaveable { mutableStateOf(FileOrder.Name) }
@@ -72,8 +73,8 @@ internal fun FilesScreen(
     var changeError by remember(change) { mutableStateOf<String?>(null) }
     var revision by remember { mutableIntStateOf(0) }
 
-    var catalog by remember(client, foreground) { mutableStateOf<LiveCatalog?>(null) }
-    var catalogIssue by remember(client, foreground) { mutableStateOf<LiveFilesFailure?>(null) }
+    var catalog by remember(client) { mutableStateOf(client.cachedLocations()) }
+    var catalogIssue by remember(client) { mutableStateOf<LiveFilesFailure?>(null) }
     var catalogRevision by remember { mutableIntStateOf(0) }
 
     fun notice(message: String) {
@@ -85,7 +86,6 @@ internal fun FilesScreen(
 
     fun disconnected(failure: LiveFilesFailure) {
         if (failure.code == "disconnected") {
-            catalog = null
             catalogIssue = failure
         }
     }
@@ -105,13 +105,6 @@ internal fun FilesScreen(
         pendingRecent = null
         pendingCreate = null
         if (target != null) stack = stack.dropLast(1)
-        else overviewStack = ArrayList(overviewStack.dropLast(1))
-    }
-
-    fun openOverview(next: FilesOverview) {
-        if (next == overview) return
-        direction = 1
-        overviewStack = ArrayList(overviewStack + next)
     }
 
     fun home() {
@@ -119,7 +112,6 @@ internal fun FilesScreen(
         pendingRecent = null
         pendingCreate = null
         stack = emptyList()
-        overviewStack = arrayListOf()
     }
 
     fun saveHistory(operation: suspend () -> Unit) {
@@ -137,7 +129,7 @@ internal fun FilesScreen(
         revision++
     }
 
-    val canGoBack = target != null || overview != null
+    val canGoBack = target != null
     BackHandler(enabled = canGoBack) { back() }
 
     LaunchedEffect(client, foreground, catalogRevision) {
@@ -150,8 +142,8 @@ internal fun FilesScreen(
                 catalogIssue = null
             } catch (failure: LiveFilesFailure) {
                 currentCoroutineContext().ensureActive()
-                catalog = null
                 catalogIssue = failure
+                if (failure.code in setOf("host_key", "key_missing", "key_rejected", "sftp_unavailable")) return@LaunchedEffect
             }
             delay(LOCATION_POLL_MS)
         }
@@ -159,9 +151,12 @@ internal fun FilesScreen(
 
     val locations = catalog?.locations.orEmpty()
     val location = locations.firstOrNull { it.id == target?.locationId }
-    val canList = foreground && location != null
-    var page by remember(client, target, order, descending, hidden, revision, canList) {
-        mutableStateOf<LivePage?>(null)
+    val canList = foreground && location != null && catalogIssue == null
+    var page by remember(client, target, order, descending, hidden) {
+        mutableStateOf(target?.let { client.cached(it, order, descending, hidden) })
+    }
+    var freshPage by remember(client, target, order, descending, hidden, revision, canList) {
+        mutableStateOf(false)
     }
     var browseIssue by remember(client, target, order, descending, hidden, revision, canList) {
         mutableStateOf<LiveFilesFailure?>(null)
@@ -182,6 +177,8 @@ internal fun FilesScreen(
             page = if (cursor == null) result else result.copy(
                 entries = (page?.entries.orEmpty() + result.entries).distinctBy { it.path }
             )
+            browseIssue = null
+            freshPage = true
             pagingIssue = null
             if (pendingRecent == target && cursor == null) {
                 pendingRecent = null
@@ -191,7 +188,10 @@ internal fun FilesScreen(
         } catch (failure: LiveFilesFailure) {
             currentCoroutineContext().ensureActive()
             disconnected(failure)
-            if (cursor == null) browseIssue = failure else pagingIssue = failure
+            if (cursor == null) {
+                browseIssue = failure
+                freshPage = false
+            } else pagingIssue = failure
         }
     }
 
@@ -199,13 +199,20 @@ internal fun FilesScreen(
     val currentBrowseIssue = browseIssue
     val currentPage = page
     val currentEntries = currentPage?.entries.orEmpty()
-    val writable = canList && !location.readOnly && currentPage?.writable == true
+    val writable = canList && freshPage && currentCatalogIssue == null && location?.readOnly == false && currentPage?.writable == true
     val favoriteTargets = localHistory.favorites.mapTo(mutableSetOf()) { it.target }
     val selectedInfo = info
     val writableLocations = locations.filterNot { it.readOnly }
+    val directoryKey = target?.let { "${it.locationId}:${it.path}" } ?: "files-home"
+    LaunchedEffect(directoryKey) {
+        val keys = (stateKeys - directoryKey) + directoryKey
+        val retained = keys.takeLast(48)
+        (keys - retained.toSet()).forEach(directoryStates::removeState)
+        stateKeys = ArrayList(retained)
+    }
 
     LaunchedEffect(pendingCreate, target, currentPage, writable) {
-        if (target != null && pendingCreate == target && currentPage != null) {
+        if (target != null && pendingCreate == target && freshPage && currentPage != null) {
             pendingCreate = null
             if (writable) change = NameChange(target)
             else notice("This folder is read-only.")
@@ -220,7 +227,7 @@ internal fun FilesScreen(
             ) {
                 if (canGoBack) Tool(Mark.Back, "Back in Files", ::back)
                 Text(
-                    if (target == null) overview?.title ?: "Files" else "Files",
+                    "Files",
                     Modifier.weight(1f).semantics { heading() },
                     style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold
                 )
@@ -249,79 +256,96 @@ internal fun FilesScreen(
                 }
             }
 
-            MotionDestination(target ?: overview, direction, modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (target == null && overview != null) {
-                    StorageOverview(overview, catalog, catalogIssue, ::refresh, { openOverview(FilesOverview.Home) }, ::open)
-                } else if (target == null) {
-                    LiveFilesHome(
-                        server = serverName,
-                        catalog = catalog,
-                        issue = catalogIssue,
-                        favorites = localHistory.favorites,
-                        recents = localHistory.recent,
-                        onRetry = ::refresh,
-                        onOverview = ::openOverview,
-                        open = ::open,
-                        showInfo = { info = it },
-                        toggleFavorite = { bookmark -> saveHistory { history.toggle(bookmark) } },
-                        clearRecent = { saveHistory { history.clearRecent() } }
-                    )
-                } else {
-                    Column(Modifier.fillMaxSize()) {
-                        LiveLocationSelector(location, enabled = locations.isNotEmpty(), onClick = { locationPicker = LocationPicker.Browse })
-                        Crumbs(
-                            path = "/" + target.path,
-                            go = { if (canList) open(target.copy(path = it.removePrefix("/"))) },
-                            home = ::home,
-                            favorite = target in favoriteTargets,
-                            star = {
-                                val bookmark = LiveBookmark(target, location?.nameFor(target).orEmpty(), true)
-                                saveHistory { history.toggle(bookmark) }
-                            },
-                            canNavigate = canList,
-                            canFavorite = currentPage != null
+            MotionDestination(target, direction, modifier = Modifier.weight(1f).fillMaxWidth()) {
+                directoryStates.SaveableStateProvider(directoryKey) {
+                    if (target == null) {
+                        LiveFilesHome(
+                            server = serverName,
+                            catalog = catalog,
+                            issue = catalogIssue,
+                            favorites = localHistory.favorites,
+                            recents = localHistory.recent,
+                            onRetry = ::refresh,
+                            open = ::open,
+                            showInfo = { info = it },
+                            toggleFavorite = { bookmark -> saveHistory { history.toggle(bookmark) } },
+                            clearRecent = { saveHistory { history.clearRecent() } }
                         )
+                    } else {
+                        Column(Modifier.fillMaxSize()) {
+                            LiveLocationSelector(location, enabled = locations.isNotEmpty(), onClick = { locationPicker = LocationPicker.Browse })
+                            Crumbs(
+                                path = location?.absolutePath(target) ?: "/" + target.path,
+                                go = { path ->
+                                    val base = location?.mountPath?.trimEnd('/') ?: return@Crumbs
+                                    if (canList && (base.isEmpty() || path == base || path.startsWith("$base/"))) {
+                                        open(target.copy(path = path.removePrefix(base).trimStart('/')))
+                                    } else if (canList) {
+                                        locations.firstOrNull { it.mountPath == "/" && !it.isHome }?.let { root ->
+                                            open(FileTarget(root.id, path.trimStart('/')))
+                                        }
+                                    }
+                                },
+                                home = ::home,
+                                favorite = target in favoriteTargets,
+                                star = {
+                                    val bookmark = LiveBookmark(target, location?.nameFor(target).orEmpty(), true)
+                                    saveHistory { history.toggle(bookmark) }
+                                },
+                                canNavigate = canList,
+                                canFavorite = currentPage != null
+                            )
 
-                        when {
-                            currentCatalogIssue != null -> LiveFilesStatus(fileMessage(currentCatalogIssue), ::refresh)
-                            catalog == null -> LiveFilesStatus("Finding server storage…")
-                            location == null -> LiveFilesStatus("This storage location is unavailable.", ::refresh)
-                            currentBrowseIssue != null -> LiveFilesStatus(fileMessage(currentBrowseIssue), ::refresh)
-                            currentPage == null -> LiveFilesStatus("Loading folder…")
-                            else -> {
-                                LiveFolderToolbar(
-                                    count = currentEntries.size,
-                                    hasMore = currentPage.nextCursor != null,
-                                    order = order,
-                                    descending = descending,
-                                    grid = grid,
-                                    parent = if (target.path.isEmpty()) null else {
-                                        { open(target.copy(path = target.path.substringBeforeLast('/', ""))) }
-                                    },
-                                    onSort = { sortDialog = true },
-                                    onGrid = { grid = !grid }
-                                )
-                                if (!writable) EmptyNote("Read-only folder")
-                                key(target) {
-                                    LiveDirectory(
-                                        entries = currentEntries,
-                                        locationId = target.locationId,
-                                        grid = grid,
-                                        favorites = favoriteTargets,
-                                        writable = writable && !changing,
-                                        hasMore = currentPage.nextCursor != null,
-                                        loadingMore = loadMore == currentPage.nextCursor && loadMore != null && pagingIssue == null,
-                                        pagingMessage = pagingIssue?.let(::fileMessage),
-                                        onMore = {
-                                            if (pagingIssue != null) refresh()
-                                            else loadMore = currentPage.nextCursor
-                                        },
-                                        open = ::open,
-                                        showInfo = { info = it },
-                                        toggleFavorite = { bookmark -> saveHistory { history.toggle(bookmark) } },
-                                        rename = { fileTarget, name -> change = NameChange(fileTarget, name) }
-                                    )
+                            when {
+                                currentPage != null && (!foreground || location == null || currentCatalogIssue != null || currentBrowseIssue != null) -> {
+                                    val issue = currentBrowseIssue ?: currentCatalogIssue
+                                    val status = issue?.let(::fileMessage) ?: if (location == null) "Storage location unavailable" else null
+                                    LiveFilesStatus(listOfNotNull("Cached folder", status).joinToString(" · "), ::refresh)
                                 }
+                                currentPage != null && !freshPage -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                            }
+                            when {
+                                currentPage != null -> {
+                                    LiveFolderToolbar(
+                                        count = currentEntries.size,
+                                        hasMore = currentPage.nextCursor != null,
+                                        order = order,
+                                        descending = descending,
+                                        grid = grid,
+                                        parent = if (target.path.isEmpty()) null else {
+                                            { open(target.copy(path = target.path.substringBeforeLast('/', ""))) }
+                                        },
+                                        onSort = { sortDialog = true },
+                                        onGrid = { grid = !grid }
+                                    )
+                                    if (!writable) EmptyNote("Read-only folder")
+                                    key(target) {
+                                        LiveDirectory(
+                                            entries = currentEntries,
+                                            locationId = target.locationId,
+                                            grid = grid,
+                                            favorites = favoriteTargets,
+                                            writable = writable && !changing,
+                                            canRename = writable && currentPage.canRename && !changing,
+                                            hasMore = currentPage.nextCursor != null,
+                                            loadingMore = loadMore == currentPage.nextCursor && loadMore != null && pagingIssue == null,
+                                            pagingMessage = pagingIssue?.let(::fileMessage),
+                                            onMore = {
+                                                if (pagingIssue != null) refresh()
+                                                else loadMore = currentPage.nextCursor
+                                            },
+                                            open = ::open,
+                                            showInfo = { info = it },
+                                            toggleFavorite = { bookmark -> saveHistory { history.toggle(bookmark) } },
+                                            rename = { fileTarget, name -> change = NameChange(fileTarget, name) }
+                                        )
+                                    }
+                                }
+                                currentCatalogIssue != null -> LiveFilesStatus(fileMessage(currentCatalogIssue), ::refresh)
+                                catalog == null -> LiveFilesStatus("Finding server storage…")
+                                location == null -> LiveFilesStatus("This storage location is unavailable.", ::refresh)
+                                currentBrowseIssue != null -> LiveFilesStatus(fileMessage(currentBrowseIssue), ::refresh)
+                                else -> LiveFilesStatus("Loading folder…")
                             }
                         }
                     }
@@ -329,7 +353,7 @@ internal fun FilesScreen(
             }
         }
 
-        if (writable || (target == null && overview == null && writableLocations.isNotEmpty())) {
+        if (writable || (target == null && currentCatalogIssue == null && writableLocations.isNotEmpty())) {
             MotionFloatingActionButton(
                 onClick = {
                     if (target == null) locationPicker = LocationPicker.CreateFolder
@@ -381,7 +405,8 @@ internal fun FilesScreen(
     }
 
     change?.let { request ->
-        val submitAllowed = writable && target?.locationId == request.target.locationId
+        val submitAllowed = writable && target?.locationId == request.target.locationId &&
+            (request.originalName == null || currentPage?.canRename == true)
         LiveNameDialog(
             originalName = request.originalName,
             busy = changing,
@@ -409,7 +434,7 @@ internal fun FilesScreen(
                         }
                         currentCoroutineContext().ensureActive()
                         change = null
-                        revision++
+                        refresh()
                         haptic(HapticFeedbackType.Confirm)
                         notice(if (request.originalName == null) "Folder created" else "Renamed")
                     } catch (failure: LiveFilesFailure) {
@@ -427,6 +452,9 @@ internal fun FilesScreen(
 
 internal fun LiveLocation.nameFor(target: FileTarget): String =
     target.path.substringAfterLast('/').ifEmpty { name }
+
+internal fun LiveLocation.absolutePath(target: FileTarget): String =
+    if (target.path.isEmpty()) mountPath else "${mountPath.trimEnd('/')}/${target.path}"
 
 internal fun fileMessage(failure: LiveFilesFailure): String =
     if (failure.code == "disconnected") "Server connection lost. Reconnecting…"

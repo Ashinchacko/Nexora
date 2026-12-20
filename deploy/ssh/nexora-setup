@@ -107,6 +107,20 @@ def settings(lines):
     return dict(line.split(None, 1) for line in lines if " " in line)
 
 
+def sftp_configured(lines):
+    # sshd -T can print one Subsystem line per configured subsystem.
+    if settings(lines).get("maxsessions") == "0":
+        return False
+    for line in lines:
+        parts = line.split(None, 3)
+        if len(parts) >= 3 and parts[:2] == ["subsystem", "sftp"]:
+            executable = Path(parts[2])
+            return parts[2] == "internal-sftp" or (
+                executable.is_absolute() and executable.is_file() and os.access(executable, os.X_OK)
+            )
+    return False
+
+
 def key_path(user, config):
     if config.get("authorizedkeyscommand", "none") != "none":
         raise ValueError("An AuthorizedKeysCommand is configured. Have its administrator register the key.")
@@ -162,7 +176,7 @@ def check_config(user, peer, server, port, config_path=None):
         raise ValueError("The requested port was not found in the effective SSH configuration.")
     if config_path and {line.removeprefix("listenaddress ") for line in lines if line.startswith("listenaddress ")} != {f"{server}:{port}"}:
         raise ValueError("The managed SSH service must listen only on the configured NetBird endpoint.")
-    return key_path(user, config), hostkeys.pop()
+    return key_path(user, config), hostkeys.pop(), sftp_configured(lines)
 
 
 def check_listener(server, port, host):
@@ -185,7 +199,7 @@ def bootstrap_listener(user, peer, server, port):
         raise ValueError("The SSH port is already in use. Its listener was preserved.")
     if os.path.lexists(MANAGED_CONFIG) or os.path.lexists(MANAGED_UNIT):
         raise ValueError("Managed SSH files already exist. Review them from a server console.")
-    if not confirm(f"Enable a separate key-only OpenSSH service at {server}:{port} for {user.pw_name}? [y/N] "):
+    if not confirm(f"Enable a separate key-only SSH and SFTP service at {server}:{port} for {user.pw_name}? [y/N] "):
         return None
     created = []
     activated = False
@@ -213,9 +227,12 @@ def bootstrap_listener(user, peer, server, port):
                 "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
                 "PermitRootLogin no\nDisableForwarding yes\nPermitTTY yes\n"
                 "AuthorizedKeysFile .ssh/nexora_authorized_keys\n"
+                "Subsystem sftp internal-sftp\n"
             )
             staged_config.chmod(0o600)
-            path, host = check_config(user, peer, server, port, staged_config)
+            path, host, has_sftp = check_config(user, peer, server, port, staged_config)
+            if not has_sftp:
+                raise ValueError("The staged Nexora SSH configuration does not provide the SFTP subsystem.")
             staged_unit = Path(units, MANAGED_UNIT.name)
             staged_unit.write_text(
                 "[Unit]\nDescription=Nexora NetBird-only OpenSSH\n"
@@ -234,7 +251,7 @@ def bootstrap_listener(user, peer, server, port):
         activated = True
         command(SYSTEMCTL, "enable", "--now", MANAGED_UNIT.name)
         check_listener(server, port, host)
-        return path, host
+        return path, host, has_sftp
     except BaseException:
         if activated:
             try:
@@ -413,7 +430,7 @@ def main():
     if options.action == "ssh-add-key":
         bootstrap = options.fresh_openssh and config is None
         if not bootstrap:
-            path, host = check_config(user, peer, server, port, config)
+            path, host, has_sftp = check_config(user, peer, server, port, config)
             check_listener(server, port, host)
         key, fingerprint = validated_key(prompt("Paste your Nexora Android SSH public key: "))
         say(f"Linux user: {user.pw_name}\nKey type: Ed25519\nFingerprint: {fingerprint}")
@@ -423,7 +440,12 @@ def main():
             endpoint = bootstrap_listener(user, peer, server, port)
             if endpoint is None:
                 return
-            path, host = endpoint
+            path, host, has_sftp = endpoint
+        if has_sftp:
+            say("The checked OpenSSH configuration defines the SFTP subsystem for Nexora Files.")
+        else:
+            say("SFTP is unavailable in the checked OpenSSH configuration. SSH Terminal pairing can continue. "
+                "Ask the SSH administrator to configure and validate the sftp subsystem before opening Files.")
     else:
         path = key_path(user, settings(effective_lines(user.pw_name, peer, server, port, config)))
         if options.action == "ssh-remove-key":

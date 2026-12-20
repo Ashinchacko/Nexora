@@ -65,7 +65,7 @@ The local installer check verifies the service's listener, trusted health endpoi
 
 ## Installer checks
 
-For the optional native Terminal, see the [SSH setup and key management guide](docs/ssh-setup.md). It covers generating a device key before pairing, authorizing the phone on Arch, and verifying the SSH host fingerprint.
+The optional SSH setup enables the native Terminal and Files over NetBird. Use the guides to generate a device key before pairing, authorize the phone on Arch, verify the SSH host fingerprint, and unlock the SFTP browser with your Android screen lock. [SSH setup and key management](docs/ssh-setup.md) · [Native Files setup](docs/file-management.md#native-sftp-on-android)
 
 ```sh
 bash -n install.sh

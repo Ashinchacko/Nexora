@@ -1,0 +1,69 @@
+package io.nexora.mock.files.live
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import io.nexora.mock.StorageUiState
+import io.nexora.mock.auth.Pairing
+import io.nexora.mock.ssh.SshTransport
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** Credentials unlock a single verified Files scope until the app leaves the foreground. */
+internal class SftpFilesModel(application: Application) : AndroidViewModel(application) {
+    private data class Scope(val sessionId: String, val pairing: Pairing)
+    private var pending: Scope? = null
+    private var unlocked: Scope? = null
+    private val mutableUnlocked = MutableStateFlow(false)
+    val isUnlocked = mutableUnlocked.asStateFlow()
+    private val mutableClient = MutableStateFlow<SftpFilesClient?>(null)
+    val client = mutableClient.asStateFlow()
+    private val mutableError = MutableStateFlow<String?>(null)
+    val error = mutableError.asStateFlow()
+
+    fun request(sessionId: String, pairing: Pairing): Boolean {
+        if (pairing.ssh == null || pending != null) return false
+        pending = Scope(sessionId, pairing)
+        mutableError.value = null
+        return true
+    }
+
+    fun complete(ok: Boolean, sessionId: String?, pairing: Pairing?) {
+        val request = pending
+        pending = null
+        if (request == null || request.sessionId != sessionId || request.pairing != pairing) return
+        if (ok) {
+            unlocked = request
+            mutableUnlocked.value = true
+        } else mutableError.value = "Device authentication was canceled."
+    }
+
+    fun promptUnavailable() {
+        pending = null
+        mutableError.value = "Set an Android screen lock to unlock Files."
+    }
+
+    fun bind(
+        sessionId: String, pairing: Pairing, access: () -> Boolean, storage: () -> StorageUiState,
+    ) {
+        val scope = Scope(sessionId, pairing)
+        if (unlocked != scope || !access()) return
+        if (mutableClient.value?.let { it.sessionId == sessionId && it.pairing == pairing } == true) return
+        mutableClient.value?.close()
+        mutableClient.value = SftpFilesClient(sessionId, pairing, SshTransport(getApplication()), access, storage)
+    }
+
+    fun clear(preservePrompt: Boolean = false) {
+        if (!preservePrompt) pending = null
+        unlocked = null
+        mutableUnlocked.value = false
+        mutableClient.value?.close()
+        mutableClient.value = null
+        mutableError.value = null
+    }
+
+    fun retainPairing(pairing: Pairing?) {
+        if (unlocked?.let { it.pairing != pairing } == true || pending?.let { it.pairing != pairing } == true) clear()
+    }
+
+    override fun onCleared() = clear()
+}

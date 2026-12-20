@@ -1,12 +1,26 @@
 # Live Files
 
-The Files tab uses the paired administrator session over the existing NetBird HTTPS connection. It lists folders and file metadata and supports creating folders and renaming entries within their parent directory. The service runs as `nexora` and applies that account’s Linux and systemd permissions.
+## Native SFTP on Android
+
+Files connects directly to the paired server's OpenSSH SFTP subsystem over the Android NetBird VPN. It requires an active Nexora administrator session and Android screen-lock confirmation. It reuses the Terminal's Ed25519 key, Linux account, port and trusted host fingerprint. Files keeps its own SSH connection so browsing and Terminal can run side by side.
+
+**Root filesystem** opens `/`. **Home** opens the initial directory returned by the authenticated SFTP subsystem. Named data volumes use the Go storage monitor for labels, mount paths, filesystem type, capacity and RAID mode. All directory entries and item metadata come from SFTP. OpenSSH enforces the account's Linux permissions. Existing favorites and recent-item controls use a new account-scoped store because the old HTTPS location identifiers cannot safely authorize SFTP paths.
+
+Root and data mounts are read-only in the Android browser. You can create folders within Home if OpenSSH permits it and SFTP reports the same writable filesystem as the home root. The app disables rename because OpenSSH SFTP v3 and the JSch POSIX rename extension cannot guarantee a no-overwrite directory rename. SFTP pathname checks and a separate mount inventory also cannot atomically bind a write to a specific data mount. Use Terminal and normal Linux permissions for these operations.
+
+The browser shows symbolic links as metadata and does not follow them. It filters known sensitive credential locations and blocks navigation into `/proc`, `/sys` and `/dev`. These are app safeguards for accidental access. Linux permissions remain the server-side security boundary.
+
+New installer-managed OpenSSH instances enable `internal-sftp`. Existing services are checked and preserved. If the installer reports an unavailable subsystem, have the server administrator review OpenSSH from the console, then use **Retry** in Files. See [SSH setup](ssh-setup.md).
+
+## Legacy HTTPS compatibility
+
+Older Android builds use the existing NetBird HTTPS Files API. Its Go service remains available for their scoped listings and operations. It runs as `nexora` with that account’s Linux and systemd permissions.
 
 ## Storage authorization
 
 Files discovers mounted, supported local filesystems from the service’s Linux mount table. With no policy, `/Storage/main` and `/Storage/secondary` are eligible in read-only mode while mounted. Btrfs member disks appear through their logical mounted pool. To expose other storage or enable a specific data directory for writes, supply an administrator-owned JSON policy. An explicit policy replaces the defaults. Use `[]` to disable all locations.
 
-The Files landing page has **System /** and **Home ~** entries. System shows system mount metadata, physical drives, partitions, and links to authorized locations. Home shows explicitly authorized read-only directories under `/home/`. An item in the drive inventory cannot be used as a directory. The server sends overview metadata separately from opaque location IDs. A private home directory requires its own scoped export before a Home folder appears.
+The legacy landing page uses System and Home overviews. Its Home overview is limited to explicitly authorized read-only directories under `/home/`. The legacy API returns mount and drive overview metadata separately from its opaque location IDs.
 
 This example authorizes writes on the mounted main pool, a second mounted pool read-only, and a separate read-only configuration folder. Replace the example filesystem UUID with the actual one. Grant write permission only on the individual data directories the `nexora` account should modify.
 

@@ -46,6 +46,8 @@ import io.nexora.mock.notifications.data.PersistentNotificationsRepository
 import io.nexora.mock.monitoring.stampLabel
 import io.nexora.mock.settings.Appearance
 import io.nexora.mock.terminal.SshTerminalModel
+import io.nexora.mock.files.live.SftpFilesModel
+import io.nexora.mock.auth.Pairing
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -59,6 +61,8 @@ internal fun AuthenticatedApp(
     playStartup: Boolean,
     links: StateFlow<NexoraLink?>,
     terminal: SshTerminalModel,
+    sftp: SftpFilesModel,
+    unlockFiles: (String, Pairing) -> Unit,
     onLinkHandled: (NexoraLink) -> Unit,
     updateSystemBars: (dark: Boolean) -> Unit,
 ) {
@@ -278,6 +282,8 @@ internal fun AuthenticatedApp(
                                 NexoraApp(
                                     dashboard, notifications, development, signedIn, paired,
                                     terminal = terminal,
+                                    sftp = sftp,
+                                    unlockFiles = { unlockFiles(signedIn.session.id, paired.pairing) },
                                     allowTerminal = { auth.hasCurrentAccess() && auth.cachedSessionId() == signedIn.session.id },
                                     saveSshTarget = { auth.saveSshTarget(signedIn.session.id, it) },
                                     onReconnect = ::reconnect,
