@@ -80,6 +80,20 @@ backup_new_layout() {
         ! findmnt --fstab --noheadings --mountpoint /.snapshots >/dev/null
 }
 
+backup_create_initial_restore_point() {
+    local uuid=$1 snapshot path
+    backup_existing_layout "$uuid" || { backup_error 'New root snapshot layout could not be verified.'; return 1; }
+    snapshot=$(snapper -c root create --read-only --print-number \
+        --description 'Initial Nexora system restore point' --cleanup-algorithm number --userdata nexora=setup) || return 1
+    [[ $snapshot =~ ^[1-9][0-9]{0,9}$ ]] || { backup_error 'Snapper did not return a valid initial restore point.'; return 1; }
+    path="/.snapshots/$snapshot/snapshot"
+    [[ -d $path && ! -L "/.snapshots/$snapshot" && ! -L $path &&
+       $(findmnt --noheadings --target "$path" --output UUID) == "$uuid" &&
+       $(btrfs property get -ts "$path" ro) == ro=true ]] ||
+        { backup_error 'The initial read-only root restore point could not be verified.'; return 1; }
+    printf 'Verified initial root restore point %s.\n' "$snapshot"
+}
+
 backup_configure_root() {
     local summary config count uuid=$1
     summary=$(backup_config_summary) || { backup_error 'Could not verify existing Snapper configurations.'; return 1; }
@@ -121,6 +135,7 @@ backup_configure_root() {
     if [[ $timeline == yes ]]; then
         systemctl enable --now snapper-timeline.timer snapper-cleanup.timer || return 1
     fi
+    backup_create_initial_restore_point "$uuid" || return 1
     printf '%s\n' 'Snapper root configuration created. No quotas were enabled.'
 }
 
@@ -170,7 +185,7 @@ backup_setup() {
         backup_install_collector "$here"
         return
     fi
-    if ! backup_confirm 'Enable automatic system snapshots using Btrfs and Snapper?'; then
+    if ! backup_confirm 'Configure System Backup and create the initial root restore point?'; then
         printf '%s\n' 'System snapshot configuration skipped.'
         backup_install_collector "$here"
         return

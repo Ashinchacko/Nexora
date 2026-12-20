@@ -1,6 +1,6 @@
 package io.nexora.mock.raid.provision
 
-import io.nexora.mock.ssh.storageAuthorizationCommand
+import io.nexora.mock.ssh.storageBackgroundAuthorizationCommand
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -48,11 +48,11 @@ class StorageProvisioningTest {
         assertFalse(review.copy(snapshotCount = null).confirmed("Media", true))
         val encoded = review.encode(id, state.serverAt)
         val request = JSONObject(Base64.getUrlDecoder().decode(encoded).toString(Charsets.UTF_8))
-        assertEquals(setOf("id", "delete", "review", "reviewed_at"), request.keys().asSequence().toSet())
+        assertEquals(setOf("id", "delete", "review", "reviewed_at", "confirm"), request.keys().asSequence().toSet())
+        assertEquals("Media", request.getString("confirm"))
         assertEquals(uuid, request.getString("delete"))
         assertEquals(revision, request.getString("review"))
         assertEquals(4000, request.getInt("reviewed_at"))
-        assertTrue(storageAuthorizationCommand(encoded).endsWith(" submit $encoded"))
         val job = state.jobs.single()
         assertTrue(job.isDeletion)
         assertEquals(uuid, job.fsid)
@@ -81,18 +81,41 @@ class StorageProvisioningTest {
         assertThrows(IllegalArgumentException::class.java) { review.encode("d".repeat(32), state.serverAt) }
     }
 
-    @Test fun terminalCommandAcceptsOnlyTheEncodedConfirmedRequest() {
+    @Test fun compactRequestContainsOnlyReviewedStorageInputs() {
         val id = "a".repeat(32)
         val revision = "b".repeat(64)
         val disk = ProvisionDrive(id, "/dev/sda", "Disk", "Serial", 320000000000L, emptyList(),
             emptyList(), emptyList(), revision)
-        val plan = ProvisionPlan("single", "Media Storage", "Media_Storage", "/Storage/Media_Storage",
-            "files", "media", "skip", listOf(disk), false, "Media Storage")
+        val plan = ProvisionPlan("single", "Media_Storage", listOf(disk), false, "Media_Storage")
         val encoded = plan.encode(id, 4000)
         val request = JSONObject(Base64.getUrlDecoder().decode(encoded).toString(Charsets.UTF_8))
-        assertEquals("Media Storage", request.getString("confirmation"))
-        assertEquals(revision, request.getJSONArray("devices").getJSONObject(0).getString("revision"))
-        assertTrue(storageAuthorizationCommand(encoded).endsWith(" submit $encoded"))
-        assertThrows(IllegalArgumentException::class.java) { storageAuthorizationCommand("abc; unrelated") }
+        assertEquals(setOf("id", "name", "profile", "drives", "erase", "confirm", "reviewed_at"),
+            request.keys().asSequence().toSet())
+        assertEquals("Media_Storage", request.getString("name"))
+        assertEquals("Media_Storage", request.getString("confirm"))
+        assertEquals(revision, request.getJSONArray("drives").getJSONObject(0).getString("revision"))
+        assertFalse(plan.copy(profile = "raid1").confirmed)
+        assertFalse(plan.copy(confirmation = "media_storage").confirmed)
+        assertFalse(plan.copy(drives = listOf(disk.copy(signatures = listOf("Btrfs")))).confirmed)
+        assertTrue(plan.copy(erase = true, drives = listOf(disk.copy(signatures = listOf("Btrfs")))).confirmed)
+        assertFalse(plan.copy(erase = true, drives = listOf(disk.copy(reasons = listOf("System disk")))).confirmed)
+        assertFalse(validProvisionName("general_storage"))
+        assertFalse(validProvisionName("../Storage"))
+    }
+
+    @Test fun backgroundCommandBindsTheFixedWorkerAndSingleSudoChallenge() {
+        val challenge = "[NEXORA_SUDO_${"a".repeat(32)}]"
+        val command = storageBackgroundAuthorizationCommand("dGVzdA", challenge)
+        assertTrue(command.startsWith("/usr/bin/sudo -k -S -p '$challenge' -- "))
+        assertTrue(command.endsWith(" submit-background dGVzdA"))
+        assertThrows(IllegalArgumentException::class.java) { storageBackgroundAuthorizationCommand("abc; unrelated", challenge) }
+        assertThrows(IllegalArgumentException::class.java) { storageBackgroundAuthorizationCommand("dGVzdA", "'; unrelated") }
+    }
+
+    @Test fun storageControlsRequireExplicitBackgroundAuthorizationSupport() {
+        val legacy = JSONObject("""{"version":1,"account":"owner","at":4000,"drives":[],"jobs":[]}""")
+        assertFalse(decodeProvisionReport(legacy, "owner").authorizationAvailable)
+        val supported = legacy.put("auth_background", true)
+        assertTrue(decodeProvisionReport(supported, "owner").authorizationAvailable)
     }
 }

@@ -20,36 +20,33 @@ import io.nexora.mock.monitoring.InfoList
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ManualBackupSheet(
-    system: Boolean, canSnapshot: Boolean, jobs: List<RegisteredBackup>, onDismiss: () -> Unit,
+    canSnapshot: Boolean, jobs: List<RegisteredBackup>, onDismiss: () -> Unit,
     onOperation: (BackupOperation) -> Unit,
 ) {
     var local by remember(canSnapshot) { mutableStateOf(canSnapshot) }
-    var selected by remember(system) { mutableStateOf<String?>(null) }
+    var selected by remember { mutableStateOf<String?>(null) }
     var description by remember { mutableStateOf("") }
     var retention by remember { mutableStateOf(BackupRetention.Normal) }
     val chosen = jobs.firstOrNull { it.id == selected }
-    val effective = if (system && jobs.size == 1) jobs.single() else chosen
+    val effective = if (jobs.size == 1) jobs.single() else chosen
     val cleaned = description.trim()
     val validDescription = cleaned.isNotEmpty() && cleaned.toByteArray(Charsets.UTF_8).size <= 140 &&
         cleaned.none { it.isISOControl() }
-    val enabled = if (local) canSnapshot && validDescription else effective != null || !system && jobs.isNotEmpty()
+    val enabled = if (local) canSnapshot && validDescription else effective != null
     NexoraBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             SectionTitle("Create backup now")
-            if (system) {
-                if (canSnapshot) BackupChoice("Local snapshot", local) { local = true }
-                if (jobs.isNotEmpty()) BackupChoice("Independent backup", !local) { local = false }
-            }
+            if (canSnapshot) BackupChoice("Local root snapshot", local) { local = true }
+            if (jobs.isNotEmpty()) BackupChoice("Independent root backup", !local) { local = false }
             if (local) {
                 OutlinedTextField(description, { if (it.length <= 140) description = it },
                     label = { Text("Snapshot description") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                     isError = description.isNotEmpty() && !validDescription)
                 RetentionChoices(retention) { retention = it }
             } else {
-                if (!system) BackupChoice("All configured sources", selected == null) { selected = null }
                 jobs.forEach { job ->
-                    BackupChoice(job.application?.let { "$it · ${job.name}" } ?: job.name,
+                    BackupChoice(job.name,
                         effective?.id == job.id) { selected = job.id }
                 }
                 effective?.takeUnless { it.local }?.destination?.takeIf(String::isUserVisibleBackupPath)?.let {
@@ -60,7 +57,6 @@ internal fun ManualBackupSheet(
                 when {
                     local -> onOperation(BackupOperation.Create(cleaned, retention))
                     effective != null -> onOperation(BackupOperation.RegisteredJob(effective.id, verify = false))
-                    !system -> onOperation(BackupOperation.RunSources(jobs.map { it.id }))
                 }
             }
         }
@@ -213,7 +209,6 @@ internal fun SnapshotSettings(
     onBack: () -> Unit,
     submit: (Map<String, String>) -> Unit,
     modifier: Modifier = Modifier,
-    system: Boolean = true,
     jobs: List<RegisteredBackup> = emptyList(),
     canEditJobs: Boolean = false,
     onOperation: (BackupOperation) -> Unit = {},
@@ -239,8 +234,8 @@ internal fun SnapshotSettings(
                 MotionOutlinedButton(onClick = attach) { Text("Open operation terminal") }
             }
         }
-        if (system && !canEdit && settings.isNotEmpty()) item { InfoList("Snapper settings", settings) }
-        if (system && canEdit && fields.isNotEmpty()) {
+        if (!canEdit && settings.isNotEmpty()) item { InfoList("Snapper settings", settings) }
+        if (canEdit && fields.isNotEmpty()) {
             fields.forEach { (key, label) -> item(key) {
                 val value = changes[key] ?: current.getValue(key)
                 fun record(newValue: String) {
@@ -267,12 +262,11 @@ internal fun SnapshotSettings(
                 if (!job.local && job.destination.isUserVisibleBackupPath()) {
                     MetricLabel("Destination · ${job.destination}")
                 }
-                if (job.discoverManaged) MetricLabel("Schedule managed by Discover")
-                else if (canEditJobs) MotionTextButton(onClick = { schedule = job.id }) { Text("Edit schedule") }
+                if (canEditJobs) MotionTextButton(onClick = { schedule = job.id }) { Text("Edit schedule") }
             }
         } }
     }
-    jobs.firstOrNull { it.id == schedule }?.takeIf { canEditJobs && !it.discoverManaged }?.let { job ->
+    jobs.firstOrNull { it.id == schedule }?.takeIf { canEditJobs }?.let { job ->
         RegisteredScheduleSheet(job, { schedule = null }) { calendar, retention ->
             schedule = null
             onOperation(BackupOperation.ApplyRegisteredSettings(job.id, calendar, retention))

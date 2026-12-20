@@ -123,7 +123,7 @@ internal data class BackupJob(val id: String, val state: String, val operation: 
     val success get() = state == "succeeded" && exitStatus == 0
     val result get() = when {
         active -> "Open the operation terminal to authorize the backup request."
-        success && operation in setOf("run_backup", "verify_backup", "run_sources") ->
+        success && operation in setOf("run_backup", "verify_backup") ->
             "Request accepted. Check the job report for the result."
         success && operation == "registered_schedule" -> "Backup schedule saved."
         success -> summary ?: "The server recorded a successful snapshot operation."
@@ -158,7 +158,6 @@ internal fun BackupOperation.payload(): ByteArray = JSONObject().apply {
             put("op", if (operation.verify) "verify_backup" else "run_backup")
             put("job", operation.id)
         }
-        is BackupOperation.RunSources -> { put("op", "run_sources"); put("jobs", JSONArray(operation.ids)) }
         is BackupOperation.ApplyRegisteredSettings -> {
             put("op", "registered_schedule"); put("job", operation.id)
             put("calendar", operation.calendar ?: JSONObject.NULL)

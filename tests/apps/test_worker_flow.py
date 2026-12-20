@@ -4,7 +4,6 @@ import json
 import unittest
 
 from test_worker import Fixture, ROOT
-import app_backup
 from app_common import Blocked, save
 import app_runtime as runtime
 import immich
@@ -31,7 +30,6 @@ class FlowTest(Fixture):
         self.stub(worker, "run")
         self.stub(immich, "download_asset", side_effect=self.asset)
         self.stub(runtime, "compose", side_effect=self.compose)
-        self.backup = self.stub(app_backup, "dump")
         save(self.worker.job_file, self.job)
 
     def asset(self, asset):
@@ -57,24 +55,23 @@ class FlowTest(Fixture):
         self.assertEqual(self.calls, [("config",), ("pull",), ("up", "-d", "--no-recreate")])
         self.assertEqual(response["state"], "access_required")
         self.assertFalse(response["url"])
-        self.assertTrue(response["backupAt"])
         self.assertNotIn((self.worker.project / ".db-password").read_text().strip(), json.dumps(response))
         self.assertEqual(self.execute("stop")["state"], "stopped")
         self.assertEqual(self.execute("start")["state"], "access_required")
         self.assertEqual(self.execute("restart")["state"], "access_required")
         self.assertEqual(self.calls.count(("pull",)), 1)
-        self.backup.assert_called_once()
         self.is_stopped = True
         self.assertEqual(self.worker.status(self.worker.load())["state"], "stopped")
 
-    def test_failed_first_backup_retries_before_marking_ready(self):
-        self.backup.side_effect = [Blocked("Dump failed."), None]
-        with self.assertRaises(Blocked):
-            self.execute()
-        self.assertEqual(self.worker.load()["state"], "failed")
-        self.assertEqual(self.execute("retry")["state"], "access_required")
-        self.assertEqual(self.backup.call_count, 2)
-        self.assertEqual(self.calls.count(("pull",)), 1)
+    def test_existing_backup_fields_do_not_change_deployment_or_touch_archives(self):
+        dump = self.home / "private-record.sql.gz"
+        dump.write_bytes(b"existing archive")
+        self.job["config"] = self.job["config"] | dict(backup="x", backupEnabled=True)
+        save(self.worker.job_file, self.job)
+        reply = self.execute()
+        self.assertEqual(reply["state"], "access_required")
+        self.assertNotIn("backup", reply["config"])
+        self.assertEqual(dump.read_bytes(), b"existing archive")
 
     def test_no_up_after_mount_changes_while_pulling(self):
         def change(project, *args):

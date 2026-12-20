@@ -1,20 +1,14 @@
-# Nexora backup infrastructure
+# Independent root backup
 
-The optional Arch installer stage registers sources after storage and Snapper setup. Select an exact source, a destination, and a schedule or manual operation. Confirm each scope and the complete policy. The installer checks existing mounts and offers presets or custom schedules. It preserves existing policy on reruns. For a supported independent job, use a separate filesystem and confirm physical separation if the backup must survive a drive failure. The initial jobs queue after backend setup and pairing have completed.
+The optional Arch installer stage registers the Btrfs subvolume mounted at `/` for independent replication. Choose a separately mounted LUKS-backed Btrfs destination and a schedule or manual operation. The installer verifies the mount and filesystem identities and reuses existing root policy. For protection against drive failure, use physically separate storage. Keep the destination's recovery material offline.
 
-| Protection | Scope and format | Retention |
-| --- | --- | --- |
-| Local Snapper | A mounted Btrfs subvolume with a compatible Snapper configuration. A managed schedule requires that configuration's native timeline to be disabled. | The worker selects eligible single snapshots tagged with its job ID and preserves the newest restore point. |
-| Btrfs replica | A whole approved subvolume sent to a separate, mounted, LUKS-backed Btrfs filesystem. The worker validates the newest verified parent before an incremental send and falls back to a full send if the parent is unavailable. | Verified replicas and source parents are preserved for administrator-managed retention. |
-| Restic folder | An explicitly selected folder and optional exclusions. Source and destination identities and the encrypted repository ID are checked at run time. Existing repositories can be adopted, or a new repository can be explicitly initialized. | Snapshots and repository contents are preserved for administrator-managed retention. |
+The root-only policy lives at `/etc/nexora/backup-jobs.json`. Independent replication validates the latest verified parent before an incremental send. It uses a full send when that parent is unavailable. Verified replicas and their required source parents are retained for administrator-managed retention. The ordinary Snapper timeline and cleanup settings continue to govern local root snapshots.
 
-The root policy is stored at `/etc/nexora/backup-jobs.json`. Restic password files are root-only under `/etc/nexora/backup-secrets`. Keep an offline copy of the Restic recovery credential and the independently managed LUKS recovery material before relying on these jobs. Android and the Go service receive metadata only. The installer preserves native Snapper jobs, and the new timers run independently of Android and NetBird.
+Open **Backup → Create backup now** to request a local root snapshot or choose a configured independent root destination. Manual creation is authorized on the Backup page and runs as a persistent server-side job. **Settings** shows local retention and registered root schedules. **Advanced details** shows recovery coverage and registered job history. The Go API serves bounded metadata only. [System Backup setup and repair](system-backup.md)
 
-On the paired phone, open **Backup**. Jobs covering `/` appear under **System Backup** and other approved paths appear under **Server Backup**. **Create backup now** can run a selected source or all registered Server Backup sources. Enrolled users authorize creation directly on the Backup page through a dedicated SSH sudo session. The durable operation reports its stage and records the result of each selected source. An independent backup is complete only when its existing runner verifies the destination artifact. [Standalone helper repair](system-backup.md#repair-an-existing-installation)
+## Retire older Server Backup schedules
 
-**Backup settings** can enable, disable or change registered schedules. Managed local snapshots also support retention counts and presets. Independent backup destinations come from administrator-approved registrations. Creating a repository, replacing a destination or configuring independent pruning still requires server-side administration.
-
-On servers with the separate Nexora Discover deployment, an enrolled Immich database backup can use its existing rootless PostgreSQL worker. Its schedule remains in Discover. The configuration is listed separately when its exact project directory is already a registered encrypted Restic source. Manual operations follow those approved scopes and do not add container images or media directories.
+An upgraded installer can retire previously generated Nexora schedule timers for application, folder, and non-root storage backup jobs after administrator confirmation. It leaves existing job records, repositories, snapshots, credentials, and independently configured schedules in place. Review an unrecognized timer locally. Discover separately offers retirement of its legacy Immich database dump timer when detected. Immich's native backup configuration remains under Immich's administration.
 
 ## Recovery
 
@@ -22,6 +16,4 @@ Root replicas are stored under `NexoraBackups/System/<job-id>/snapshot-<id>/snap
 
 On a rescue system, unlock and mount the destination using its separately retained recovery material. Use the recovery inventory to identify the surviving filesystems and recreate the required package and mount layout. Inspect the read-only replica before copying selected files to a new location. Review NetBird, SSH and TLS identities before transferring any server-specific state. Root replication does not reconstruct partitions or reinstall a bootloader.
 
-For Restic, use the recorded repository and recovery password with the official Restic client. Use `restic snapshots` to identify the needed snapshot, then restore selected files into a new recovery directory. Verify the result there before copying it to the intended destination.
-
-Interrupted jobs appear in history. A new attempt revalidates the source, destination and last verified artifact before proceeding. Btrfs partial receives stay unpublished and need administrator review. In-app source registration, recovery export and file restore are pending.
+Interrupted jobs appear in history. A new attempt revalidates the source, destination and last verified artifact before proceeding. Btrfs partial receives stay unpublished and need administrator review. Recovery export and file restore are pending.

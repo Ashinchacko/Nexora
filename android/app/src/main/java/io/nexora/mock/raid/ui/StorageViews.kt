@@ -128,9 +128,7 @@ import io.nexora.mock.R
     provision: ProvisionState = ProvisionState(),
     provisionAccount: String? = null,
     refreshProvision: () -> Unit = {},
-    submitProvision: (ProvisionPlan) -> Unit = {},
-    openProvisionAuthorization: () -> Unit = {},
-    discardProvisionAuthorization: () -> Unit = {},
+    submitProvision: (ProvisionPlan) -> Boolean = { false },
     requestScrub: (ProvisionArrayHealth, Boolean) -> Unit = { _, _ -> },
     requestDeletion: (RaidDeletionReview, String, Boolean) -> Boolean = { _, _, _ -> false },
 ) {
@@ -141,8 +139,7 @@ import io.nexora.mock.R
     val selected = storage.devices.find { it.id == selectedId }
     val array = selected?.raid
     val account = provisionAccount
-    val canProvision = provision.fresh && account != null && !provision.pendingAuthorization &&
-        provision.jobs.none { it.status in setOf("queued", "running") }
+    val canProvision = provision.authorizationAvailable
     val eligible = provision.drives.filter { it.eligible }
     val driveSelection = wizard
     deletingArray?.let { uuid ->
@@ -159,7 +156,11 @@ import io.nexora.mock.R
         LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (jobDetails.isDeletion) "RAID deletion" else "Storage provisioning",
+                    Text(when {
+                        jobDetails.isDeletion -> "RAID deletion"
+                        jobDetails.isScrub -> "RAID scrub request"
+                        else -> "Storage provisioning"
+                    },
                         Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                     MotionTextButton(onClick = { inspectingJob = null }) { Text("Back") }
                 }
@@ -177,15 +178,20 @@ import io.nexora.mock.R
             LiveStorageProvision(
                 provision, storage.devices, account, driveSelection.takeUnless { it == "raid" }, modifier,
                 onCancel = { wizard = null },
-                onSubmit = {
-                    wizard = null
-                    submitProvision(it)
-                },
+                onSubmit = { if (submitProvision(it)) wizard = null },
             )
         }
         return
     }
     Column(modifier.fillMaxSize()) {
+        val notice = provision.authorizationNotice ?: when {
+            provision.authorizing -> "Waiting for administrator authorization…"
+            provision.awaitingReceipt -> "Checking the original storage request…"
+            provision.loaded && !provision.authBackground -> "Update the server’s storage helper to authorize operations here."
+            else -> null
+        }
+        notice?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+            style = MaterialTheme.typography.bodySmall) }
         if (storage.error != null && storage.at != null) {
             Text("Last reading · ${io.nexora.mock.monitoring.stampLabel.format(storage.at)}",
                 Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
@@ -198,7 +204,6 @@ import io.nexora.mock.R
                 provision.jobs.filter { it.fsid.equals(array.uuid, ignoreCase = true) }, provision.fresh,
                 health = provision.arrays.singleOrNull { it.uuid.equals(array.uuid, ignoreCase = true) },
                 canRequestScrub = canProvision, onScrub = requestScrub, onRefresh = refreshProvision,
-                openAuthorization = openProvisionAuthorization.takeIf { provision.pendingAuthorization },
             )
             selected != null -> DriveDetail(
                 storage, selected, onPerformance, provision.matchingDrive(selected),
@@ -213,7 +218,7 @@ import io.nexora.mock.R
                 val (arrays, drives) = storage.devices.partition { it.raid != null }
                 MotionDestination(tab, direction = if (tab == 0) -1 else 1, modifier = Modifier.weight(1f)) {
                     LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (account != null) item {
+                        if (account != null || provision.error != null) item {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     if (provision.loading) MetricLabel("Refreshing drive eligibility…")
@@ -224,14 +229,7 @@ import io.nexora.mock.R
                                 }
                             }
                         }
-                        if (provision.pendingAuthorization) item {
-                            StorageCard {
-                                SectionTitle("Administrator approval required")
-                                MotionOutlinedButton(onClick = openProvisionAuthorization) { Text("Open authorization terminal") }
-                                MotionTextButton(onClick = discardProvisionAuthorization) { Text("Discard request") }
-                            }
-                        }
-                        provision.jobs.firstOrNull()?.let { job ->
+                        (provision.jobs.firstOrNull { it.id == provision.trackedJobId } ?: provision.jobs.firstOrNull())?.let { job ->
                             item(key = "provision-${job.id}") {
                                 ProvisionJobCard(job, provision.fresh, onOpen = { inspectingJob = job.id })
                             }
@@ -372,7 +370,7 @@ import io.nexora.mock.R
     storage: StorageUiState, device: StorageDevice, array: StorageRaid, inspect: (String) -> Unit,
     onPerformance: (String?) -> Unit, provisioningJobs: List<ProvisionJob>, provisioningFresh: Boolean,
     health: ProvisionArrayHealth?, canRequestScrub: Boolean,
-    onScrub: (ProvisionArrayHealth, Boolean) -> Unit, onRefresh: () -> Unit, openAuthorization: (() -> Unit)?,
+    onScrub: (ProvisionArrayHealth, Boolean) -> Unit, onRefresh: () -> Unit,
 ) {
     var section by rememberSaveable(device.id) { mutableIntStateOf(0) }
     var direction by remember(device.id) { mutableIntStateOf(1) }
@@ -406,9 +404,6 @@ import io.nexora.mock.R
                                 Field("Failed or missing", array.failed?.toString() ?: "Unavailable")
                                 Field("State", array.state.storageLabel())
                                 Field("Device", device.identifier)
-                                if (provisioningJobs.any { job -> "snapshot" in job.completed }) {
-                                    Field("Snapshot setup", "Completed during provisioning")
-                                }
                                 FilesystemDetails(device)
                                 SyncProgress(array)
                                 if (array.level.equals("raid0", true)) MetricLabel("No redundancy · no rebuild")
@@ -435,9 +430,6 @@ import io.nexora.mock.R
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     MotionTextButton(onClick = onRefresh) { Text("Refresh health") }
-                                    openAuthorization?.let { callback ->
-                                        MotionTextButton(onClick = callback) { Text("Open authorization") }
-                                    }
                                 }
                             }
                         }

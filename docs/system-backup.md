@@ -12,7 +12,7 @@ The installer separately offers interactive operation enrollment for the paired 
 
 Select **Create backup now** to take a read-only local restore point with a description and retention class, or run a configured independent root backup. Manual creation is available with a verified Snapper configuration even when the automatic timeline is disabled. Use **Backup settings** for schedules and retention and **Advanced details** for coverage, configuration, and helper diagnostics. [Snapper command reference](https://man.archlinux.org/man/snapper.8)
 
-The Backup page lists the measured root filesystem, Snapper status, coverage, and observed restore points. System Backup is the default tab. Server Backup shows approved backup jobs for additional volumes and folders. The metadata collector runs independently of the phone and periodically publishes a bounded report readable by the unprivileged Go service. The report excludes snapshot file contents. Unavailable measurements remain unavailable. [Backup infrastructure setup and recovery](backup-infrastructure.md)
+Open **Backup** from the Nexora menu to see the root filesystem, Snapper status, recovery coverage, restore points and approved independent root replicas. The metadata collector runs independently of the phone and periodically publishes a bounded report readable by the unprivileged Go service. The report excludes snapshot file contents. Unavailable measurements remain unavailable. [Backup infrastructure setup and recovery](backup-infrastructure.md)
 
 Manual creation stays on Backup. The dedicated SSH session uses the already paired host and key. Nexora requests the Linux sudo password only after it receives the session's exact sudo prompt. Once accepted, the root-owned systemd job runs independently of the SSH channel. The phone remembers the operation ID and reads its saved result after reconnecting. A local restore point is verified against its ID and request tag before Nexora reports completion. [Arch sudo prompt behavior](https://man.archlinux.org/man/sudo.8.en)
 
@@ -30,4 +30,4 @@ From a trusted checkout on Arch, open a local terminal or the paired SSH Termina
 sudo bash deploy/backup/repair.sh YOUR_PAIRED_LINUX_USER
 ```
 
-Repair reinstalls the fixed helper, background systemd worker and collector, restores enrollment, and can repair the registered job runner and its report timer. For independent and Server Backup jobs, accept the optional infrastructure repair when prompted. Existing Snapper configurations, policies and repositories are preserved. Reconnect SSH after enrollment and refresh Backup.
+Repair reinstalls the fixed helper, background systemd worker and collector, restores enrollment, and can repair the registered job runner and its report timer. Accept optional infrastructure repair to maintain registered independent root replicas. Existing Snapper configurations, policies and repositories are preserved. Reconnect SSH after enrollment and refresh Backup.

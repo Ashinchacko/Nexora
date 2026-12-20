@@ -3,6 +3,7 @@
 import base64
 import contextlib
 from dataclasses import replace
+import io
 import json
 from pathlib import Path
 import sys
@@ -35,6 +36,13 @@ def encode(request):
     return base64.urlsafe_b64encode(json.dumps(request).encode()).decode().rstrip("=")
 
 
+def compact_plan(*disks, **overrides):
+    return {"id": "a" * 32, "name": "Media_Storage", "profile": "single", "erase": False,
+            "reviewed_at": engine.stamp(), "confirm": "Media_Storage",
+            "drives": [{"id": engine.drive_id(disk), "revision": engine.revision(disk)} for disk in disks],
+            **overrides}
+
+
 class ProvisionPlanTests(unittest.TestCase):
     def test_single_raid1_and_even_raid10_validate(self):
         disks = tuple(drive(i) for i in range(1, 5))
@@ -51,6 +59,89 @@ class ProvisionPlanTests(unittest.TestCase):
                 engine.parse_request(encode(plan(drive(), **fields)))
         with self.assertRaises(StorageError):
             engine.parse_request(encode(plan(drive(), drive(), profile="raid1")))
+
+    def test_compact_names_derive_all_mount_configuration_for_each_profile(self):
+        disks = tuple(drive(i) for i in range(1, 5))
+        for profile, count in (("single", 1), ("raid1", 2), ("raid10", 4)):
+            with self.subTest(profile=profile):
+                request = compact_plan(*disks[:count], profile=profile)
+                actual = engine.parse_request(encode(request), compact_only=True)
+                self.assertEqual(actual, {"id": request["id"], "name": "Media_Storage", "profile": profile,
+                                          "target": "/Storage/Media_Storage", "label": "Media_Storage",
+                                          "subvolume": "volume-" + request["id"], "erase": False,
+                                          "reviewed_at": request["reviewed_at"], "devices": request["drives"]})
+
+    def test_compact_request_rejects_reserved_names_overrides_and_old_backups(self):
+        for name in ("GENERAL_STORAGE", "MAIN", "../boot", "Media Storage", "Media.1"):
+            with self.subTest(name=name), self.assertRaises(StorageError):
+                engine.parse_request(encode(compact_plan(drive(), name=name, confirm=name)))
+        for override in ({"confirm": "different"}, {"target": "/etc"}, {"reviewed_at": 1},
+                         {"erase": "true"}, {"snapshot": "manual"}, {"profile": "raid10"}):
+            with self.subTest(override=override), self.assertRaises(StorageError):
+                engine.parse_request(encode(compact_plan(drive(), **override)), compact_only=True)
+        with self.assertRaisesRegex(StorageError, "no longer supported"):
+            engine.parse_request(encode(plan(drive(), snapshot="manual")))
+        with self.assertRaisesRegex(StorageError, "Invalid provisioning fields"):
+            engine.parse_request(encode(plan(drive())), compact_only=True)
+
+    def test_released_storage_history_no_longer_reserves_a_name_after_verified_deletion(self):
+        create = {"operation": "create", "status": "succeeded", "fsid": "previous", "plan": {"name": "Media"}}
+        delete = {"operation": "delete", "status": "succeeded", "uuid": "previous"}
+        scrub = {"operation": "scrub", "status": "succeeded"}
+        self.assertEqual(list(engine.reserved_job_plans([create, scrub, delete])), [])
+        self.assertEqual(list(engine.reserved_job_plans([create, scrub])), [(create["plan"], False)])
+
+    def test_partial_decommission_protects_unchanged_member_identity(self):
+        selected = drive()
+        deletion = {"id": "b" * 32, "operation": "delete", "status": "partial", "change_started": True,
+                    "review": {"members": [{"path": "/dev/sdz", "stable_id": selected.identity[3]}]}}
+        with (patch.object(engine, "discover_disks", return_value=[selected]),
+              patch.object(engine, "existing_jobs", return_value=[deletion]),
+              patch.object(engine, "check_other_namespaces") as namespaces):
+            current = engine.parse_request(encode(compact_plan(selected)))
+            with self.assertRaisesRegex(StorageError, "unfinished RAID deletion"):
+                engine.preflight(current)
+        namespaces.assert_not_called()
+
+    def test_background_submission_uses_enrolled_sudo_and_persists_before_launch(self):
+        payload = encode(compact_plan(drive()))
+        owner = SimpleNamespace(pw_name="owner", pw_uid=1000)
+        journal = []
+        with (patch.object(engine, "account", return_value=owner),
+              patch.object(engine.sys.stdin, "isatty", return_value=False),
+              patch.dict(engine.os.environ, {"SUDO_USER": "other", "SUDO_UID": "1001"}, clear=True),
+              patch.object(engine, "acquire", return_value=contextlib.nullcontext()),
+              patch.object(engine, "state_path", return_value=Mock(**{"exists.return_value": False})),
+              patch.object(engine, "boot_id", return_value="current"),
+              patch.object(engine, "preflight"), patch.object(engine, "atomic", side_effect=lambda *a, **k: journal.append(a[1])),
+              patch.object(engine, "run", side_effect=lambda *a: self.assertEqual(journal[0]["status"], "queued")) as run,
+              contextlib.redirect_stdout(io.StringIO()) as response):
+            with self.assertRaisesRegex(StorageError, "enrolled account"):
+                engine.submit(payload, background=True)
+            run.assert_not_called()
+            with patch.dict(engine.os.environ, {"SUDO_USER": "owner", "SUDO_UID": "1000"}, clear=True):
+                engine.submit(payload, background=True)
+        self.assertEqual(journal[0]["plan"]["account"], "owner")
+        self.assertEqual(journal[0]["operation"], "create")
+        self.assertEqual(json.loads(response.getvalue()), {"id": "a" * 32, "status": "queued"})
+        run.assert_called_once_with("systemctl", "start", "--no-block", engine.unit("a" * 32))
+
+    def test_background_delete_requires_exact_bound_name_before_queueing(self):
+        request = {"id": "a" * 32, "delete": "12345678-1234-1234-1234-123456789abc", "review": "b" * 64,
+                   "reviewed_at": engine.stamp(), "confirm": "media"}
+        review = {"name": "Media", "review_id": request["review"], "profile": "raid1", "mount": "/Storage/Media"}
+        with (patch("decommission_inventory.inspect_array", return_value=review),
+              patch.object(engine, "state_path", return_value=Mock(**{"exists.return_value": False})),
+              patch.object(engine, "acquire", return_value=contextlib.nullcontext()),
+              patch.object(engine, "existing_jobs", return_value=[]),
+              patch.object(engine, "boot_id", return_value="current"), patch.object(engine, "queue_job") as queue,
+              contextlib.redirect_stdout(io.StringIO()) as response):
+            with self.assertRaisesRegex(StorageError, "exact reviewed array name"):
+                engine.submit_delete(request, "owner", background=True)
+            queue.assert_not_called()
+            engine.submit_delete({**request, "confirm": "Media"}, "owner", background=True)
+        self.assertEqual(queue.call_args.args[0]["review"], review)
+        self.assertEqual(json.loads(response.getvalue()), {"id": request["id"], "status": "queued"})
 
     def test_protected_and_changed_devices_are_rejected(self):
         current = drive()

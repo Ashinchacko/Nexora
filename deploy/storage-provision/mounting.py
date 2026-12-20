@@ -21,11 +21,16 @@ if (info.st_dev, info.st_ino) != (int(sys.argv[2]), int(sys.argv[3])):
 os.fchdir(fd)
 with tempfile.TemporaryDirectory(prefix=".nexora-access-", dir=".") as folder:
     source = os.path.join(folder, "created")
-    destination = os.path.join(folder, "renamed")
+    renamed = os.path.join(folder, "renamed")
+    subfolder = os.path.join(folder, "folder")
+    os.mkdir(subfolder)
+    moved = os.path.join(subfolder, "moved")
     with open(source, "xb") as stream:
         stream.write(b"Nexora storage access check")
-    os.rename(source, destination)
-    os.unlink(destination)
+    os.rename(source, renamed)
+    os.rename(renamed, moved)
+    os.unlink(moved)
+    os.rmdir(subfolder)
 """
 
 
@@ -39,19 +44,48 @@ def _local_account(name):
     return uid, gid
 
 
-def _fstab_conflict(data, target, label, fsid=None, paths=()):
+def _fstab_entries(data):
     for line in data.decode(errors="surrogateescape").splitlines():
         fields = line.split("#", 1)[0].split()
         if len(fields) < 2:
             continue
         source, mount = (re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), val.strip("\"'"))
                          for val in fields[:2])
-        mount = os.path.normpath(mount)
-        if (mount == str(target) or mount.startswith(str(target) + "/")
-                or source in {f"LABEL={label}", f"/dev/disk/by-label/{label}"}
+        yield source, os.path.normpath(mount)
+
+
+def _fstab_conflict(data, target, label, fsid=None, paths=()):
+    target = str(target).casefold()
+    for source, mount in _fstab_entries(data):
+        if (mount.casefold() == target or mount.casefold().startswith(target + "/")
+                or source.casefold() in {f"label={label.casefold()}", f"/dev/disk/by-label/{label.casefold()}"}
                 or fsid and source.lower() in {f"uuid={fsid}", f"/dev/disk/by-uuid/{fsid}"}
                 or source.startswith("/dev/") and os.path.realpath(source) in paths):
             raise StorageError("A conflicting storage entry is already present in fstab.")
+
+
+def unavailable_names():
+    """Use current directory, mount, label and persistent names as UI guidance."""
+    names = set()
+    if pool._directory(STORAGE):
+        with os.scandir(STORAGE) as entries:
+            for index, entry in enumerate(entries):
+                pool._check(index < 4096, "Too many names to verify under /Storage.")
+                names.add(entry.name)
+    mounts = [row.get("target") for row in pool._mounts()]
+    fstab, _ = pool._read_fstab()
+    for source, target in _fstab_entries(fstab):
+        mounts.append(target)
+        for prefix in ("LABEL=", "/dev/disk/by-label/"):
+            if source.startswith(prefix):
+                names.add(source.removeprefix(prefix))
+    for target in mounts:
+        if isinstance(target, str):
+            path = Path(target)
+            if STORAGE in path.parents:
+                names.add(path.relative_to(STORAGE).parts[0])
+    names.update(row["label"] for row in pool._inventory() if isinstance(row.get("label"), str))
+    return {name for name in names if COMPONENT.fullmatch(name)}
 
 
 def check_target(plan):
@@ -61,15 +95,9 @@ def check_target(plan):
     pool._check(COMPONENT.fullmatch(plan["label"]) and COMPONENT.fullmatch(plan["subvolume"]),
                 "Use a simple filesystem label and subvolume name.")
     _local_account(plan["account"])
-    pool._directory(STORAGE)
-    if pool._directory(target):
-        pool._check(not any(target.iterdir()), "The target directory already contains files.")
-    mounts = pool._mounts()
-    pool._check(not any(row.get("target") == str(target) or
-                        str(row.get("target")).startswith(str(target) + "/") for row in mounts),
-                "The target directory overlaps an existing mount.")
-    pool._check(not any(row.get("label") == plan["label"] for row in pool._inventory()),
-                "The Btrfs filesystem label is already in use.")
+    names = {name.casefold() for name in unavailable_names()}
+    pool._check(target.name.casefold() not in names and plan["label"].casefold() not in names,
+                "The storage name, mount directory or filesystem label is already in use.")
     _fstab_conflict(pool._read_fstab()[0], target, plan["label"])
     run("findmnt", "--verify", "--tab-file", str(pool.FSTAB))
 
@@ -120,7 +148,7 @@ def _fd_mount_id(descriptor):
 def _ensure_empty_target(target):
     STORAGE.mkdir(mode=0o755, exist_ok=True)
     pool._directory(STORAGE)
-    target.mkdir(mode=0o000, exist_ok=True)
+    target.mkdir(mode=0o000)
     pool._check(pool._directory(target) and not any(target.iterdir()), "The mount directory is unsafe.")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(STORAGE, flags)

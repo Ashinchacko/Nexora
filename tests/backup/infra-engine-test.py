@@ -15,14 +15,18 @@ import local_snapshot
 import replication
 
 
+def job(identifier="safe"):
+    return {"id": identifier, "kind": "btrfs", "source": "/", "destination": "/backup", "label": "Root",
+            "source_identity": {"uuid": "source", "fstype": "btrfs", "fsroot": "/@"},
+            "destination_identity": {"uuid": "destination", "fstype": "btrfs", "fsroot": "/"}}
+
+
 class BackupEngineTest(unittest.TestCase):
     def test_reboot_marks_previous_operation_interrupted(self):
         running = {"id": "old", "status": "running", "action": "run", "boot_id": "previous"}
         saved = {"id": "saved", "status": "succeeded", "action": "run", "finished_at_ms": 30}
         with patch.object(engine, "history", return_value=[running, saved]):
-            row, = engine.report_rows({"safe": {
-                "source": "/", "destination": "/backup", "kind": "btrfs", "label": "Root",
-            }}, "current")
+            row, = engine.report_rows({"safe": job()}, "current")
         self.assertEqual(row["latest"]["status"], "interrupted")
         self.assertEqual(row["last_success_ms"], 30)
         self.assertEqual(running["status"], "running")
@@ -42,12 +46,23 @@ class BackupEngineTest(unittest.TestCase):
                   patch.object(engine, "runner", return_value=lambda *_: {
                       "verified": True, "artifact": "snapshot-safe", "bytes": 42,
                   })):
-                self.assertEqual(engine.run_job({"safe": {"kind": "btrfs"}}, "safe", "run", manual=True), 0)
+                self.assertEqual(engine.run_job({"safe": job()}, "safe", "run", manual=True), 0)
             saved_rows = json.loads((Path(scratch) / "safe.json").read_text())
         self.assertTrue(saved_rows[0]["manual"])
         self.assertEqual(saved_rows[0]["bytes"], 42)
         self.assertEqual(saved_rows[1]["status"], "interrupted")
         self.assertEqual(saved_rows[-1], saved)
+
+    def test_root_only_discovery_and_worker_rejects_retired_jobs(self):
+        jobs = [job(), {**job("folder"), "kind": "folder", "source": "/srv"},
+                {**job("data"), "source": "/Storage/Media"}, {**job("application"), "kind": "application"}]
+        with patch.object(engine, "trusted_json", return_value={"version": 1, "jobs": jobs}):
+            self.assertEqual(engine.jobs_for_running(), {"safe": jobs[0]})
+        with patch.object(engine, "runner") as runner:
+            for blocked in jobs[1:]:
+                with self.assertRaisesRegex(ValueError, "system root filesystem"):
+                    engine.run_job({blocked["id"]: blocked}, blocked["id"], "run")
+            runner.assert_not_called()
 
     def test_retention_ignores_default_manual_and_foreign_snapshots(self):
         base = {"type": "single", "cleanup": "", "active": "no", "default": "no",

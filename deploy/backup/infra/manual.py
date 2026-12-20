@@ -1,12 +1,10 @@
 """Authorize registered backup selections and update their existing timers."""
 
-import contextlib
-import fcntl
 import os
-import stat
 import sys
 
 import policy
+from scope import is_root_job
 
 
 def retention_settings(value):
@@ -19,17 +17,13 @@ def retention_settings(value):
 
 
 def units_for(jobs, ids, action):
-    if not 1 <= len(ids) <= 25 or len(set(ids)) != len(ids) or any(name not in jobs for name in ids):
-        raise ValueError("Select existing registered backup sources.")
+    if len(ids) != 1 or ids[0] not in jobs or not is_root_job(jobs[ids[0]]):
+        raise ValueError("Select one configured system root backup.")
     if action == "verify":
-        if len(ids) != 1 or jobs[ids[0]]["kind"] in {"snapshot", "application"}:
-            raise ValueError("Verification is unavailable for this backup source.")
+        if jobs[ids[0]]["kind"] != "btrfs":
+            raise ValueError("Verification is available for independent system backups.")
         prefix = "nexora-backup-verify@"
-    elif action in {"server", "run"}:
-        if action == "server" and any(jobs[name]["source"] == "/" for name in ids):
-            raise ValueError("System protection is managed separately from Server Backup.")
-        if action == "run" and len(ids) != 1:
-            raise ValueError("Select one system or server protection job.")
+    elif action == "run":
         prefix = "nexora-backup-manual@"
     else:
         raise ValueError("Unsupported registered backup operation.")
@@ -45,16 +39,7 @@ def launch(jobs, ids, action, active):
     print(f"Accepted {len(units)} registered backup request(s).", flush=True)
 
 
-@contextlib.contextmanager
-def policy_lock():
-    path = policy.POLICY.with_name(".nexora-provision-snapshots.lock")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
-            raise ValueError("The backup policy lock could not be verified.")
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        yield
+policy_lock = policy.policy_lock
 
 
 def set_schedule(engine, identifier, calendar, retention=None):

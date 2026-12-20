@@ -44,7 +44,6 @@ class BackgroundBackupTest {
     @Test fun onlyManualCreationUsesTheBackgroundAuthorization() {
         assertTrue(BackupOperation.Create("Before upgrade", BackupRetention.Important).backgroundCreation)
         assertTrue(BackupOperation.RegisteredJob("replica", verify = false).backgroundCreation)
-        assertTrue(BackupOperation.RunSources(listOf("folder", "immich-database")).backgroundCreation)
         assertFalse(BackupOperation.RegisteredJob("replica", verify = true).backgroundCreation)
         assertFalse(BackupOperation.ApplyRegisteredSettings("folder", null).backgroundCreation)
         assertNull(BackgroundBackupStatus.decode(reply(null), id).job)

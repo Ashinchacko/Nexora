@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
 """Verify that helper repair does not run onboarding or start seed backups."""
-import importlib.util
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import call, patch
 
 
-root = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("backup_repair_policy", root / "deploy/backup/infra/policy.py")
-policy = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(policy)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy" / "backup" / "infra"))
+import policy
+
+
+def root_job(identifier, calendar):
+    return {"id": identifier, "kind": "btrfs", "source": "/", "destination": "/target", "calendar": calendar,
+            "source_identity": {"uuid": "source", "fstype": "btrfs", "fsroot": "/@"},
+            "destination_identity": {"uuid": "destination", "fstype": "btrfs", "fsroot": "/"}}
 
 
 class RepairTests(unittest.TestCase):
     def test_repair_recreates_missing_scheduled_timer_preserves_other_units(self):
         existing = {"jobs": [
-            {"id": "existing", "calendar": "daily"},
-            {"id": "missing", "calendar": "weekly"},
-            {"id": "masked", "calendar": "daily"},
-            {"id": "manual", "calendar": None},
+            root_job("existing", "daily"),
+            root_job("missing", "weekly"),
+            root_job("masked", "daily"),
+            root_job("manual", None),
+            {"id": "retired", "kind": "folder", "source": "/data", "calendar": "daily"},
         ]}
         with tempfile.TemporaryDirectory() as directory:
             units = Path(directory)
@@ -50,6 +55,7 @@ class RepairTests(unittest.TestCase):
                 policy.timer_text("missing", "weekly"),
             )
             self.assertFalse((units / "nexora-backup-job-manual.timer").exists())
+            self.assertFalse((units / "nexora-backup-job-retired.timer").exists())
             protected.assert_called_once_with(overridden)
             self.assertEqual(checked.call_args_list, [
                 call("/usr/bin/systemctl", "daemon-reload"),
@@ -68,12 +74,12 @@ class RepairTests(unittest.TestCase):
                 patch.object(policy.os, "geteuid", return_value=0),
                 patch.object(policy, "read_policy", return_value=existing),
                 patch.object(policy, "timers") as timers,
-                patch.object(policy, "plan") as plan,
+                patch.object(policy, "configure") as configure,
                 patch.object(policy, "checked_call") as checked,
             ):
                 policy.main(["--repair"])
             timers.assert_called_once_with(existing, repair=True)
-            plan.assert_not_called()
+            configure.assert_not_called()
             checked.assert_not_called()
             self.assertEqual(config.read_text(), "keep existing policy exactly")
             self.assertEqual(marker.read_text(), "root\n")
@@ -82,11 +88,11 @@ class RepairTests(unittest.TestCase):
         with (
             patch.object(policy.os, "geteuid", return_value=0),
             patch.object(policy, "read_policy", return_value=None),
-            patch.object(policy, "plan") as plan,
+            patch.object(policy, "configure") as configure,
         ):
             with self.assertRaisesRegex(policy.PolicyError, "existing backup policy"):
                 policy.main(["--repair"])
-        plan.assert_not_called()
+        configure.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -31,9 +31,10 @@ LOCK = Path("/run/nexora-storage.lock")
 ID = re.compile(r"[0-9a-f]{32}")
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,47}")
+STORAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+RESERVED_NAMES = {"General_Storage", "main"}
 DEVICE = re.compile(r"/dev/(?:sd[a-z]+|hd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+|xvd[a-z]+|mmcblk[0-9]+)")
 PURPOSES = {"general", "temporary", "application", "media", "backup", "custom"}
-SNAPSHOTS = {"skip", "manual", "minimal", "recommended", "advanced", "custom"}
 PROFILE = {"single": "dup", "raid1": "raid1", "raid10": "raid10"}
 ACTIVE = {"queued", "running"}
 
@@ -121,8 +122,12 @@ def clean(value, limit=160):
 
 
 def drive_id(disk):
-    physical = re.sub(r"[^0-9a-z]", "", disk.identity[3].lower().removeprefix("0x"))
-    return hashlib.sha256((physical or disk.path).encode()).hexdigest()[:32]
+    return hardware_id(disk.identity[3], disk.path)
+
+
+def hardware_id(identity, path):
+    physical = re.sub(r"[^0-9a-z]", "", identity.lower().removeprefix("0x"))
+    return hashlib.sha256((physical or path).encode()).hexdigest()[:32]
 
 
 def revision(disk):
@@ -179,6 +184,24 @@ def unit(identifier):
     return f"nexora-storage-provision@{identifier}.service"
 
 
+def reserved_job_plans(jobs):
+    deleted = {job.get("uuid") for job in jobs
+               if job.get("operation") == "delete" and job["status"] == "succeeded"}
+    for job in jobs:
+        if job.get("operation") not in {None, "create"}:
+            continue
+        uncertain = job["status"] in {"failed", "partial", "interrupted"} and job.get("format_started")
+        if uncertain or job["status"] == "succeeded" and job.get("fsid") not in deleted:
+            yield job["plan"], bool(uncertain)
+
+
+def unfinished_decommission_members(jobs):
+    return {hardware_id(member["stable_id"], member["path"])
+            for job in jobs if job.get("operation") == "delete"
+            and job["status"] != "succeeded" and job.get("change_started")
+            for member in job["review"]["members"]}
+
+
 def publish(*, scan=False):
     group = grp.getgrnam("nexora-storage-provision").gr_gid
     safe_directory(RUNTIME, 0o750, group)
@@ -190,9 +213,11 @@ def publish(*, scan=False):
     if scan and stamp() - data["at"] >= 25_000:
         try:
             from maintenance import inspect_arrays
+            from mounting import unavailable_names
             disks = discover_disks()
             require(len(disks) <= 64, "Too many drives for bounded provisioning inventory.")
-            data = {"drives": [public_drive(disk) for disk in disks], "at": stamp(), "error": None}
+            data = {"drives": [public_drive(disk) for disk in disks], "at": stamp(), "error": None,
+                    "unavailable_names": sorted(unavailable_names())[:256]}
             try:
                 data["arrays"] = inspect_arrays()
             except (StorageError, OSError, ValueError, LookupError, subprocess.SubprocessError):
@@ -218,7 +243,14 @@ def publish(*, scan=False):
     visible = ("id", "name", "target", "profile", "purpose", "stage", "status", "error", "finished",
                "fsid", "total", "available", "data_path", "completed", "format_started",
                "operation", "uuid", "released", "erasing_member", "change_started", "erase_started")
-    data.update(version=1, account=account().pw_name,
+    unavailable_names = set(data.get("unavailable_names", [])) | RESERVED_NAMES
+    unavailable_names.update(plan["name"] for plan, _ in reserved_job_plans(jobs))
+    uncertain_members = unfinished_decommission_members(jobs)
+    for drive in data["drives"]:
+        if drive["id"] in uncertain_members:
+            drive["reasons"] = [*drive["reasons"][:15], "An unfinished RAID deletion requires administrator review."]
+    data.update(version=1, account=account().pw_name, auth_background=True,
+                unavailable_names=sorted(unavailable_names, key=lambda value: (value.casefold(), value))[:256],
                 jobs=[{key: job[key] for key in visible if key in job} for job in jobs[:24]])
     atomic(RUNTIME / "status.json", data, group=group, mode=0o640)
 
@@ -228,22 +260,35 @@ def decode_request(payload):
     return json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True))
 
 
-def parse_request(payload):
+def parse_request(payload, *, compact_only=False):
     plan = decode_request(payload)
-    fields = {"id", "name", "label", "target", "subvolume", "profile", "purpose", "snapshot",
+    compact = {"id", "name", "profile", "drives", "erase", "reviewed_at", "confirm"}
+    legacy = {"id", "name", "label", "target", "subvolume", "profile", "purpose", "snapshot",
               "calendar", "daily", "weekly", "monthly", "devices", "erase", "confirmation", "reviewed_at"}
-    require(isinstance(plan, dict) and plan.keys() == fields, "Invalid provisioning fields.")
-    for key, pattern in (("id", ID), ("name", NAME), ("label", TOKEN), ("subvolume", TOKEN)):
-        require(isinstance(plan[key], str) and pattern.fullmatch(plan[key]), f"Invalid provisioning {key}.")
-    require(isinstance(plan["target"], str) and plan["target"].startswith("/Storage/")
-            and TOKEN.fullmatch(plan["target"][9:]), "Choose a direct storage directory under /Storage.")
-    require(plan["name"] == plan["name"].strip() and plan["confirmation"] == plan["name"]
-            and type(plan["erase"]) is bool, "Type the exact storage name to confirm.")
-    require(plan["label"].casefold() != "general_storage", "The installer reserves that storage label.")
-    for key, options in (("profile", PROFILE), ("purpose", PURPOSES), ("snapshot", SNAPSHOTS)):
-        require(isinstance(plan[key], str) and plan[key] in options, f"Invalid {key}.")
-    require(type(plan["reviewed_at"]) is int and -10_000 <= stamp() - plan["reviewed_at"] <= 180_000,
-            "The drive review expired. Refresh storage and review the selection again.")
+    require(isinstance(plan, dict), "Invalid provisioning fields.")
+    if plan.keys() == compact:
+        name, identifier = plan["name"], plan["id"]
+        require(isinstance(name, str) and STORAGE_NAME.fullmatch(name),
+                "Use a storage name with letters, numbers, underscores or hyphens.")
+        require(isinstance(identifier, str) and ID.fullmatch(identifier), "Invalid operation ID.")
+        require(plan.pop("confirm") == name, "Type the exact storage name to confirm.")
+        plan.update(label=name, target=f"/Storage/{name}", subvolume=f"volume-{identifier}",
+                    devices=plan.pop("drives"))
+    else:
+        require(not compact_only and plan.keys() == legacy, "Invalid provisioning fields.")
+        for key, pattern in (("id", ID), ("name", NAME), ("label", TOKEN), ("subvolume", TOKEN)):
+            require(isinstance(plan[key], str) and pattern.fullmatch(plan[key]), f"Invalid provisioning {key}.")
+        require(isinstance(plan["target"], str) and plan["target"].startswith("/Storage/")
+                and TOKEN.fullmatch(plan["target"][9:]), "Choose a direct storage directory under /Storage.")
+        require(plan["confirmation"] == plan["name"], "Type the exact storage name to confirm.")
+        require(plan["snapshot"] == "skip" and all(plan[key] is None for key in ("calendar", "daily", "weekly", "monthly")),
+                "Data-drive backup and snapshot registration are no longer supported. Refresh the storage helper and app.")
+        require(isinstance(plan["purpose"], str) and plan["purpose"] in PURPOSES, "Invalid purpose.")
+    require(not {plan["name"].casefold(), plan["label"].casefold(), plan["target"][9:].casefold()}
+            .intersection(name.casefold() for name in RESERVED_NAMES), "The installer reserves that storage name.")
+    require(type(plan["erase"]) is bool, "Invalid signature acknowledgement.")
+    require(isinstance(plan["profile"], str) and plan["profile"] in PROFILE, "Invalid RAID profile.")
+    check_review_age(plan["reviewed_at"], "The drive review expired. Refresh storage and review the selection again.")
     devices = plan["devices"]
     require(isinstance(devices, list) and 1 <= len(devices) <= 16, "Select between one and sixteen drives.")
     for device in devices:
@@ -255,12 +300,11 @@ def parse_request(payload):
     count = len(devices)
     require({"single": count == 1, "raid1": count >= 2, "raid10": count >= 4 and count % 2 == 0}[plan["profile"]],
             "Select the required number of drives for this profile.")
-    calendar = plan["calendar"]
-    require(calendar is None or isinstance(calendar, str) and 0 < len(calendar) <= 96 and calendar.isascii()
-            and calendar.isprintable(), "Invalid snapshot schedule.")
-    require(all(plan[key] is None or type(plan[key]) is int and 0 <= plan[key] <= 200
-                for key in ("daily", "weekly", "monthly")), "Invalid snapshot retention.")
     return plan
+
+
+def check_review_age(value, message):
+    require(type(value) is int and -10_000 <= stamp() - value <= 180_000, message)
 
 
 def selected_disks(plan, disks):
@@ -338,23 +382,19 @@ def check_inactive_btrfs(disks):
 
 def preflight(plan, *, current_id=None):
     from mounting import check_target
-    from snapshots import preflight_snapshots
     selected = selected_disks(plan, discover_disks())
     keys = {item["id"] for item in plan["devices"]}
-    for stored in map(observed_status, existing_jobs()):
-        if stored["id"] == current_id:
-            continue
-        require(stored["status"] not in ACTIVE, "A provisioning job is already active.")
-        uncertain = stored["status"] in {"failed", "partial", "interrupted"} and stored.get("format_started")
-        if uncertain or stored["status"] == "succeeded":
-            other = stored["plan"]
-            require(not any(plan[key].casefold() == other[key].casefold() for key in ("name", "label", "target")),
-                    "This storage name, label or mount path is already reserved.")
+    stored = [observed_status(job) for job in existing_jobs() if job["id"] != current_id]
+    require(not any(job["status"] in ACTIVE for job in stored), "A storage job is already active.")
+    require(not keys.intersection(unfinished_decommission_members(stored)),
+            "A selected drive belongs to an unfinished RAID deletion. Review the original job.")
+    for other, uncertain in reserved_job_plans(stored):
+        require(not any(plan[key].casefold() == other[key].casefold() for key in ("name", "label", "target")),
+                "This storage name, label or mount path is already reserved.")
         if uncertain:
-            require(not keys.intersection(item["id"] for item in stored["plan"]["devices"]),
+            require(not keys.intersection(item["id"] for item in other["devices"]),
                     "A drive needs administrator review after earlier formatting began.")
     check_target(plan)
-    preflight_snapshots(plan)
     check_other_namespaces(selected)
     check_backup_references(selected)
     check_inactive_btrfs(selected)
@@ -363,9 +403,7 @@ def preflight(plan, *, current_id=None):
 
 def summary(plan, disks):
     print(f"\n{plan['profile']} · {plan['label']} · {plan['target']} · subvolume {plan['subvolume']}")
-    print(f"Write access: {plan['account']} · Purpose: {plan['purpose']} · Snapshots: {plan['snapshot']}")
-    if plan["snapshot"] == "custom":
-        print(f"Schedule: {plan['calendar']} · Retention: {plan['daily']}/{plan['weekly']}/{plan['monthly']}")
+    print(f"Write access: {plan['account']}")
     for disk in disks:
         print(f"{disk.path} · {clean(disk.model)} · {clean(disk.serial)} · {disk.size} bytes")
         for signature in disk.signatures:
@@ -373,73 +411,88 @@ def summary(plan, disks):
     print("All existing data on the selected drives will be permanently erased.")
 
 
-def submit(payload):
+def submit(payload, *, background=False):
     user = account()
-    require(sys.stdin.isatty() and os.environ.get("SUDO_USER") == user.pw_name
+    require(sys.stdin.isatty() != background and os.environ.get("SUDO_USER") == user.pw_name
             and os.environ.get("SUDO_UID") == str(user.pw_uid), "Authorize with interactive sudo as the enrolled account.")
     request = decode_request(payload)
     if isinstance(request, dict) and "delete" in request:
-        submit_delete(request, user.pw_name)
+        submit_delete(request, user.pw_name, background=background)
         return
     if isinstance(request, dict) and "scrub" in request:
-        submit_scrub(request)
+        submit_scrub(request, user.pw_name, background=background)
         return
-    plan = parse_request(payload)
+    plan = parse_request(payload, compact_only=background)
     plan["account"] = user.pw_name
-    selected = selected_disks(plan, discover_disks())
-    summary(plan, selected)
-    require(input(f"Type {plan['name']} to authorize this exact configuration: ") == plan["name"],
-            "Storage initialization was cancelled.")
+    if not background:
+        summary(plan, selected_disks(plan, discover_disks()))
+        require(input(f"Type {plan['name']} to authorize this exact configuration: ") == plan["name"],
+                "Storage initialization was cancelled.")
     with acquire(LOCK):
         require(not state_path(plan["id"]).exists(), "This operation was already submitted. Check its recorded status.")
-        require(stamp() - plan["reviewed_at"] <= 180_000, "The drive review expired. Refresh and review again.")
+        check_review_age(plan["reviewed_at"], "The drive review expired. Refresh and review again.")
         preflight(plan)
-        record = {**{key: plan[key] for key in ("id", "name", "target", "profile", "purpose")},
+        record = {**{key: plan[key] for key in ("id", "name", "target", "profile")}, "operation": "create",
                   "plan": plan, "status": "queued", "stage": "validation", "completed": [],
                   "boot": boot_id(), "created": stamp(), "updated": stamp(), "format_started": False}
-        atomic(state_path(plan["id"]), record, replace=False)
-        try:
-            run("systemctl", "start", "--no-block", unit(plan["id"]))
-        except StorageError:
-            record.update(status="failed", stage="queue", error="Systemd could not accept this provisioning job.",
-                          finished=stamp())
-            atomic(state_path(plan["id"]), record)
-            raise
-        print(f"Storage job accepted: {plan['id']}. Return to Storage to follow progress.")
+        queue_job(record)
+    announce_job(plan["id"], background, "Storage job")
 
 
-def validate_delete_request(request):
-    require(request.keys() == {"id", "delete", "review", "reviewed_at"}, "Invalid RAID deletion request.")
+def queue_job(record):
+    identifier = record["id"]
+    atomic(state_path(identifier), record, replace=False)
+    try:
+        run("systemctl", "start", "--no-block", unit(identifier))
+    except StorageError:
+        record.update(status="failed", stage="queue", error="Systemd could not accept this storage job.",
+                      finished=stamp())
+        atomic(state_path(identifier), record)
+        raise
+
+
+def announce_job(identifier, background, label):
+    if background:
+        print(json.dumps({"id": identifier, "status": "queued"}, separators=(",", ":")))
+    else:
+        print(f"{label} accepted: {identifier}. Return to Storage to follow the original request.")
+
+
+def validate_delete_request(request, *, background=False):
+    fields = {"id", "delete", "review", "reviewed_at"}
+    require(request.keys() == (fields | {"confirm"} if background else fields), "Invalid RAID deletion request.")
     identifier, fsid, token = request["id"], request["delete"], request["review"]
     require(isinstance(identifier, str) and ID.fullmatch(identifier)
             and isinstance(fsid, str) and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", fsid)
             and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{64}", token),
             "Invalid RAID deletion identity.")
-    require(type(request["reviewed_at"]) is int and -10_000 <= stamp() - request["reviewed_at"] <= 180_000,
-            "The RAID deletion review expired. Return to Storage and review again.")
+    check_review_age(request["reviewed_at"], "The RAID deletion review expired. Return to Storage and review again.")
     return identifier, fsid, token
 
 
-def submit_delete(request, username):
+def submit_delete(request, username, *, background=False):
     from decommission_inventory import inspect_array
 
-    identifier, fsid, token = validate_delete_request(request)
+    identifier, fsid, token = validate_delete_request(request, background=background)
     require(not state_path(identifier).exists(), "This operation was already submitted. Read its original status.")
     review = inspect_array(fsid)
     require(review.get("review_id") == token and not review.get("blockers"),
             "The RAID or its dependencies changed. Return to Storage for a fresh review.")
-    print(f"Delete {clean(review['name'])} · {clean(review['profile'])} · {clean(review['mount'])} · {fsid}")
-    for member in review["members"]:
-        print(f"  {member['path']} · {clean(member['model'])} · serial {clean(member['serial'])}")
-    print(f"Files, subvolumes and local snapshots will lose normal access. "
-          f"{review.get('snapshot_count', 0)} local snapshot(s) recorded.")
-    print("This removes Btrfs signatures. It does not securely erase the physical data.")
-    for dependency in review.get("dependencies", []):
-        print("  " + clean(dependency))
-    require(input(f"Type {clean(review['name'])} to authorize this deletion: ") == review["name"],
-            "RAID deletion was cancelled.")
+    if background:
+        require(request["confirm"] == review["name"], "Type the exact reviewed array name to confirm deletion.")
+    else:
+        print(f"Delete {clean(review['name'])} · {clean(review['profile'])} · {clean(review['mount'])} · {fsid}")
+        for member in review["members"]:
+            print(f"  {member['path']} · {clean(member['model'])} · serial {clean(member['serial'])}")
+        print(f"Files, subvolumes and local snapshots will lose normal access. "
+              f"{review.get('snapshot_count', 0)} local snapshot(s) recorded.")
+        print("This removes Btrfs signatures. It does not securely erase the physical data.")
+        for dependency in review.get("dependencies", []):
+            print("  " + clean(dependency))
+        require(input(f"Type {clean(review['name'])} to authorize this deletion: ") == review["name"],
+                "RAID deletion was cancelled.")
     with acquire(LOCK):
-        validate_delete_request(request)
+        validate_delete_request(request, background=background)
         require(not state_path(identifier).exists(), "This operation was already submitted. Read its original status.")
         for existing in map(observed_status, existing_jobs()):
             require(existing["status"] not in ACTIVE, "Wait for the active storage operation to finish.")
@@ -447,22 +500,15 @@ def submit_delete(request, username):
                          and existing.get("change_started")),
                     "An earlier deletion already changed this array. Review its record before continuing.")
         reviewed = inspect_array(fsid)
-        require(reviewed.get("review_id") == token and not reviewed.get("blockers"),
+        require(reviewed.get("review_id") == token and reviewed["name"] == review["name"] and not reviewed.get("blockers"),
                 "The RAID or its dependencies changed before admission.")
         record = {"id": identifier, "operation": "delete", "uuid": fsid, "fsid": fsid, "account": username,
                   "name": reviewed["name"], "target": reviewed["mount"], "profile": reviewed["profile"],
                   "review": reviewed, "status": "queued", "stage": "validation", "completed": [], "released": [],
                   "boot": boot_id(), "created": stamp(), "updated": stamp(), "change_started": False, "erase_started": False}
         require(len(json.dumps(record, ensure_ascii=True)) < 26_000, "The RAID review exceeds the durable job limit.")
-        atomic(state_path(identifier), record, replace=False)
-        try:
-            run("systemctl", "start", "--no-block", unit(identifier))
-        except StorageError:
-            record.update(status="failed", stage="queue", error="Systemd could not accept this deletion job.",
-                          finished=stamp())
-            atomic(state_path(identifier), record)
-            raise
-        print(f"RAID deletion job accepted: {identifier}. Return to Storage to follow the original job.")
+        queue_job(record)
+    announce_job(identifier, background, "RAID deletion job")
 
 
 def work_delete(job, progress, save):
@@ -483,29 +529,70 @@ def work_delete(job, progress, save):
     return 0 if job["status"] == "succeeded" else 1
 
 
-def submit_scrub(request):
-    from maintenance import authorized_target, scrub
-    require(request.keys() == {"scrub", "uuid", "target", "reviewed_at"}, "Invalid scrub request.")
+def submit_scrub(request, username, *, background=False):
+    from maintenance import authorized_target
+    fields = {"scrub", "uuid", "target", "reviewed_at"}
+    require(request.keys() == (fields | {"id"} if background else fields), "Invalid scrub request.")
     action, fsid, path = request["scrub"], request["uuid"], request["target"]
     require(isinstance(action, str) and action in {"start", "cancel"} and isinstance(fsid, str)
             and isinstance(path, str), "Invalid scrub request.")
-    require(type(request["reviewed_at"]) is int and -10_000 <= stamp() - request["reviewed_at"] <= 180_000,
-            "The maintenance review expired. Refresh storage and review again.")
+    expiry = "The maintenance review expired. Refresh storage and review again."
+    check_review_age(request["reviewed_at"], expiry)
     authorized_target(fsid, path)
+    if background:
+        identifier = request["id"]
+        require(isinstance(identifier, str) and ID.fullmatch(identifier), "Invalid scrub request ID.")
+        with acquire(LOCK):
+            check_review_age(request["reviewed_at"], expiry)
+            authorized_target(fsid, path)
+            require(not state_path(identifier).exists(), "This scrub request was already submitted. Refresh its status.")
+            require(not any(job["status"] in ACTIVE for job in map(observed_status, existing_jobs())),
+                    "A storage job is already active.")
+            record = {"id": identifier, "operation": "scrub", "account": username, "name": "RAID scrub",
+                      "target": path, "profile": "scrub", "action": action, "uuid": fsid, "status": "queued",
+                      "stage": "validation", "completed": [], "boot": boot_id(), "created": stamp(), "updated": stamp()}
+            queue_job(record)
+        announce_job(identifier, True, "Scrub request")
+        return
     phrase = "START SCRUB" if action == "start" else "CANCEL SCRUB"
     print(f"{phrase} for {path} ({fsid}).")
     if action == "start":
         print("This runs a verification scrub with Btrfs repair disabled.")
     require(input(f"Type {phrase} to confirm: ") == phrase, "Scrub request was cancelled.")
-    require(stamp() - request["reviewed_at"] <= 180_000, "The maintenance review expired.")
+    check_review_age(request["reviewed_at"], expiry)
     authorized_target(fsid, path)
+    request_scrub(action, fsid, path)
+    print("Scrub request accepted. Return to Storage to check the recorded result.")
+
+
+def request_scrub(action, fsid, path):
+    from maintenance import scrub
     if action == "start":
         run("systemd-run", "--no-block", "--collect", f"--unit=nexora-storage-scrub-{fsid}",
             "--property=Type=exec", "--property=NoNewPrivileges=yes", "--",
             "/usr/bin/python3", "-I", "-B", str(HERE / "engine.py"), "scrub-work", fsid, path)
     else:
         scrub(fsid, path, "cancel")
-    print("Scrub request accepted. Return to Storage to check the recorded result.")
+
+
+def work_scrub(job, progress, save):
+    from maintenance import authorized_target
+
+    try:
+        require(account().pw_name == job["account"], "Storage provisioning enrollment changed.")
+        require(job["action"] in {"start", "cancel"}, "Invalid authorized scrub action.")
+        authorized_target(job["uuid"], job["target"])
+        progress("scrub")
+        request_scrub(job["action"], job["uuid"], job["target"])
+        progress("complete")
+        job["status"] = "succeeded"
+    except (RuntimeError, OSError, ValueError, LookupError, subprocess.SubprocessError) as exc:
+        job.update(status="failed", error=clean(exc, 450))
+        print(job["error"], file=sys.stderr)
+    finally:
+        job["finished"] = stamp()
+        save()
+    return 0 if job["status"] == "succeeded" else 1
 
 
 def format_filesystem(plan, disks):
@@ -531,7 +618,6 @@ def format_filesystem(plan, disks):
 
 def work(identifier):
     from mounting import complete_mount
-    from snapshots import configure_snapshots
     with acquire(LOCK, wait=True):
         job = read_job(identifier)
         require(job["status"] == "queued" and job["boot"] == boot_id() and stamp() - job["created"] <= 180_000,
@@ -551,9 +637,13 @@ def work(identifier):
         save()
         if job.get("operation") == "delete":
             return work_delete(job, progress, save)
+        if job.get("operation") == "scrub":
+            return work_scrub(job, progress, save)
         plan = job["plan"]
         try:
             require(account().pw_name == plan["account"], "Provisioning enrollment changed.")
+            require(plan.get("snapshot", "skip") == "skip",
+                    "This legacy request includes an unsupported data-drive snapshot policy. Review a new request.")
             disks = preflight(plan, current_id=identifier)
             if plan["profile"] != "single":
                 validate_profile(plan["profile"], disks)
@@ -574,9 +664,6 @@ def work(identifier):
             save()
             result = complete_mount(plan, filesystem, paths, progress)
             job.update(result)
-            if plan["snapshot"] != "skip":
-                progress("snapshot")
-                configure_snapshots(plan, filesystem)
             progress("complete")
             job["status"] = "succeeded"
         except (RuntimeError, OSError, ValueError, LookupError, subprocess.SubprocessError) as exc:
@@ -600,8 +687,8 @@ def main(args):
         with acquire(STATE / "report.lock"):
             publish(scan=True)
         return 0
-    if len(args) == 2 and args[0] == "submit":
-        submit(args[1])
+    if len(args) == 2 and args[0] in ("submit", "submit-background"):
+        submit(args[1], background=args[0] == "submit-background")
         return 0
     if len(args) == 2 and args[0] == "work" and ID.fullmatch(args[1]):
         return work(args[1])

@@ -3,20 +3,24 @@ package io.nexora.mock.raid.provision
 import android.content.Context
 import android.os.SystemClock
 import io.nexora.mock.auth.Pairing
+import io.nexora.mock.ssh.SshBackupAuthorizationFailure
 import io.nexora.mock.ssh.SshConnectAttempt
 import io.nexora.mock.ssh.SshFailure
 import io.nexora.mock.ssh.SshTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -36,6 +40,7 @@ internal data class ProvisionJob(
     val operation: String? = null, val released: List<String> = emptyList(),
 ) {
     val isDeletion get() = operation == "delete"
+    val isScrub get() = operation == "scrub"
 }
 
 internal data class RaidDeletionMember(val path: String, val model: String, val serial: String, val sizeBytes: Long? = null)
@@ -56,7 +61,7 @@ internal data class RaidDeletionReview(
     fun encode(id: String, serverAt: Long): String {
         require(ready) { "A verified, unblocked deletion review is required." }
         val body = JSONObject().put("id", id).put("delete", uuid).put("review", reviewId)
-            .put("reviewed_at", serverAt).toString()
+            .put("reviewed_at", serverAt).put("confirm", name).toString()
         return Base64.getUrlEncoder().withoutPadding().encodeToString(body.toByteArray(Charsets.UTF_8))
     }
 }
@@ -67,20 +72,25 @@ internal data class ProvisionArrayHealth(
 )
 
 internal data class ProvisionPlan(
-    val profile: String, val name: String, val label: String, val target: String, val subvolume: String,
-    val purpose: String, val snapshot: String, val drives: List<ProvisionDrive>, val erase: Boolean,
-    val confirmation: String, val calendar: String? = null, val daily: Int? = null,
-    val weekly: Int? = null, val monthly: Int? = null,
+    val profile: String, val name: String, val drives: List<ProvisionDrive>,
+    val erase: Boolean, val confirmation: String,
 ) {
+    val confirmed get() = validProvisionName(name) && confirmation == name &&
+        drives.size in 1..16 && drives.map { it.id }.distinct().size == drives.size &&
+        drives.all { it.eligible && (erase || it.signatures.isEmpty()) } && when (profile) {
+            "single" -> drives.size == 1
+            "raid1" -> drives.size >= 2
+            "raid10" -> drives.size >= 4 && drives.size % 2 == 0
+            else -> false
+        }
+
     fun encode(id: String, serverAt: Long): String {
+        require(confirmed)
         val devices = drives.map {
             JSONObject().put("id", it.id).put("revision", it.revision)
         }
-        val body = JSONObject().put("id", id).put("name", name).put("label", label).put("target", target)
-            .put("profile", profile).put("subvolume", subvolume).put("purpose", purpose).put("snapshot", snapshot)
-            .put("devices", JSONArray(devices)).put("erase", erase).put("confirmation", confirmation)
-            .put("calendar", calendar ?: JSONObject.NULL).put("daily", daily ?: JSONObject.NULL)
-            .put("weekly", weekly ?: JSONObject.NULL).put("monthly", monthly ?: JSONObject.NULL)
+        val body = JSONObject().put("id", id).put("name", name).put("profile", profile)
+            .put("drives", JSONArray(devices)).put("erase", erase).put("confirm", confirmation)
             .put("reviewed_at", serverAt).toString()
         return Base64.getUrlEncoder().withoutPadding().encodeToString(body.toByteArray(Charsets.UTF_8))
     }
@@ -89,11 +99,23 @@ internal data class ProvisionPlan(
 internal data class ProvisionState(
     val drives: List<ProvisionDrive> = emptyList(), val jobs: List<ProvisionJob> = emptyList(),
     val fresh: Boolean = false, val loading: Boolean = false, val error: String? = null,
-    val loaded: Boolean = false, val pendingAuthorization: Boolean = false,
+    val loaded: Boolean = false, val authBackground: Boolean = false,
     val account: String? = null, val serverAt: Long = 0L,
     val arrays: List<ProvisionArrayHealth> = emptyList(),
     val deletionReviews: List<RaidDeletionReview> = emptyList(),
-)
+    val unavailableNames: Set<String> = emptySet(),
+    val authorizing: Boolean = false, val awaitingPassword: Boolean = false,
+    val awaitingReceipt: Boolean = false, val trackedJobId: String? = null, val authorizationNotice: String? = null,
+) {
+    val pendingAuthorization get() = authorizing || awaitingReceipt
+    val authorizationAvailable get() = authBackground && fresh && account != null && !pendingAuthorization &&
+        jobs.none { it.status in setOf("queued", "running") }
+}
+
+private val storageNamePattern = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+internal fun validProvisionName(name: String): Boolean =
+    storageNamePattern.matches(name) && !name.equals("General_Storage", ignoreCase = true) &&
+        !name.equals("main", ignoreCase = true)
 
 private val idPattern = Regex("[0-9a-f]{32}")
 private val revisionPattern = Regex("[0-9a-f]{64}")
@@ -161,6 +183,10 @@ internal fun decodeProvisionReport(body: JSONObject, username: String): Provisio
         deletionReviews = deletionReviews,
         fresh = error == null && body.getLong("at") > 0,
         loaded = true, error = error, account = username, serverAt = body.getLong("at"),
+        authBackground = body.opt("auth_background") == true,
+        unavailableNames = body.optJSONArray("unavailable_names")?.takeIf { it.length() <= 512 }?.let { values ->
+            List(values.length()) { values.optString(it) }.filter(storageNamePattern::matches).toSet()
+        }.orEmpty(),
         arrays = List(arrays.length()) { index ->
             val array = arrays.getJSONObject(index)
             val counters = array.optJSONObject("device_errors")
@@ -182,60 +208,144 @@ internal class StorageProvisioning(
     private val pairing: Pairing,
     private val allowed: () -> Boolean,
 ) {
-    private data class Pending(val id: String, val payload: String, val started: Long, val scrubAction: String? = null)
+    private data class Receipt(val id: String, val reviewedAt: Long)
+    private class Authorization {
+        val attempt = SshConnectAttempt()
+        val credentials = Channel<CharArray>(1, onUndeliveredElement = { it.fill('\u0000') })
+    }
 
     private val app = context.applicationContext
     private val mutable = MutableStateFlow(ProvisionState())
     val state = mutable.asStateFlow()
     private val requests = Mutex()
-    private var pending: Pending? = null
+    private val receipts = app.getSharedPreferences("nexora_storage_receipts", Context.MODE_PRIVATE)
+    private val receiptKey = "${pairing.address}|${pairing.fingerprint}|${pairing.ssh?.username.orEmpty()}"
+    private var receipt: Receipt? = null
+    private var loadedReceipt = false
+    @Volatile private var authorization: Authorization? = null
     private var lastReport = 0L
     private var advancedAt = 0L
 
-    fun payload(): String? = pending?.takeIf { allowed() && SystemClock.elapsedRealtime() - it.started < 150_000 }?.payload
-
-    fun discard() {
-        pending = null
-        mutable.update { it.copy(pendingAuthorization = false) }
-    }
-
     fun submit(plan: ProvisionPlan): Boolean {
-        val state = state.value
-        if (!allowed() || pairing.ssh == null || !state.fresh || payload() != null ||
-            SystemClock.elapsedRealtime() - advancedAt > 40_000 || state.jobs.any { it.status in setOf("queued", "running") } ||
-            plan.drives.isEmpty() || plan.drives.any { it !in state.drives || !it.eligible }) return false
-        val id = UUID.randomUUID().toString().replace("-", "")
-        val encoded = plan.encode(id, state.serverAt)
-        if (encoded.length !in 1..8192) return false
-        pending = Pending(id, encoded, SystemClock.elapsedRealtime())
-        mutable.update { it.copy(pendingAuthorization = true) }
-        return true
+        val current = state.value
+        if (!ready(current) || !plan.confirmed || plan.drives.any { it !in current.drives } ||
+            current.unavailableNames.any { it.equals(plan.name, ignoreCase = true) }) return false
+        val id = newId()
+        return authorize(Receipt(id, current.serverAt), plan.encode(id, current.serverAt))
     }
 
     fun submitDeletion(review: RaidDeletionReview, nameEntry: String, acknowledged: Boolean): Boolean {
-        val state = state.value
-        if (!allowed() || pairing.ssh == null || !state.fresh || state.pendingAuthorization ||
-            SystemClock.elapsedRealtime() - advancedAt > 40_000 || state.jobs.any { it.status in setOf("queued", "running") } ||
-            !review.confirmed(nameEntry, acknowledged) ||
-            state.deletionReviews.singleOrNull { it.uuid == review.uuid } != review) return false
-        val id = UUID.randomUUID().toString().replace("-", "")
-        pending = Pending(id, review.encode(id, state.serverAt), SystemClock.elapsedRealtime())
-        mutable.update { it.copy(pendingAuthorization = true) }
-        return true
+        val current = state.value
+        if (!ready(current) || !review.confirmed(nameEntry, acknowledged) ||
+            current.deletionReviews.singleOrNull { it.uuid == review.uuid } != review) return false
+        val id = newId()
+        return authorize(Receipt(id, current.serverAt), review.encode(id, current.serverAt))
     }
 
     fun submitScrub(array: ProvisionArrayHealth, cancel: Boolean): Boolean {
-        val state = state.value
-        if (!allowed() || pairing.ssh == null || !state.fresh || payload() != null ||
-            SystemClock.elapsedRealtime() - advancedAt > 40_000 || array !in state.arrays ||
-            (array.status == "running") != cancel) return false
+        val current = state.value
+        if (!ready(current) || array !in current.arrays || (array.status == "running") != cancel) return false
         val action = if (cancel) "cancel" else "start"
-        val raw = JSONObject().put("scrub", action).put("uuid", array.uuid).put("target", array.target)
-            .put("reviewed_at", state.serverAt).toString()
+        val id = newId()
+        val raw = JSONObject().put("id", id).put("scrub", action).put("uuid", array.uuid).put("target", array.target)
+            .put("reviewed_at", current.serverAt).toString()
         val payload = Base64.getUrlEncoder().withoutPadding().encodeToString(raw.toByteArray(Charsets.UTF_8))
-        pending = Pending(array.uuid, payload, SystemClock.elapsedRealtime(), action)
-        mutable.update { it.copy(pendingAuthorization = true) }
+        return authorize(Receipt(id, current.serverAt), payload)
+    }
+
+    private fun newId() = UUID.randomUUID().toString().replace("-", "")
+
+    private fun ready(current: ProvisionState): Boolean =
+        allowed() && pairing.ssh != null && current.authorizationAvailable &&
+            SystemClock.elapsedRealtime() - advancedAt <= 40_000
+
+    private fun authorize(request: Receipt, payload: String): Boolean {
+        if (authorization != null || payload.length !in 1..8192) return false
+        val exchange = Authorization()
+        authorization = exchange
+        mutable.update { it.copy(authorizing = true, authorizationNotice = null, trackedJobId = request.id) }
+        scope.launch {
+            var notice: String? = null
+            try {
+                // Persist only the operation ID and review timestamp before dispatch, so an
+                // uncertain connection can never cause an automatic retry.
+                val saved = withContext(Dispatchers.IO) {
+                    receipts.edit().putString(receiptKey, "${request.id}:${request.reviewedAt}").commit()
+                }
+                if (!saved) {
+                    notice = "The operation ID could not be saved. No storage request was sent."
+                    return@launch
+                }
+                receipt = request
+                mutable.update { it.copy(awaitingReceipt = true) }
+                val active = { authorization === exchange && allowed() }
+                if (!active()) return@launch
+                val body = withContext(Dispatchers.IO) {
+                    SshTransport(app).storageProvisionSubmit(pairing, payload, exchange.attempt, active) {
+                        if (!active()) null else {
+                            mutable.update { it.copy(awaitingPassword = true) }
+                            try {
+                                runBlocking {
+                                    withTimeoutOrNull(75_000) { exchange.credentials.receiveCatching().getOrNull() }
+                                }
+                            } finally {
+                                mutable.update { it.copy(awaitingPassword = false) }
+                            }
+                        }
+                    }
+                }
+                val response = JSONObject(body)
+                require(response.getString("id") == request.id && response.getString("status") in
+                    setOf("queued", "running", "succeeded", "failed", "interrupted", "partial"))
+                notice = "Storage request accepted. Checking its recorded result."
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                notice = when ((failure as? SshBackupAuthorizationFailure)?.kind) {
+                    SshBackupAuthorizationFailure.Kind.CANCELLED -> "Authorization was cancelled. Checking for the original request."
+                    SshBackupAuthorizationFailure.Kind.REJECTED -> "Authorization or storage validation failed. Checking the original request."
+                    SshBackupAuthorizationFailure.Kind.UNAVAILABLE -> "The server’s secure storage authorization is unavailable."
+                    else -> "The submission is unconfirmed. Checking the saved operation ID."
+                }
+            } finally {
+                exchange.credentials.cancel()
+                exchange.attempt.close()
+                if (authorization === exchange) {
+                    authorization = null
+                    mutable.update { it.copy(authorizing = false, awaitingPassword = false, authorizationNotice = notice) }
+                }
+            }
+            refresh()
+        }
         return true
+    }
+
+    fun providePassword(password: CharArray?) {
+        val channel = authorization?.credentials
+        if (password == null) channel?.cancel()
+        else if (channel == null || channel.trySend(password).isFailure) password.fill('\u0000')
+        mutable.update { it.copy(awaitingPassword = false) }
+    }
+
+    fun leaveStorage() {
+        val exchange = authorization ?: return
+        authorization = null
+        exchange.credentials.cancel()
+        exchange.attempt.close()
+        mutable.update { it.copy(authorizing = false, awaitingPassword = false) }
+    }
+
+    private suspend fun loadReceipt() {
+        if (loadedReceipt) return
+        val raw = withContext(Dispatchers.IO) { receipts.getString(receiptKey, null) }
+        val parts = raw?.split(':', limit = 2)
+        val id = parts?.getOrNull(0)?.takeIf(idPattern::matches)
+        val reviewedAt = parts?.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0 }
+        if (id != null && reviewedAt != null) {
+            receipt = Receipt(id, reviewedAt)
+            mutable.update { it.copy(trackedJobId = id, awaitingReceipt = true) }
+        }
+        loadedReceipt = true
     }
 
     fun refresh() {
@@ -245,13 +355,14 @@ internal class StorageProvisioning(
     suspend fun observe() {
         while (true) {
             read()
-            val interval = if (state.value.jobs.any { it.status in setOf("queued", "running") } || payload() != null)
-                4_000L else 12_000L
+            val interval = if (state.value.jobs.any { it.status in setOf("queued", "running") } ||
+                state.value.pendingAuthorization) 4_000L else 12_000L
             delay(interval)
         }
     }
 
     private suspend fun read() = requests.withLock {
+        loadReceipt()
         val username = pairing.ssh?.username
         if (!allowed() || username == null) {
             mutable.update { it.copy(fresh = false, loading = false, error = "Pinned SSH is required for storage provisioning.") }
@@ -270,14 +381,24 @@ internal class StorageProvisioning(
                 lastReport = report.serverAt
                 advancedAt = elapsed
             }
-            val request = pending
-            if (payload() == null || request != null && when (request.scrubAction) {
-                    "start" -> report.arrays.any { it.uuid == request.id && it.status == "running" }
-                    "cancel" -> report.arrays.any { it.uuid == request.id && it.status != "running" }
-                    else -> report.jobs.any { it.id == request.id }
-                }) pending = null
-            mutable.value = report.copy(fresh = report.fresh && elapsed - advancedAt <= 40_000,
-                pendingAuthorization = pending != null)
+            val saved = receipt
+            val tracked = saved?.let { value -> report.jobs.firstOrNull { it.id == value.id } }
+            val absent = saved != null && tracked == null && report.fresh &&
+                report.serverAt - saved.reviewedAt > 180_000L && authorization == null
+            if (tracked != null && tracked.status !in setOf("queued", "running") || absent) {
+                receipt = null
+                receipts.edit().remove(receiptKey).apply()
+            }
+            mutable.update { previous ->
+                report.copy(fresh = report.fresh && elapsed - advancedAt <= 40_000,
+                    authorizing = previous.authorizing, awaitingPassword = previous.awaitingPassword,
+                    awaitingReceipt = receipt != null && tracked == null, trackedJobId = previous.trackedJobId,
+                    authorizationNotice = when {
+                        tracked != null -> null
+                        absent -> "The review expired and the server found no recorded request for this operation ID."
+                        else -> previous.authorizationNotice
+                    })
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {

@@ -4,28 +4,61 @@
   "description": "Nexora Discover setup fields for the official v4.0.0 release.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["media", "database", "timezone", "ml"],
+  "required": [
+    "media",
+    "database",
+    "timezone",
+    "ml"
+  ],
   "properties": {
-    "media": {"$ref": "#/$defs/mount", "title": "Photo and video storage"},
-    "database": {"$ref": "#/$defs/mount", "title": "PostgreSQL storage"},
-    "backup": {"type": "string", "title": "Database backup storage", "pattern": "^(?:[a-f0-9]{64})?$", "x-control": "storage"},
-    "mediaPath": {"$ref": "#/$defs/directory", "title": "Photo and video directory"},
-    "databasePath": {"$ref": "#/$defs/directory", "title": "PostgreSQL directory"},
-    "backupPath": {"$ref": "#/$defs/directory", "title": "Database backup directory"},
-    "timezone": {"type": "string", "title": "Time zone", "format": "iana-timezone", "default": "Etc/UTC", "x-control": "timezone"},
-    "ml": {"type": "boolean", "title": "CPU machine learning", "default": false, "x-default-when": "hardware-compatible"},
-    "port": {"type": "integer", "title": "Local Immich port", "minimum": 1024, "maximum": 65535, "default": 2283},
-    "backupEnabled": {"type": "boolean", "title": "Database backups", "default": true},
-    "backupFrequency": {"type": "string", "title": "Backup frequency", "enum": ["daily", "weekly"], "default": "daily"},
-    "retention": {"type": "integer", "title": "Recent backups to keep", "minimum": 1, "maximum": 30, "default": 7},
-    "weeklyRetention": {"type": "integer", "title": "Weekly backups to keep", "minimum": 0, "maximum": 52, "default": 4},
-    "monthlyRetention": {"type": "integer", "title": "Monthly backups to keep", "minimum": 0, "maximum": 24, "default": 3}
+    "media": {
+      "$ref": "#/$defs/mount",
+      "title": "Photo and video storage"
+    },
+    "database": {
+      "$ref": "#/$defs/mount",
+      "title": "PostgreSQL storage"
+    },
+    "mediaPath": {
+      "$ref": "#/$defs/directory",
+      "title": "Photo and video directory"
+    },
+    "databasePath": {
+      "$ref": "#/$defs/directory",
+      "title": "PostgreSQL directory"
+    },
+    "timezone": {
+      "type": "string",
+      "title": "Time zone",
+      "format": "iana-timezone",
+      "default": "Etc/UTC",
+      "x-control": "timezone"
+    },
+    "ml": {
+      "type": "boolean",
+      "title": "CPU machine learning",
+      "default": false,
+      "x-default-when": "hardware-compatible"
+    },
+    "port": {
+      "type": "integer",
+      "title": "Local Immich port",
+      "minimum": 1024,
+      "maximum": 65535,
+      "default": 2283
+    }
   },
-  "if": {"properties": {"backupEnabled": {"const": false}}, "required": ["backupEnabled"]},
-  "then": {"properties": {"backup": {"const": ""}, "backupPath": {"const": ""}}},
-  "else": {"required": ["backup"], "properties": {"backup": {"$ref": "#/$defs/mount"}}},
   "$defs": {
-    "mount": {"type": "string", "pattern": "^[a-f0-9]{64}$", "x-control": "storage"},
-    "directory": {"type": "string", "maxLength": 768, "default": "", "x-control": "directory"}
+    "mount": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "x-control": "storage"
+    },
+    "directory": {
+      "type": "string",
+      "maxLength": 768,
+      "default": "",
+      "x-control": "directory"
+    }
   }
 }

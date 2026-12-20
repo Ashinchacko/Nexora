@@ -40,3 +40,18 @@ exec 3<<<'fixture-media'
 configure_discover
 [[ $installed == 2 && $dependencies == 2 ]]
 printf '%s\n' 'Discover installer handoff fixtures passed.'
+
+# Source only the retirement function. Running the full installer would
+# require a real enrolled account and rootless Podman setup.
+source <(sed -n '/^retire_legacy_database_timer() {$/,/^}$/p' "$root/deploy/apps/install.sh")
+user_home=/fixture/home
+as_owner() {
+    case "$*" in
+        *' list-unit-files '*) printf '%s\n' 'nexora-immich-backup.timer disabled' ;;
+        *'-p ActiveState '*) printf '%s\n' inactive ;;
+        *'-p UnitFileState '*) printf '%s\n' disabled ;;
+        *) printf 'Unexpected retirement command: %s\n' "$*" >&2; return 1 ;;
+    esac
+}
+retire_legacy_database_timer </dev/null
+printf '%s\n' 'Discover leaves an already-disabled Nexora timer alone.'

@@ -17,12 +17,8 @@ if [[ ${1:-} == --repair ]]; then
     shift
 fi
 [[ $EUID == 0 && $# == 1 && $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail 'Specify one local Linux account as root.'
-discover=false
-if [[ -f /etc/nexora-apps.json && ! -L /etc/nexora-apps.json && -x /usr/local/bin/nexora-apps ]]; then
-    discover=true
-fi
-if [[ $(findmnt --noheadings --output FSTYPE --mountpoint /) != btrfs && ! -f /etc/nexora/backup-jobs.json ]] && ! $discover; then
-    if $repair; then fail 'Repair requires Btrfs root, registered backup jobs, or an enrolled Discover deployment.'; fi
+if [[ $(findmnt --noheadings --output FSTYPE --mountpoint /) != btrfs ]]; then
+    if $repair; then fail 'System Backup repair requires a Btrfs root filesystem.'; fi
     exit 0
 fi
 account=$1
@@ -89,8 +85,8 @@ if $repair; then
     systemctl start "user@${uid}.service"
     source "$source_dir/install.sh"
     backup_install_collector "$source_dir"
-    if { [[ -e /etc/nexora/backup-jobs.json || -L /etc/nexora/backup-jobs.json ]] || $discover; } &&
-        confirm 'Also repair the registered independent backup jobs and report timers?'; then
+    if [[ -e /etc/nexora/backup-jobs.json || -L /etc/nexora/backup-jobs.json ]] &&
+        confirm 'Also repair independent System Backup and its report timer?'; then
         /usr/bin/bash "$source_dir/infra/install.sh" --repair
     fi
 fi

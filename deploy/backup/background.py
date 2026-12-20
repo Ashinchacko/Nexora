@@ -22,7 +22,7 @@ STATE = Path("/var/lib/nexora-backup-background")
 PROGRESS = Path("/var/lib/nexora-backup-progress")
 INFRA = Path("/usr/local/libexec/nexora-backup-infra")
 ACTIVE = {"queued", "running"}
-OPERATIONS = {"create", "run_backup", "run_sources"}
+OPERATIONS = {"create", "run_backup"}
 ID = re.compile(r"[0-9a-f]{32}")
 ROOT = 0
 
@@ -93,9 +93,15 @@ def write(path, value, group=None, exclusive=False):
         Path(temp).unlink(missing_ok=True)
 
 
+def is_system_operation(record):
+    return record.get("operation") == "create" or (
+        record.get("operation") == "run_backup" and record.get("scope") == "system-root"
+    )
+
+
 def visible(record):
     value = {key: record[key] for key in ("id", "operation", "status", "stage", "created_at_ms",
-            "started_at_ms", "finished_at_ms", "snapshot_id", "error", "results") if key in record}
+            "started_at_ms", "finished_at_ms", "snapshot_id", "error", "results", "scope") if key in record}
     if "error" in value:
         value["error"] = safe_error(value["error"])
     return value
@@ -136,7 +142,7 @@ def infra():
     sys.path.insert(0, str(INFRA))
     import engine
     import manual
-    if getattr(engine, "BACKGROUND_JOB_PROTOCOL", None) != 1:
+    if getattr(engine, "BACKGROUND_JOB_PROTOCOL", None) != 2:
         raise Rejected("The registered backup worker is outdated. Repair Backup Infrastructure on the server.")
     return engine, manual
 
@@ -144,10 +150,9 @@ def infra():
 def job_bindings(request, *, reject_busy=False):
     engine, manual = infra()
     jobs = engine.jobs_for_running()
-    batch = request["op"] == "run_sources"
-    identifiers = request["jobs"] if batch else [request["job"]]
+    identifiers = [request["job"]]
     try:
-        manual.units_for(jobs, identifiers, "server" if batch else "run")
+        manual.units_for(jobs, identifiers, "run")
     except ValueError as exc:
         raise Rejected(str(exc)) from exc
     if reject_busy:
@@ -164,8 +169,7 @@ def job_bindings(request, *, reject_busy=False):
             raise Rejected("A selected backup source already has an active or queued operation.")
     bindings = {}
     for name in identifiers:
-        policy = {key: value for key, value in jobs[name].items() if key not in
-                  {"external_last_success", "external_next", "calendar", "label", "retention"}}
+        policy = {key: value for key, value in jobs[name].items() if key not in {"calendar", "label", "retention"}}
         bindings[name] = hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
     return engine, jobs, bindings
 
@@ -204,6 +208,7 @@ def submit(helper, identifier, encoded):
         record = {"id": identifier, "uid": user.pw_uid, "login": user.pw_name, "request": request,
                   "operation": request["op"], "status": "queued", "stage": "queued",
                   "created_at_ms": helper.now(), "boot_id": helper.BOOT.read_text().strip(), "bindings": bindings}
+        record["scope"] = "system-root"
         write(STATE / f"{identifier}.json", record, exclusive=True)
         write(STATE / "active.json", {"id": identifier})
         persist(record, group, latest=True)
@@ -218,7 +223,7 @@ def submit(helper, identifier, encoded):
 def duplicate(helper, user, request, saved):
     if saved["uid"] != user.pw_uid or saved["request"] != request:
         raise Rejected("This operation ID was already used for another backup.")
-    answer(visible(observed(saved, helper)))
+    answer(visible(observed(saved, helper)) if is_system_operation(saved) else None)
 
 
 def verify_snapshot(helper, config, identifier, snapshot_id):
@@ -275,14 +280,12 @@ def registered(helper, record, stage):
     if bindings != record["bindings"]:
         raise Rejected("A configured source or destination changed. Review the current backup policy.")
     engine.directory(engine.STATE)
+    record["scope"] = "system-root"
     record["results"] = []
     for name in bindings:
         stage("checking_destination")
         outcome = {}
-        # Discover's own worker checks the update locks and holds its deployment
-        # lock. An outer update lock would make its safety check fail every run.
-        guard = contextlib.nullcontext() if jobs[name]["kind"] == "application" else maintenance_guard(helper)
-        with guard:
+        with maintenance_guard(helper):
             code = engine.run_job(jobs, name, "run", manual=True, observer=stage, result_record=outcome,
                                  owner=record["id"])
         item = {"id": name, "status": outcome.get("status", "failed")}
@@ -299,7 +302,7 @@ def registered(helper, record, stage):
         "verification_failed": "The backup artifact could not be verified.",
         "source_changed": "The backup source no longer matches the approved filesystem.",
         "source_unavailable": "The backup source is unavailable.",
-        "repository_changed": "The backup repository no longer matches the approved identity.",
+        "repository_changed": "The destination contains a mismatched backup manifest.",
     }
     failures = [item for item in record["results"] if "error" in item]
     if failures:
@@ -381,6 +384,8 @@ def main(args, helper):
                     if not admitted:
                         raise Rejected("Backup authorization is being recorded. Check status again.")
                     snapshot = read(path)
+            if snapshot is not None and not is_system_operation(snapshot):
+                snapshot = None
             snapshot = observed(snapshot, helper)
             answer(visible(snapshot) if snapshot is not None else None)
             return 0

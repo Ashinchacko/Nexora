@@ -192,8 +192,6 @@ def render_env(
         ),
     ):
         env = replace_once(env, old, new)
-    # A single backup policy owns the selected destination, schedule and retention.
-    env += "IMMICH_CONFIG_BACKUP_DATABASE_ENABLED=false\n"
     if not machine_learning:
         env += "IMMICH_CONFIG_MACHINE_LEARNING_ENABLED=false\n"
     return env.encode("utf-8")

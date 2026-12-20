@@ -94,7 +94,6 @@ internal fun RaidDeletionDialog(
                             Checkbox(confirmed, onCheckedChange = null)
                             Text("I confirm deletion of this RAID array.")
                         }
-                        Text("Final administrator authorization happens in the SSH terminal.")
                     } else if (review.ready) {
                         Text(error ?: if (loading) "Updating the review…" else
                             "A fresh review and an idle storage worker are required.")
@@ -109,7 +108,7 @@ internal fun RaidDeletionDialog(
                 onClick = { review?.let { onAuthorize(it, name, confirmed) } },
                 enabled = ready && !loading && review.confirmed(name, confirmed),
                 colors = ButtonDefaults.buttonColors(containerColor = errorColor, contentColor = MaterialTheme.colorScheme.onError),
-            ) { Text("Authorize in SSH") }
+            ) { Text("Authorize") }
         },
     )
 }

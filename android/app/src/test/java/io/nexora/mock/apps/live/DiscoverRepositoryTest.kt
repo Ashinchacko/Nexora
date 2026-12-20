@@ -30,30 +30,21 @@ class DiscoverRepositoryTest {
         val user = DiscoverMount("home", "/home/alex", "Home", "ext4", 100, true, "", "system")
         val network = DiscoverMount("share", "/net/photos", "Shares", "nfs", 100, false, "", "")
         val mounts = listOf(main, user, network)
-        val setup = ImmichSetup("main", "home", "main", mediaPath = "/Storage/main/Photos")
+        val setup = ImmichSetup("main", "home", mediaPath = "/Storage/main/Photos")
         assertTrue(setup.validFor(mounts))
         assertFalse(setup.copy(database = "share").validFor(mounts))
         assertFalse(setup.copy(mediaPath = "/Storage/main-other").validFor(mounts))
         assertFalse(setup.copy(mediaPath = "/Storage/main/../private").validFor(mounts))
-        assertFalse(setup.copy(backup = "", backupEnabled = true).validFor(mounts))
-        assertTrue(setup.copy(backup = "", backupEnabled = false).validFor(mounts))
         assertFalse(setup.copy(port = 90000).validFor(mounts))
     }
 
-    @Test fun inactiveBackupFieldsDoNotBlockInstallation() {
-        val withoutBackups = ImmichSetup("one", "two", "three", backupPath = "/backup",
-            backupEnabled = false, retention = -1, weeklyRetention = -1, monthlyRetention = -1)
-            .encode("install")
-        assertEquals("", withoutBackups.getString("backup"))
-        assertEquals("", withoutBackups.getString("backupPath"))
-        assertEquals(7, withoutBackups.getInt("retention"))
-        assertEquals(4, withoutBackups.getInt("weeklyRetention"))
-        assertEquals(3, withoutBackups.getInt("monthlyRetention"))
-
-        val weekly = ImmichSetup("one", "two", "three", backupFrequency = "weekly", retention = -1)
-            .encode("preflight")
-        assertEquals("weekly", weekly.getString("backupFrequency"))
-        assertEquals(7, weekly.getInt("retention"))
+    @Test fun setupDoesNotSendServerBackupFields() {
+        val setup = ImmichSetup("one", "two").encode("install")
+        for (field in listOf("backup", "backupPath", "backupEnabled", "backupFrequency", "retention")) {
+            assertFalse(setup.has(field))
+        }
+        assertEquals("one", setup.getString("media"))
+        assertEquals("two", setup.getString("database"))
     }
 
     @Test fun decodesPersistedJobLogsAndUnmanagedDeployment() {
@@ -64,7 +55,6 @@ class DiscoverRepositoryTest {
         }"""))
         assertEquals(DiscoverState.Unmanaged, response.state)
         assertNull(response.url)
-        assertEquals(1797782400L, response.backupAt)
         assertEquals(listOf(DiscoverLog("health", "Checking Immich.", 1797782500L)), response.log)
     }
 
@@ -80,7 +70,7 @@ class DiscoverRepositoryTest {
                     .put("jobId", "immich-1").put("url", "https://photos.example.test")
             }
         }
-        val accepted = repository.install(ImmichSetup("one", "two", "three"))
+        val accepted = repository.install(ImmichSetup("one", "two"))
         assertTrue(accepted.state.installing)
         assertTrue(runCatching { repository.status() }.isFailure)
         assertEquals(accepted, repository.cached())

@@ -982,7 +982,7 @@ configure_backup_infrastructure() {
     local source_dir
     source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
     if ! as_root /usr/bin/bash "$source_dir/deploy/backup/infra/install.sh" "$@" <&3; then
-        printf '%s\n' 'Independent Backup setup or startup was incomplete. Nexora installation continues.' >&2
+        printf '%s\n' 'Independent System Backup setup or startup was incomplete. Nexora installation continues.' >&2
     fi
 }
 

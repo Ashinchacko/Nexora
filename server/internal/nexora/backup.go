@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -23,10 +24,11 @@ func (a *api) backupRoutes(mux *http.ServeMux) {
 			return
 		}
 		now := a.now()
-		independent := readBackupReport(independentBackupReportPath, now)
+		independent := rootBackupReport(readBackupReport(independentBackupReportPath, now))
 		if report := readBackupReport(backupReportPath, now); report != nil {
 			var metadata map[string]json.RawMessage
 			if json.Unmarshal(report, &metadata) == nil && metadata != nil {
+				delete(metadata, "independent")
 				metadata["upgrade_restore_supported"] = json.RawMessage("false")
 				var helper unix.Stat_t
 				if unix.Lstat("/usr/local/libexec/nexora-system-backup", &helper) == nil &&
@@ -52,6 +54,47 @@ func (a *api) backupRoutes(mux *http.ServeMux) {
 		}
 		reply(w, http.StatusOK, result)
 	}))
+}
+
+// Filter reports written by older installed collectors as well as new ones.
+func rootBackupReport(raw json.RawMessage) json.RawMessage {
+	if raw == nil {
+		return nil
+	}
+	var report struct {
+		Version int               `json:"version"`
+		Status  string            `json:"status"`
+		At      int64             `json:"generated_at_ms"`
+		Jobs    []json.RawMessage `json:"jobs"`
+	}
+	if json.Unmarshal(raw, &report) != nil || len(report.Jobs) > 24 {
+		return nil
+	}
+	root := make([]json.RawMessage, 0, len(report.Jobs))
+	for _, rawJob := range report.Jobs {
+		var job struct {
+			Kind        string `json:"kind"`
+			Source      string `json:"source"`
+			Destination string `json:"destination"`
+		}
+		if json.Unmarshal(rawJob, &job) != nil || job.Source != "/" {
+			continue
+		}
+		local := job.Kind == "snapshot" && job.Destination == "/"
+		replica := job.Kind == "btrfs" && job.Destination != "/" && strings.HasPrefix(job.Destination, "/") && path.Clean(job.Destination) == job.Destination
+		if local || replica {
+			root = append(root, rawJob)
+		}
+	}
+	if len(root) == 0 {
+		report.Status = "not_configured"
+	}
+	report.Jobs = root
+	body, err := json.Marshal(report)
+	if err != nil {
+		return nil
+	}
+	return body
 }
 
 // Keep the independent job report available when a large restore-point list

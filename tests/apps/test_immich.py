@@ -74,7 +74,7 @@ class ImmichReleaseTest(unittest.TestCase):
         self.assertIn("DB_DATA_LOCATION='/mnt/ssd/immich-db'", env)
         self.assertIn("IMMICH_VERSION=v4.0.0", env)
         self.assertIn("TZ=Etc/GMT+4", env)
-        self.assertIn("IMMICH_CONFIG_BACKUP_DATABASE_ENABLED=false", env)
+        self.assertNotIn("IMMICH_CONFIG_BACKUP_DATABASE_ENABLED", env)
         self.assertNotIn("IMMICH_CONFIG_MACHINE_LEARNING_ENABLED=false", env)
         for name in immich.PROJECT_FILES:
             self.assertEqual(stat.S_IMODE((self.project / name).stat().st_mode), 0o600)

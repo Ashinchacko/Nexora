@@ -114,9 +114,7 @@ def inventory(home, extra):
 
 def selected(config, roots):
     result = {}
-    for role in ("database", "media", "backup"):
-        if role == "backup" and not config["backupEnabled"]:
-            continue
+    for role in ("database", "media"):
         root = next((r for r in roots if r["id"] == config[role]), None)
         require(root is not None, f"The selected {role} mount is missing or its identity changed.")
         start = Path(root["path"])

@@ -62,5 +62,5 @@ private fun JSONObject.time(key: String): Long? = when (val value = opt(key)) {
 }
 
 internal val BackupOperation.backgroundCreation: Boolean
-    get() = this is BackupOperation.Create || this is BackupOperation.RunSources ||
+    get() = this is BackupOperation.Create ||
         this is BackupOperation.RegisteredJob && !verify

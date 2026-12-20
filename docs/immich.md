@@ -7,11 +7,11 @@ Discover offers the Immich v4.0.0 deployment defined in the [reviewed catalog](.
 1. Pair Nexora with the server and enroll the Android SSH key for the Linux account that owns rootless Podman. Keep SSH restricted to the intended NetBird administrator peers.
 2. Run the Nexora installer and approve the optional Discover stage. It checks the local account and subordinate UID/GID ranges, installs missing Arch packages using the local pacman database, and verifies the rootless Compose provider. Nexora requires podman-compose 1.6.0 or newer for guarded bind mounts. Approve user lingering if the account's systemd user manager must stay available after SSH logout and start at boot.
 3. Optionally enable Nexora's Podman inventory and approve read-only visibility for the same account. Existing Podman policies and workloads stay under local administration.
-4. In **Apps → Discover → Immich**, choose the media, database and backup locations, review compatibility checks, and start installation. Use the existing Files unlock to choose a custom directory. Paths must stay within the selected mounted storage.
+4. In **Apps → Discover → Immich**, choose the media and database locations, review compatibility checks, and start installation. Use the existing Files unlock to choose a custom directory. Paths must stay within the selected mounted storage.
 
 Hosts need supported 64-bit Linux, two CPU cores, at least 6 GB of RAM, and sufficient local storage. 8 GB of RAM and SSD database storage are recommended. CPU machine learning requires the instruction support specified by the pinned Immich release. Machine learning enables facial recognition and smart search.
 
-Photo and database locations can be on different drives. PostgreSQL requires a writable local Btrfs, ext4 or XFS filesystem. Nexora creates dedicated `nexora-immich` data directories inside the selected parent folders. It will reuse only directories claimed by the exact saved job. The Nexora timer writes private, completed PostgreSQL dumps to the selected backup location. Daily runs occur at 03:30 in the selected time zone. Weekly runs occur at that time on Sundays. The default retains up to seven recent days, four weeks and three months of dumps, with overlapping periods deduplicated. Nexora disables Immich’s duplicate automatic database dump schedule through the supported system configuration setting. [Immich backup settings](https://docs.immich.app/install/config-file/) The app checks whether the database and backups share backing storage when it can identify the devices. A database backup covers metadata and account state. Protect the media files with a separate backup. RAID does not replace an independent backup.
+Photo and database locations can be on different drives. PostgreSQL requires a writable local Btrfs, ext4 or XFS filesystem. Nexora creates dedicated `nexora-immich` data directories inside the selected parent folders and reuses only directories claimed by the exact deployment job. Immich manages its own backup settings. For an earlier Nexora deployment, review Immich’s native backup setting before approving retirement of the old Nexora database dump timer. The retirement preserves existing dumps and the application’s configuration.
 
 ## Private HTTPS access
 
@@ -30,7 +30,6 @@ If a job fails, open Discover to see the last recorded stage. Correct the underl
 ```sh
 systemctl --user status nexora-immich.service
 systemctl --user status nexora-immich-install.service
-systemctl --user list-timers nexora-immich-backup.timer
 ```
 
 The Compose service verifies the recorded storage and deployment before boot startup. When data mounts are unavailable, restore them first and then start the service. Discover displays the installed release. Use a reviewed coordinated upgrade for Immich and its supporting containers. The registry update action stays unavailable for this deployment.

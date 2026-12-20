@@ -112,17 +112,24 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(record["results"], [{"id": "replica", "status": "failed", "error": "verification_failed"}])
         self.assertEqual(engine.run_job.call_args.kwargs["owner"], IDENTIFIER)
 
-    def test_discover_worker_owns_its_maintenance_guard(self):
-        record = {"id": IDENTIFIER, "request": {"op": "run_backup", "job": "immich-database"},
-                  "bindings": {"immich-database": "fingerprint"}}
+    def test_root_replica_uses_system_maintenance_guard(self):
+        record = {"id": IDENTIFIER, "request": {"op": "run_backup", "job": "root-replica"},
+                  "bindings": {"root-replica": "fingerprint"}}
         engine = SimpleNamespace(STATE=None, directory=Mock(), run_job=Mock(
             side_effect=lambda *args, result_record, **opts: result_record.update(status="succeeded", verified=True) or 0))
+        helper = self.helper(None)
         with (patch.object(background, "job_bindings", return_value=(engine, {
-                "immich-database": {"label": "Immich", "kind": "application"},
-        }, record["bindings"])), patch.object(background, "maintenance_guard") as guard):
-            background.registered(self.helper(None), record, Mock())
-        guard.assert_not_called()
-        self.assertEqual(record["results"], [{"id": "immich-database", "status": "succeeded"}])
+                "root-replica": {"label": "System root", "kind": "btrfs"},
+        }, record["bindings"])), patch.object(background, "maintenance_guard", return_value=nullcontext()) as guard):
+            background.registered(helper, record, Mock())
+        guard.assert_called_once_with(helper)
+        self.assertEqual(record["results"], [{"id": "root-replica", "status": "succeeded"}])
+
+    def test_obsolete_server_operations_are_hidden(self):
+        self.assertFalse(background.is_system_operation({"operation": "run_sources"}))
+        self.assertFalse(background.is_system_operation({"operation": "run_backup"}))
+        self.assertTrue(background.is_system_operation({"operation": "create"}))
+        self.assertTrue(background.is_system_operation({"operation": "run_backup", "scope": "system-root"}))
 
     def test_reboot_reports_interrupted_without_running_commands(self):
         with tempfile.TemporaryDirectory() as scratch:

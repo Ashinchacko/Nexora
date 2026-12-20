@@ -12,4 +12,4 @@ The Discover icon is a rasterization of the official Immich v4.0.0 logo by the I
 
 The unmodified release fixtures under tests/apps carry the same upstream license. A new Immich release requires review of its release assets, images, storage and configuration contracts before updating the catalog and release adapter together. The test fixtures are exact copies of the release assets that this adapter supports.
 
-[Setup schema](setup-schema.json) describes the typed options and defaults. [Deployment template](deployment-template.json) records the reviewed adapter, service boundaries, backup path and health checks. Only the Immich adapter can deploy a catalog entry.
+[Setup schema](setup-schema.json) describes the typed options and defaults. [Deployment template](deployment-template.json) records the reviewed adapter, service boundaries and health checks. Only the Immich adapter can deploy a catalog entry.

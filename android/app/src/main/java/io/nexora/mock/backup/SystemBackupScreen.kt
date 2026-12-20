@@ -65,7 +65,6 @@ internal sealed interface BackupOperation {
     data class Delete(val ids: List<Long>) : BackupOperation
     data class Compare(val id: Long) : BackupOperation
     data class RegisteredJob(val id: String, val verify: Boolean) : BackupOperation
-    data class RunSources(val ids: List<String>) : BackupOperation
     data class ApplyRegisteredSettings(
         val id: String, val calendar: String?, val retention: Map<String, Int>? = null,
     ) : BackupOperation
@@ -100,7 +99,6 @@ internal fun SystemBackupScreen(
     backupAccount: String? = null,
     onBackupPassword: (CharArray?) -> Unit = { it?.fill('\u0000') },
 ) {
-    var tab by rememberSaveable { mutableIntStateOf(0) }
     var filter by rememberSaveable { mutableStateOf(SnapshotFilter.All) }
     var page by rememberSaveable { mutableStateOf(BackupPage.Overview) }
     var create by remember { mutableStateOf(false) }
@@ -127,29 +125,27 @@ internal fun SystemBackupScreen(
     }
     val selected = snapshots.filter { it.id in selection && it.canDelete }
     val settingsEditable = available && state.canEditSettings
-    val jobs = state.registeredBackups.orEmpty().filter { it.system == (tab == 0) }
-    val manualJobs = jobs.filter { tab != 0 || !it.local }
+    val jobs = state.registeredBackups.orEmpty()
+    val manualJobs = jobs.filterNot { it.local }
     val jobsIdle = manualJobs.none { it.latest?.status in setOf("queued", "running") }
-    val canCreate = state.canCreateSnapshot && tab == 0 || available && state.canRunBackups && jobsIdle && manualJobs.isNotEmpty()
+    val canCreate = state.canCreateSnapshot || available && state.canRunBackups && jobsIdle && manualJobs.isNotEmpty()
     BackHandler(enabled = page != BackupPage.Overview || selection.isNotEmpty()) {
         if (page != BackupPage.Overview) page = BackupPage.Overview else selection = emptySet()
     }
 
     if (page == BackupPage.Settings) {
         SnapshotSettings(state.settings, state.settingValues, settingsEditable, { page = BackupPage.Overview },
-            { onOperation(BackupOperation.ApplySettings(it)) }, modifier, system = tab == 0, jobs = jobs,
+            { onOperation(BackupOperation.ApplySettings(it)) }, modifier, jobs = jobs,
             canEditJobs = available && state.canManageRegisteredSettings, onOperation = onOperation,
             operationStatus = state.result, onAttach = onAttach.takeIf { state.canAttach })
     } else if (page == BackupPage.Advanced) {
-        AdvancedBackupDetails(state, tab == 0, jobs, backupAccount, { page = BackupPage.Overview },
+        AdvancedBackupDetails(state, jobs, backupAccount, { page = BackupPage.Overview },
             onRepair, onOperation, modifier)
     } else {
         Column(modifier.fillMaxSize().padding(horizontal = 14.dp)) {
-            NexoraSegments(listOf("System Backup", "Server Backup"), tab, { tab = it; selection = emptySet() },
-                Modifier.fillMaxWidth())
             LazyColumn(contentPadding = PaddingValues(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (state.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                item { BackupHealthOverview(state, tab == 0, jobs) }
+                item { BackupHealthOverview(state, jobs) }
                 item {
                     PrimaryButton(onClick = { create = true }, enabled = canCreate,
                         modifier = Modifier.fillMaxWidth()) { Text("Create backup now") }
@@ -172,7 +168,7 @@ internal fun SystemBackupScreen(
                     state.helperStatus?.let { MetricLabel(it) }
                     MotionOutlinedButton(onClick = { page = BackupPage.Advanced }) { Text("Repair backup helper") }
                 }
-                if (state.canConfigure && tab == 0) item {
+                if (state.canConfigure) item {
                     MotionOutlinedButton(onClick = { configure = true }, enabled = available) {
                         Text("Configure system snapshots")
                     }
@@ -184,7 +180,6 @@ internal fun SystemBackupScreen(
                         MotionTextButton(onClick = onRefresh, enabled = !state.loading) { Text("Refresh") }
                     }
                 }
-                if (tab == 1) return@LazyColumn
                 if (snapshots.isNotEmpty() || state.canManage) item {
                     SectionTitle("Restore points")
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -231,7 +226,7 @@ internal fun SystemBackupScreen(
         }
     }
 
-    if (create && canCreate) ManualBackupSheet(system = tab == 0, canSnapshot = state.canCreateSnapshot,
+    if (create && canCreate) ManualBackupSheet(canSnapshot = state.canCreateSnapshot,
         jobs = manualJobs.takeIf { state.canRunBackups && jobsIdle }.orEmpty(), onDismiss = { create = false },
         onOperation = { operation -> create = false; onOperation(operation) })
     if (state.awaitingPassword) BackupAdministratorDialog(backupAccount, onBackupPassword)

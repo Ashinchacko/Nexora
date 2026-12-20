@@ -87,7 +87,6 @@ private fun stageName(stage: String): String = when (stage) {
     "stop" -> "Stopping containers"
     "restart" -> "Restarting containers"
     "health" -> "Verifying application health"
-    "backup" -> "Configuring database backups"
     "autostart" -> "Configuring automatic startup"
     "access" -> "Verifying private HTTPS access"
     "cleanup" -> "Cleaning up temporary files"
@@ -350,10 +349,7 @@ internal fun DiscoverScreen(
                     DiscoverSecondary(it.state.label + if (it.manualUpdate) " · Manual update required" else "")
                     if (it.version.isNotBlank()) DiscoverSecondary("Release ${it.version}")
                     if (it.message.isNotBlank()) DiscoverSecondary(it.message)
-                    if (it.backupMessage.isNotBlank()) {
-                        val backupTime = it.backupAt?.let(::discoverTime)
-                        DiscoverSecondary(listOfNotNull(backupTime, it.backupMessage).joinToString(" · "))
-                    }
+
                 }
                 statusHint?.let { DiscoverSecondary(it) }
                 if (snapshot?.state == DiscoverState.Ready && snapshot?.url != null && verified) {

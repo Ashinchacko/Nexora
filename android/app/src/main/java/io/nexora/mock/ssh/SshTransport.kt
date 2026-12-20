@@ -188,6 +188,14 @@ internal class SshTransport(context: Context) {
 
     fun storageProvisionReport(pairing: Pairing, attempt: SshConnectAttempt, allowed: () -> Boolean): String =
         fixedRequest(pairing, "/usr/bin/cat /run/nexora-storage-provision/status.json", attempt, null, allowed)
+
+    fun storageProvisionSubmit(
+        pairing: Pairing, request: String, attempt: SshConnectAttempt,
+        allowed: () -> Boolean, onPassword: () -> CharArray?,
+    ): String = sudoAuthorization(pairing, attempt, allowed, onPassword) { prompt ->
+        storageBackgroundAuthorizationCommand(request, prompt)
+    }
+
     fun backgroundBackupStatus(
         pairing: Pairing, operationId: String?, attempt: SshConnectAttempt, allowed: () -> Boolean,
     ): String {
@@ -201,11 +209,20 @@ internal class SshTransport(context: Context) {
         allowed: () -> Boolean, onPassword: () -> CharArray?,
     ): String {
         require(backupOperationId.matches(operationId) && payload.size in 1..8192)
+        val argument = Base64.getUrlEncoder().withoutPadding().encodeToString(payload)
+        return sudoAuthorization(pairing, attempt, allowed, onPassword) { prompt ->
+            "/usr/bin/sudo -k -S -p '$prompt' -- $backupHelper background-submit $operationId $argument"
+        }
+    }
+
+    private fun sudoAuthorization(
+        pairing: Pairing, attempt: SshConnectAttempt, allowed: () -> Boolean, onPassword: () -> CharArray?,
+        buildCommand: (String) -> String,
+    ): String {
         check(allowed())
         val token = UUID.randomUUID().toString().replace("-", "")
         val prompt = "[NEXORA_SUDO_$token]"
-        val argument = Base64.getUrlEncoder().withoutPadding().encodeToString(payload)
-        val command = "/usr/bin/sudo -k -S -p '$prompt' -- $backupHelper background-submit $operationId $argument"
+        val command = buildCommand(prompt)
         return withSession(pairing, checkNotNull(pairing.ssh), {}, attempt, separateChannelDeadline = true) { session ->
             val channel = session.openChannel("exec") as ChannelExec
             val deadline = timer.schedule({ attempt.close() }, 105, TimeUnit.SECONDS)
@@ -470,6 +487,12 @@ internal class SshTransport(context: Context) {
 internal fun storageAuthorizationCommand(request: String): String {
     require(request.matches(Regex("[A-Za-z0-9_-]{1,8192}")))
     return "/usr/bin/sudo -k -- /usr/bin/python3 -I -B /usr/local/libexec/nexora-storage-provision/engine.py submit $request"
+}
+
+internal fun storageBackgroundAuthorizationCommand(request: String, prompt: String): String {
+    require(request.matches(Regex("[A-Za-z0-9_-]{1,8192}")))
+    require(prompt.matches(Regex("\\[NEXORA_SUDO_[0-9a-f]{32}\\]")))
+    return "/usr/bin/sudo -k -S -p '$prompt' -- /usr/bin/python3 -I -B /usr/local/libexec/nexora-storage-provision/engine.py submit-background $request"
 }
 
 internal class DeviceIdentity(private val seed: ByteArray) : Identity {

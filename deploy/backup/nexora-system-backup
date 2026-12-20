@@ -55,7 +55,6 @@ def parsed_request(body):
         "delete": {"op", "ids"},
         "compare": {"op", "id"},
         "run_backup": {"op", "job"},
-        "run_sources": {"op", "jobs"},
         "verify_backup": {"op", "job"},
         "registered_schedule": {"op", "job", "calendar"},
         "settings": {"op", "settings"},
@@ -76,12 +75,6 @@ def parsed_request(body):
     if "job" in value and (not isinstance(value["job"], str) or
                            not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", value["job"])):
         raise Unavailable("Invalid registered backup ID.")
-    if "jobs" in value:
-        jobs = value["jobs"]
-        if not isinstance(jobs, list) or not 1 <= len(jobs) <= 25 or any(
-            not isinstance(job, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", job) for job in jobs
-        ) or len(set(jobs)) != len(jobs):
-            raise Unavailable("Invalid registered backup sources.")
     if "calendar" in value and value["calendar"] is not None and (
         not isinstance(value["calendar"], str) or not re.fullmatch(r"[A-Za-z0-9:*.,/~ -]{1,100}", value["calendar"])
     ):
@@ -326,16 +319,14 @@ def comparison(config, identifier):
 
 def apply(value):
     op = value["op"]
-    if op in {"run_backup", "verify_backup", "run_sources", "registered_schedule"}:
+    if op in {"run_backup", "verify_backup", "registered_schedule"}:
         helper = "/usr/local/libexec/nexora-backup-infra/engine.py"
         if op == "registered_schedule":
-            args = ["registered-schedule", value["job"], value["calendar"] or ""]
+            args = ["root-schedule", value["job"], value["calendar"] or ""]
             if "retention_counts" in value:
                 args.append(json.dumps(value["retention_counts"], ensure_ascii=True))
-        elif op == "run_sources":
-            args = ["launch", "server", *value["jobs"]]
         else:
-            args = ["launch", "verify" if op == "verify_backup" else "run", value["job"]]
+            args = ["root-launch", "verify" if op == "verify_backup" else "run", value["job"]]
         return subprocess.call(["/usr/bin/python3", "-I", "-B", helper, *args])
     if value["op"] == "configure":
         code = subprocess.call(["/usr/bin/systemd-inhibit", "--what=shutdown", "--mode=block",

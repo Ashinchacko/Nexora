@@ -13,7 +13,6 @@ import time
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import app_backup
 from app_common import Blocked, lock, private_dir, read_file, require, run, save
 import app_runtime as runtime
 import app_storage as storage
@@ -24,9 +23,9 @@ CATALOG = Path("/usr/local/lib/nexora/apps/catalog/immich")
 DEPLOY_LOCK = Path("/run/nexora-deploy.lock")
 ACTIVE = {"queued", "running"}
 AVAILABLE = {"ready", "access_required"}
-DEFAULTS = dict(media="", database="", backup="", mediaPath="", databasePath="", backupPath="",
-                timezone="Etc/UTC", ml=False, port=2283, backupEnabled=True,
-                backupFrequency="daily", retention=7, weeklyRetention=4, monthlyRetention=3)
+DEFAULTS = dict(media="", database="", mediaPath="", databasePath="", timezone="Etc/UTC", ml=False, port=2283)
+LEGACY_BACKUP_OPTIONS = {"backup", "backupPath", "backupEnabled", "backupFrequency", "retention",
+                         "weeklyRetention", "monthlyRetention"}
 ACCESS_REQUIRED = ("Immich is running locally. Configure a trusted, restricted NetBird HTTPS proxy "
                    "and verify first-run access before opening it.")
 
@@ -36,20 +35,14 @@ def options(payload):
             "Unknown or missing setup option.")
     config = DEFAULTS | payload
     require(all(type(config[k]) is type(v) for k, v in DEFAULTS.items())
-            and config["backupFrequency"] in ("daily", "weekly")
-            and 1024 <= config["port"] <= 65535 and 1 <= config["retention"] <= 30
-            and 0 <= config["weeklyRetention"] <= 52 and 0 <= config["monthlyRetention"] <= 24,
-            "Check the local port and backup settings.")
+            and 1024 <= config["port"] <= 65535, "Check the local port settings.")
     require(re.fullmatch(r"[A-Za-z0-9_+/-]{1,96}", config["timezone"]), "Choose an IANA time zone.")
     try:
         ZoneInfo(config["timezone"])
     except (ValueError, ZoneInfoNotFoundError):
         raise Blocked("Choose an IANA time zone available on the server.") from None
-    for role in ("media", "database", "backup"):
-        if role == "backup" and not config["backupEnabled"]:
-            require(not config[role] and not config["backupPath"], "Backup is disabled.")
-        else:
-            require(re.fullmatch("[a-f0-9]{64}", config[role]), "Choose a verified mount.")
+    for role in ("media", "database"):
+        require(re.fullmatch("[a-f0-9]{64}", config[role]), "Choose a verified mount.")
     return config
 
 
@@ -86,20 +79,12 @@ def default_timezone():
 def storage_checks(checks, config, roots):
     targets = storage.selected(config, roots)
     for role, (_, root) in targets.items():
-        reserve = {"media": 1, "database": 3, "backup": 1}
+        reserve = {"media": 1, "database": 3}
         needed = sum(reserve[k] for k, (_, r) in targets.items() if r["_uuid"] == root["_uuid"])
         runtime.check(checks, f"{role.capitalize()} space", root["availableBytes"] >= needed * 1024**3,
                       f"Allow at least {needed} GiB free on this filesystem for the selected roles.")
     db = targets["database"][1]
     runtime.check(checks, "Database storage", db["_ssd"], "A local SSD is recommended for PostgreSQL.", False)
-    if "backup" in targets:
-        dest = targets["backup"][1]
-        sources = [targets[k][1] for k in ("media", "database")]
-        independent = all(dest["_members"] and source["_members"]
-                          and not dest["_members"] & source["_members"] for source in sources)
-        runtime.check(checks, "Backup separation", independent,
-                      "Separate physical storage verified." if independent else
-                      "Backup shares a physical disk or independence is unknown. Use a separate disk.", False)
 
 
 class Worker:
@@ -116,9 +101,13 @@ class Worker:
             job = json.loads(read_file(self.job_file))
         except FileNotFoundError:
             return None
-        require(re.fullmatch(r"[a-f0-9]{32}", job["jobId"]) and options(job["config"]) == job["config"],
+        legacy = {key: value for key, value in job["config"].items() if key in LEGACY_BACKUP_OPTIONS}
+        current = {key: value for key, value in job["config"].items() if key not in LEGACY_BACKUP_OPTIONS}
+        if legacy:
+            job["retiredBackup"] = legacy
+        require(re.fullmatch(r"[a-f0-9]{32}", job["jobId"]) and options(current) == current,
                 "Review the saved deployment record.")
-        return job
+        return job | {"config": current}
 
     def record(self, job, state, stage, message):
         now = int(time.time())
@@ -176,7 +165,7 @@ class Worker:
     def response(self, job=None, *, roots=(), checks=(), ml=None, url="", ok=True):
         public = {key: job[key] for key in ("state", "jobId", "stage", "message", "version", "updatedAt",
                                              "startedAt", "completedAt", "operationFinishedAt", "service",
-                                             "config", "logs", "backupMessage", "backupAt")
+                                             "config", "logs")
                   if job and key in job}
         mounts = [{k: v for k, v in r.items() if not k.startswith("_")} for r in roots]
         ids = job.get("ids", {}) if job else {}
@@ -270,7 +259,8 @@ class Worker:
         with storage.locations(config, self.roots(), job["jobId"], create=create) as paths:
             inodes = {k: p.lstat().st_ino for k, p in paths.items()}
             if "inodes" in job:
-                require(inodes == job["inodes"], "A data directory changed. Review the storage configuration.")
+                require(inodes == {role: value for role, value in job["inodes"].items() if role != "backup"},
+                        "A data directory changed. Review the storage configuration.")
             else:
                 require(create, "The original data directory identities are unavailable.")
                 job["inodes"] = inodes
@@ -298,7 +288,7 @@ class Worker:
                 if check["required"]:
                     require(check["ok"], check["message"])
             stage("storage", "Verifying the selected mounted filesystems.")
-            stage("directories", "Claiming dedicated media, database and backup directories.")
+            stage("directories", "Claiming dedicated media and database directories.")
             with self.guarded(job, create="inodes" not in job) as paths:
                 private_dir(self.project)
                 private_dir(self.project / "cache")
@@ -330,11 +320,8 @@ class Worker:
             job["ids"] = runtime.wait_healthy(job)
             if not job.get("registered"):
                 stage("autostart", "Enabling mount-guarded startup in the user manager.")
-                runtime.enable(self.home, config)
+                runtime.enable(self.home)
                 job["registered"] = True
-            if config["backupEnabled"] and not job.get("backupAt"):
-                stage("backup", "Creating the first private PostgreSQL dump.")
-                self.backup(job)
             stage("access", "Verifying restricted HTTPS access over NetBird.")
             url = runtime.access(self.policy)
             if action == "install":
@@ -343,31 +330,11 @@ class Worker:
             self.record(job, "ready" if url else "access_required", "ready" if url else "access",
                         "Immich is ready." if url else ACCESS_REQUIRED)
 
-    def backup(self, job):
-        require(job.get("registered") and job["config"]["backupEnabled"], "Backup is disabled.")
-        with self.guarded(job) as paths:
-            current = runtime.containers(job["jobId"])
-            require(current == job["ids"] and runtime.healthy(job, current),
-                    "Backup requires the verified running database.")
-            app_backup.dump(paths["backup"], job, current[immich.CONTAINERS["database"]])
-            job.update(backupAt=int(time.time()), backupMessage="PostgreSQL dump completed.")
-            save(self.job_file, job)
-
     def execute(self, args):
         # systemd-run may start us while its SSH parent still holds the admission lock.
         with lock(self.folder / "admission.lock", wait=True):
             job = self.load()
             require(job, "No Immich deployment is registered.")
-            if args == ["backup"]:
-                try:
-                    with lock(DEPLOY_LOCK, system=True):
-                        maintenance()
-                        self.backup(job)
-                except Exception as exc:
-                    job["backupMessage"] = failure(exc)
-                    save(self.job_file, job)
-                    raise
-                return
             if args == ["autostart"]:
                 require(job.get("registered") and job["state"] not in ACTIVE,
                         "Review the unfinished deployment before automatic startup.")

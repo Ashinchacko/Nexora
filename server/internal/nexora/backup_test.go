@@ -37,6 +37,36 @@ func TestIndependentBackupReportKeepsMostRecentRestorePoints(t *testing.T) {
 	}
 }
 
+func TestRootBackupReportHidesLegacyServerBackupMetadata(t *testing.T) {
+	raw := json.RawMessage(`{"status":"configured","generated_at_ms":42,"version":1,"jobs":[
+		{"id":"replica","kind":"btrfs","source":"/","destination":"/archive","history":[{"status":"succeeded"}]},
+		{"id":"root","kind":"snapshot","source":"/","destination":"/"},
+		{"id":"data","kind":"btrfs","source":"/Storage/main","destination":"/archive"},
+		{"id":"folder","kind":"folder","source":"/srv","destination":"/private"},
+		{"id":"application","kind":"application","source":"/","destination":"/"},
+		{"id":"unsafe","kind":"btrfs","source":"/","destination":"/archive/../other"}
+	]}`)
+	var got struct {
+		Status string
+		Jobs   []struct {
+			ID      string
+			History []json.RawMessage
+		}
+	}
+	if err := json.Unmarshal(rootBackupReport(raw), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "configured" || len(got.Jobs) != 2 || got.Jobs[0].ID != "replica" ||
+		len(got.Jobs[0].History) != 1 || got.Jobs[1].ID != "root" {
+		t.Fatalf("unexpected root report: %+v", got)
+	}
+	raw = json.RawMessage(`{"status":"configured","jobs":[{"id":"data","kind":"snapshot","source":"/data","destination":"/data"}]}`)
+	if err := json.Unmarshal(rootBackupReport(raw), &got); err != nil ||
+		got.Status != "not_configured" || len(got.Jobs) != 0 {
+		t.Fatalf("retired-only report should be unconfigured: %+v, %v", got, err)
+	}
+}
+
 func TestBackupRouteReadOnlyAndAuthenticated(t *testing.T) {
 	handler := Handler(nil, nil, "fixture", nil)
 	for method, expected := range map[string]int{

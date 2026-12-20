@@ -47,14 +47,22 @@ class BackupDataTest {
         assertTrue(state.health.contains("Automatic snapshots" to "Disabled"))
     }
 
-    @Test fun disablingSchedulePreservesManualRetentionPayloadAndBatchScope() {
-        val settings = BackupOperation.ApplyRegisteredSettings("media", null, mapOf("daily" to 7))
+    @Test fun disablingRootSchedulePreservesManualRetentionPayload() {
+        val settings = BackupOperation.ApplyRegisteredSettings("root-replica", null, mapOf("daily" to 7))
         val schedule = JSONObject(settings.payload().toString(Charsets.UTF_8))
         assertTrue(schedule.has("calendar") && schedule.isNull("calendar"))
         assertEquals(7, schedule.getJSONObject("retention_counts").getInt("daily"))
-        val batch = BackupOperation.RunSources(listOf("media", "immich-database"))
-        val request = JSONObject(batch.payload().toString(Charsets.UTF_8))
-        assertEquals("run_sources", request.getString("op"))
-        assertEquals("immich-database", request.getJSONArray("jobs").getString(1))
+
+    }
+    @Test fun ignoresLegacyServerBackupSources() {
+        val jobs = decodeRegisteredBackups(JSONObject("""
+            {"version":1,"jobs":[
+                {"id":"root-replica","label":"Root","kind":"btrfs","source":"/","destination":"/Storage/Replica","history":[]},
+                {"id":"folder","kind":"folder","source":"/home","destination":"/Storage/Backup"},
+                {"id":"app","kind":"application","source":"/Storage/Apps","destination":"/Storage/Backup"},
+                {"id":"data","kind":"snapshot","source":"/Storage/Data","destination":"/Storage/Data"}
+            ]}
+        """.trimIndent()))
+        assertEquals(listOf("root-replica"), jobs.map { it.id })
     }
 }

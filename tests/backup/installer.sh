@@ -17,6 +17,7 @@ systemctl() {
 }
 backup_existing_layout() { [[ $1 == "$uuid" && $layout == existing ]]; }
 backup_new_layout() { [[ $layout == new ]]; }
+backup_create_initial_restore_point() { [[ $1 == "$uuid" ]] && printf 'initial root restore point\n' >> "$audit"; }
 backup_schedule_conflict() { [[ $cron == yes ]]; }
 backup_install_collector() { printf 'collector\n' >> "$audit"; }
 
@@ -56,6 +57,7 @@ grep -Fxq 'snapper -c root create-config /' "$audit"
 grep -Fq 'NUMBER_CLEANUP=yes NUMBER_LIMIT=10 NUMBER_LIMIT_IMPORTANT=5 TIMELINE_CREATE=yes' "$audit"
 grep -Fq 'TIMELINE_LIMIT_DAILY=7 TIMELINE_LIMIT_WEEKLY=4 TIMELINE_LIMIT_MONTHLY=0 TIMELINE_LIMIT_YEARLY=0' "$audit"
 grep -Fxq 'systemctl enable --now snapper-timeline.timer snapper-cleanup.timer' "$audit"
+grep -Fxq 'initial root restore point' "$audit"
 printf 'PASS new root uses requested retention and native timers\n'
 
 : > "$audit"

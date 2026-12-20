@@ -75,8 +75,6 @@ internal data class DiscoverSnapshot(
     val mlSupported: Boolean?,
     val manualUpdate: Boolean,
     val log: List<DiscoverLog>,
-    val backupMessage: String,
-    val backupAt: Long?,
 ) {
     companion object {
         fun decode(value: JSONObject): DiscoverSnapshot {
@@ -112,8 +110,6 @@ internal data class DiscoverSnapshot(
                     DiscoverLog(log.optString("stage").take(80), log.optString("message").take(300),
                         log.optLong("updatedAt", 0).takeIf { it in 1..253_402_300_799 })
                 }.filter { it.stage.isNotBlank() || it.message.isNotBlank() },
-                value.optString("backupMessage").take(300),
-                value.optLong("backupAt", 0).takeIf { it in 1..253_402_300_799 },
             )
         }
     }
@@ -122,49 +118,28 @@ internal data class DiscoverSnapshot(
 internal data class ImmichSetup(
     val media: String,
     val database: String,
-    val backup: String,
     val mediaPath: String = "",
     val databasePath: String = "",
-    val backupPath: String = "",
     val timezone: String = "Etc/UTC",
     val ml: Boolean = false,
     val port: Int = 2283,
-    val backupEnabled: Boolean = true,
-    val backupFrequency: String = "daily",
-    val retention: Int = 7,
-    val weeklyRetention: Int = 4,
-    val monthlyRetention: Int = 3,
 ) {
     fun encode(action: String): JSONObject = JSONObject()
         .put("action", action)
         .put("media", media)
         .put("database", database)
-        .put("backup", if (backupEnabled) backup else "")
         .put("mediaPath", mediaPath)
         .put("databasePath", databasePath)
-        .put("backupPath", if (backupEnabled) backupPath else "")
         .put("timezone", timezone)
         .put("ml", ml)
         .put("port", port)
-        .put("backupEnabled", backupEnabled)
-        .put("backupFrequency", if (backupEnabled) backupFrequency else "daily")
-        .put("retention", if (backupEnabled && backupFrequency == "daily") retention else 7)
-        .put("weeklyRetention", if (backupEnabled) weeklyRetention else 4)
-        .put("monthlyRetention", if (backupEnabled) monthlyRetention else 3)
 
     fun validFor(mounts: List<DiscoverMount>): Boolean {
         val targets = mounts.associateBy(DiscoverMount::id)
         val mediaMount = targets[media] ?: return false
         val dbMount = targets[database]?.takeIf(DiscoverMount::database) ?: return false
         if (!validDiscoverFolder(mediaMount.path, mediaPath) || !validDiscoverFolder(dbMount.path, databasePath)) return false
-        if (backupEnabled) {
-            val backupMount = targets[backup] ?: return false
-            if (!validDiscoverFolder(backupMount.path, backupPath) ||
-                backupFrequency !in setOf("daily", "weekly") ||
-                (backupFrequency == "daily" && retention !in 1..30) ||
-                weeklyRetention !in 0..52 || monthlyRetention !in 0..24
-            ) return false
-        }
+
         return port in 1024..65535 && timezone in ZoneId.getAvailableZoneIds()
     }
 }

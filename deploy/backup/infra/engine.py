@@ -16,6 +16,13 @@ import time
 import uuid
 from pathlib import Path, PurePosixPath
 
+# Python isolated mode omits the entry point directory from its import path.
+_module_dir = str(Path(__file__).resolve().parent)
+if _module_dir not in sys.path:
+    sys.path.insert(0, _module_dir)
+
+from scope import is_root_job
+
 POLICY = Path("/etc/nexora/backup-jobs.json")
 STATE = Path("/var/lib/nexora-backup-jobs")
 REPORT = Path("/run/nexora-backup-infra")
@@ -23,12 +30,11 @@ BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 JOB_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 ARTIFACT = re.compile(r"[A-Za-z0-9_.:-]{1,96}")
 ENV = {"PATH": "/usr/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
-KINDS = {"folder", "btrfs", "snapshot"}
-BACKGROUND_JOB_PROTOCOL = 1
+BACKGROUND_JOB_PROTOCOL = 2
 STAGES = {"checking_destination", "backing_up", "snapshotting", "sending", "receiving", "verifying", "retention"}
 ERRORS = {
     "destination_absent", "destination_unavailable", "destination_changed", "destination_full",
-    "source_unavailable", "source_changed", "insufficient_space", "repository_unavailable", "repository_changed",
+    "source_unavailable", "source_changed", "insufficient_space", "repository_changed",
     "verification_failed", "unsupported", "configuration_invalid", "operation_failed", "retention_failed",
 }
 
@@ -75,26 +81,25 @@ def load_jobs():
     raw = trusted_json(POLICY, 128 * 1024, missing={"version": 1, "jobs": []})
     if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("jobs"), list):
         raise ValueError("Unsupported backup policy.")
-    jobs = {}
+    jobs, seen = {}, set()
     if len(raw["jobs"]) > 24:
         raise ValueError("Too many backup jobs.")
     for job in raw["jobs"]:
         if not isinstance(job, dict):
             raise ValueError("Invalid backup policy.")
         name = job.get("id")
-        kind = job.get("kind")
+        if not isinstance(name, str) or not JOB_ID.fullmatch(name) or name in seen:
+            raise ValueError("Invalid backup job identifier.")
+        seen.add(name)
+        if not is_root_job(job):
+            # Keep retired rows in the private policy so storage guards still recognize their devices.
+            continue
         calendar = job.get("calendar")
-        if (not isinstance(name, str) or not JOB_ID.fullmatch(name) or name in jobs
-                or not isinstance(kind, str) or kind not in KINDS
-                or not bounded(job.get("label"), 96)
+        if (not bounded(job.get("label"), 96)
                 or not absolute(job.get("source")) or not absolute(job.get("destination"))
                 or not valid_identity(job.get("source_identity")) or not valid_identity(job.get("destination_identity"))
                 or (calendar is not None and not bounded(calendar, 120))):
             raise ValueError("Invalid backup job.")
-        if kind == "folder" and job["source"] == "/":
-            raise ValueError("Select an individual folder instead of the whole system.")
-        if kind == "snapshot" and (job["source"] != job["destination"] or job["source_identity"] != job["destination_identity"]):
-            raise ValueError("A local snapshot must use its source filesystem.")
         jobs[name] = job
     return jobs
 
@@ -131,7 +136,11 @@ def directory(path, mode=0o700, group=None):
 
 @contextlib.contextmanager
 def locked(name, *, wait=False):
-    with (STATE / name).open("a", encoding="ascii") as handle:
+    fd = os.open(STATE / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise ValueError("Unsafe backup operation lock.")
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -167,15 +176,7 @@ def next_time(name):
 
 
 def jobs_for_running():
-    from applications import ID, describe
-    jobs = load_jobs()
-    app, project = describe()
-    for job in jobs.values():
-        if project is not None and job["kind"] == "folder" and job["source"] == project:
-            job["application"] = "Immich configuration"
-    if app is not None and ID not in jobs:
-        jobs[ID] = app
-    return jobs
+    return load_jobs()
 
 
 def history(name):
@@ -200,6 +201,8 @@ def reconciled(entries, name, boot_id):
 
 def report_rows(jobs, boot_id):
     for name, policy in jobs.items():
+        if not is_root_job(policy):
+            continue
         entries = reconciled(history(name), name, boot_id)
         recent = entries[0] if entries else None
         last = next((entry.get("finished_at_ms") for entry in entries
@@ -207,13 +210,10 @@ def report_rows(jobs, boot_id):
         row = {
             "id": name, "label": policy["label"], "kind": policy["kind"], "source": policy["source"],
             "destination": policy["destination"], "calendar": policy.get("calendar"),
-            "next_at_ms": (parse_time(policy.get("external_next")) if policy["kind"] == "application"
-                           else next_time(name) if policy.get("calendar") else None),
-            "last_success_ms": max(last or 0, policy.get("external_last_success") or 0) or None,
+            "next_at_ms": next_time(name) if policy.get("calendar") else None,
+            "last_success_ms": last,
             "latest": recent, "history": entries[:8],
         }
-        if "application" in policy:
-            row["application"] = policy["application"]
         if policy["kind"] == "snapshot":
             row["retention"] = policy.get("retention", {})
         yield row
@@ -244,18 +244,17 @@ def publish_if_available(jobs):
 
 def runner(kind, action):
     name, call = {
-        ("folder", "run"): ("folders", "run_folder"),
-        ("folder", "verify"): ("folders", "verify_folder"),
         ("btrfs", "run"): ("replication", "run_replication"),
         ("btrfs", "verify"): ("replication", "verify_replication"),
         ("snapshot", "run"): ("local_snapshot", "run_snapshot"),
-        ("application", "run"): ("applications", "run_database"),
     }[kind, action]
     return getattr(importlib.import_module(name), call)
 
 
 def run_job(jobs, name, action, *, manual=False, observer=None, result_record=None, owner=None):
     policy = jobs[name]
+    if not is_root_job(policy):
+        raise ValueError("Only backups of the system root filesystem are supported.")
     with locked("operation.lock", wait=True) as admitted:
         if not admitted:
             print("A backup operation is already active.", file=sys.stderr)
@@ -327,17 +326,15 @@ def main(args):
     os.umask(0o077)
     os.environ.clear()
     os.environ.update(ENV)
-    # Python isolated mode omits the entry point directory from its import path.
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
     import manual
     try:
         directory(STATE)
-        if len(args) in {3, 4} and args[0] == "registered-schedule" and JOB_ID.fullmatch(args[1]):
+        if len(args) in {3, 4} and args[0] == "root-schedule" and JOB_ID.fullmatch(args[1]):
             retention = manual.retention_settings(json.loads(args[3])) if len(args) == 4 else None
             manual.set_schedule(sys.modules[__name__], args[1], args[2] or None, retention)
             return 0
         jobs = jobs_for_running()
-        if len(args) >= 3 and args[0] == "launch" and all(JOB_ID.fullmatch(name) for name in args[2:]):
+        if len(args) >= 3 and args[0] == "root-launch" and all(JOB_ID.fullmatch(name) for name in args[2:]):
             action, identifiers = args[1], args[2:]
             active = manual.policy.checked_call("/usr/bin/systemctl", "list-units", "--all", "--plain",
                 "--no-legend", "--no-pager", "--state=activating,active,deactivating", "nexora-backup-*@*.service")
@@ -350,7 +347,7 @@ def main(args):
         if len(args) == 2 and args[0] == "validate":
             return 0 if args[1] in jobs else 1
         if len(args) == 2 and args[0] in {"run", "manual", "verify"} and args[1] in jobs and (
-            args[0] != "verify" or jobs[args[1]]["kind"] not in {"snapshot", "application"}
+            args[0] != "verify" or jobs[args[1]]["kind"] == "btrfs"
         ):
             return run_job(jobs, args[1], "run" if args[0] == "manual" else args[0], manual=args[0] == "manual")
     except (OSError, KeyError, manual.policy.PolicyError):

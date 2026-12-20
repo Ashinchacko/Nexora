@@ -19,7 +19,6 @@ import immich
 ENTRY = "/usr/local/bin/nexora-apps"
 INSTALL = "nexora-immich-install.service"
 SERVICE = "nexora-immich.service"
-TIMER = "nexora-immich-backup.timer"
 PODMAN = "/usr/bin/podman"
 SYSTEMCTL = ("/usr/bin/systemctl", "--user")
 X86_V2 = {"cx16", "lahf_lm", "popcnt", "pni", "ssse3", "sse4_1", "sse4_2"}
@@ -159,7 +158,7 @@ def access(policy):
         return ""
 
 
-def unit_files(config):
+def unit_files():
     base = f"""[Unit]
 Description=Nexora Immich guarded startup
 
@@ -173,37 +172,14 @@ RemainAfterExit=yes
 [Install]
 WantedBy=default.target
 """
-    units = {SERVICE: base}
-    if config["backupEnabled"]:
-        day = "Sun " if config["backupFrequency"] == "weekly" else ""
-        units["nexora-immich-backup.service"] = f"""[Unit]
-Description=Nexora Immich database backup
-After={SERVICE}
-
-[Service]
-Type=oneshot
-UMask=0077
-ExecStart={ENTRY} backup
-TimeoutStartSec=65min
-"""
-        units[TIMER] = f"""[Unit]
-Description=Nexora Immich database backup schedule
-
-[Timer]
-OnCalendar={day}*-*-* 03:30:00 {config["timezone"]}
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-"""
-    return units
+    return {SERVICE: base}
 
 
-def enable(home, config):
+def enable(home):
     folder = home / ".config/systemd/user"
     require(folder.resolve() == folder, "Review the user systemd directory.")
     folder.mkdir(parents=True, exist_ok=True)
-    for name, text in unit_files(config).items():
+    for name, text in unit_files().items():
         path = folder / name
         if os.path.lexists(path):
             require(not path.is_symlink() and path.is_file() and path.read_text() == text,
@@ -213,8 +189,3 @@ def enable(home, config):
     run(*SYSTEMCTL, "daemon-reload")
     run(*SYSTEMCTL, "enable", SERVICE)
     require(run(*SYSTEMCTL, "is-enabled", SERVICE) == "enabled", "Enable guarded Immich startup.")
-    if config["backupEnabled"]:
-        run(*SYSTEMCTL, "enable", "--now", TIMER)
-        require(run(*SYSTEMCTL, "is-enabled", TIMER) == "enabled"
-                and run(*SYSTEMCTL, "is-active", TIMER) == "active",
-                "The database backup schedule is unavailable.")

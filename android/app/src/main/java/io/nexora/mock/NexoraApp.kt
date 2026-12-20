@@ -46,6 +46,7 @@ import io.nexora.mock.auth.PairedConnection
 import io.nexora.mock.auth.AuthState
 import io.nexora.mock.auth.AuthResult
 import io.nexora.mock.auth.SshTarget
+import io.nexora.mock.backup.BackupAdministratorDialog
 import io.nexora.mock.backup.BackupState
 import io.nexora.mock.backup.SystemBackupModel
 import io.nexora.mock.backup.SystemBackupScreen
@@ -100,6 +101,7 @@ internal fun restoreRoutes(stack: List<String>, drives: Set<String>, arrays: Set
     for (old in stack) {
         val route = when {
             old == "More" -> "Settings"
+            old == "Authorize storage" -> "Storage"
             old.startsWith("volume:") || old.startsWith("drive:") -> {
                 val id = old.substringAfter(':')
                 val resolved = aliases[id] ?: id
@@ -125,10 +127,9 @@ private const val NOTIFICATION_PERMISSION = "Notification permission"
 private const val TEST_NOTIFICATION = "Test Notification"
 private const val UPDATE_SESSION = "Update session"
 private const val BACKUP_SESSION = "Snapshot operation"
-private const val STORAGE_AUTHORIZATION = "Authorize storage"
 private val notificationRoutes = setOf(NOTIFICATIONS, NOTIFICATION_SETTINGS, NOTIFICATION_PERMISSION, TEST_NOTIFICATION)
 private fun rootFor(route: String) = when {
-    route in sections || route == "Logs" || route == FAILED || route == STORAGE_AUTHORIZATION || route.startsWith("unit:") ||
+    route in sections || route == "Logs" || route == FAILED || route.startsWith("unit:") ||
         route.startsWith("drive:") || route.startsWith("array:") -> Destination.System
     route == "Apps" -> Destination.Apps
     route == "Terminal" -> Destination.Terminal
@@ -233,10 +234,18 @@ internal fun NexoraApp(
         }
     }
     val provisionState by provisioning.state.collectAsStateWithLifecycle()
-    val provisionVisible = route == "Storage" || route == STORAGE_AUTHORIZATION ||
-        route.startsWith("drive:") || route.startsWith("array:")
+    val provisionVisible = route == "Storage" || route.startsWith("drive:") || route.startsWith("array:")
     LaunchedEffect(provisioning, lifecycle, provisionVisible) {
-        if (provisionVisible) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { provisioning.observe() }
+        if (provisionVisible) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            try {
+                provisioning.observe()
+            } finally {
+                provisioning.leaveStorage()
+            }
+        }
+    }
+    if (provisionVisible && provisionState.awaitingPassword) {
+        BackupAdministratorDialog(provisionState.account, provisioning::providePassword, purpose = "storage operation")
     }
     val observedPhysicalIds = remember(provisioning) { mutableSetOf<String>() }
     var physicalBaseline by remember(provisioning) { mutableStateOf(false) }
@@ -290,11 +299,10 @@ internal fun NexoraApp(
         val deletedFilesystems = provisionState.jobs
             .filter { it.isDeletion && it.status == "succeeded" }.mapNotNull { it.fsid }.toSet()
         for (job in provisionState.jobs) {
-            if (job.isDeletion) continue
+            if (job.isDeletion || job.isScrub) continue
             val type = when (job.status) {
                 "succeeded" -> ServerEventType.STORAGE_PROVISIONED
-                "failed", "partial", "interrupted" -> if (job.stage == "snapshot") ServerEventType.BACKUP_FAILED
-                    else ServerEventType.STORAGE_PROVISION_FAILED
+                "failed", "partial", "interrupted" -> ServerEventType.STORAGE_PROVISION_FAILED
                 else -> continue
             }
             storageEvent("job:${job.id}", type, job.finished ?: provisionState.serverAt,
@@ -532,8 +540,7 @@ internal fun NexoraApp(
             backOffset = 0f
         }
     }
-    val terminalInsetsRoute = route == "Terminal" || route == UPDATE_SESSION || route == BACKUP_SESSION ||
-        route == STORAGE_AUTHORIZATION
+    val terminalInsetsRoute = route == "Terminal" || route == UPDATE_SESSION || route == BACKUP_SESSION
     val terminalImeVisible = terminalInsetsRoute && WindowInsets.isImeVisible
     PredictiveBackHandler(enabled = stack.size > 1 && profile != null && !terminalImeVisible) { events ->
         previewBack(events, ::back)
@@ -755,36 +762,14 @@ internal fun NexoraApp(
                         provision = provisionState, provisionAccount = provisionState.account,
                         refreshProvision = provisioning::refresh,
                         submitProvision = { plan ->
-                            if (provisioning.submit(plan)) open(STORAGE_AUTHORIZATION) else provisioning.refresh()
+                            provisioning.submit(plan).also { if (!it) provisioning.refresh() }
                         },
-                        openProvisionAuthorization = {
-                            if (provisioning.payload() != null) open(STORAGE_AUTHORIZATION) else provisioning.discard()
-                        },
-                        discardProvisionAuthorization = provisioning::discard,
                         requestScrub = { array, cancel ->
-                            if (provisioning.submitScrub(array, cancel)) open(STORAGE_AUTHORIZATION) else provisioning.refresh()
+                            if (!provisioning.submitScrub(array, cancel)) provisioning.refresh()
                         },
                         requestDeletion = { review, name, confirmed ->
-                            if (provisioning.submitDeletion(review, name, confirmed)) {
-                                open(STORAGE_AUTHORIZATION)
-                                true
-                            } else {
-                                provisioning.refresh()
-                                false
-                            }
+                            provisioning.submitDeletion(review, name, confirmed).also { if (!it) provisioning.refresh() }
                         })
-                    route == STORAGE_AUTHORIZATION -> {
-                        val payload = provisioning.payload()
-                        if (payload != null) {
-                            SystemUpdateTerminal(auth.session.id, connection.pairing, allowTerminal,
-                                terminalImeVisible, ::back, content, storageAuthorization = payload)
-                        } else {
-                            Column(content.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                MetricLabel("Return to Storage to check the server’s recorded job.")
-                                MotionTextButton(onClick = ::back) { Text("Back to Storage") }
-                            }
-                        }
-                    }
                     route == "Network" || route.startsWith("metric:") -> ResourceScreen(raid, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
                         prefs.range, network, { range -> model.display { it.copy(range = range) } },
                         { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory)

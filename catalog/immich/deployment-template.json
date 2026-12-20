@@ -15,8 +15,7 @@
   ],
   "storage": {
     "media": {"environment": "UPLOAD_LOCATION", "target": "/data"},
-    "database": {"environment": "DB_DATA_LOCATION", "target": "/var/lib/postgresql/data", "filesystems": ["btrfs", "ext4", "xfs"]},
-    "backups": {"uses": "pg_dump", "enabledByDefault": true}
+    "database": {"environment": "DB_DATA_LOCATION", "target": "/var/lib/postgresql/data", "filesystems": ["btrfs", "ext4", "xfs"]}
   },
   "environment": {"timezone": "TZ"},
   "health": {"containers": "all", "application": "/api/server/ping"},

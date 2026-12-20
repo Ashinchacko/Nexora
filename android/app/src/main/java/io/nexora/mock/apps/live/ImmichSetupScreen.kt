@@ -29,7 +29,6 @@ import io.nexora.mock.design.MotionOutlinedButton
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.NexoraSearchBar
-import io.nexora.mock.design.NexoraSegments
 import io.nexora.mock.design.PrimaryButton
 import io.nexora.mock.design.formatBytes
 import io.nexora.mock.design.shadedSurface
@@ -39,7 +38,6 @@ import java.time.ZoneId
 private enum class StoragePurpose(val title: String) {
     Media("Photo and video storage"),
     Database("Database storage"),
-    Backup("Database backup storage"),
 }
 
 @Composable
@@ -59,20 +57,11 @@ internal fun ImmichSetupScreen(
     val databaseDefault = snapshot.mounts.firstOrNull(DiscoverMount::database)?.id.orEmpty()
     var media by rememberSaveable { mutableStateOf(mediaDefault) }
     var database by rememberSaveable { mutableStateOf(databaseDefault) }
-    var backup by rememberSaveable {
-        mutableStateOf(snapshot.mounts.firstOrNull { it.id != databaseDefault }?.id ?: mediaDefault)
-    }
     var mediaPath by rememberSaveable { mutableStateOf("") }
     var databasePath by rememberSaveable { mutableStateOf("") }
-    var backupPath by rememberSaveable { mutableStateOf("") }
     var timezone by rememberSaveable { mutableStateOf(snapshot.defaultTimezone) }
     var ml by rememberSaveable { mutableStateOf(snapshot.mlSupported == true) }
     var port by rememberSaveable { mutableStateOf("2283") }
-    var backupEnabled by rememberSaveable { mutableStateOf(true) }
-    var backupFrequency by rememberSaveable { mutableStateOf("daily") }
-    var retention by rememberSaveable { mutableStateOf("7") }
-    var weeklyRetention by rememberSaveable { mutableStateOf("4") }
-    var monthlyRetention by rememberSaveable { mutableStateOf("3") }
     var mountPicker by rememberSaveable { mutableStateOf<StoragePurpose?>(null) }
     var filePicker by rememberSaveable { mutableStateOf<StoragePurpose?>(null) }
     var timezonePicker by rememberSaveable { mutableStateOf(false) }
@@ -81,21 +70,18 @@ internal fun ImmichSetupScreen(
         mount.id == when (purpose) {
             StoragePurpose.Media -> media
             StoragePurpose.Database -> database
-            StoragePurpose.Backup -> backup
         }
     }
 
     fun path(purpose: StoragePurpose) = when (purpose) {
         StoragePurpose.Media -> mediaPath
         StoragePurpose.Database -> databasePath
-        StoragePurpose.Backup -> backupPath
     }
 
     fun changePath(purpose: StoragePurpose, value: String) {
         when (purpose) {
             StoragePurpose.Media -> mediaPath = value
             StoragePurpose.Database -> databasePath = value
-            StoragePurpose.Backup -> backupPath = value
         }
     }
 
@@ -104,20 +90,12 @@ internal fun ImmichSetupScreen(
         when (purpose) {
             StoragePurpose.Media -> media = value
             StoragePurpose.Database -> database = value
-            StoragePurpose.Backup -> backup = value
         }
     }
 
-    val setup = ImmichSetup(media, database, backup, mediaPath, databasePath, backupPath,
-        timezone, ml && snapshot.mlSupported == true, port.toIntOrNull() ?: 0,
-        backupEnabled, backupFrequency, retention.toIntOrNull() ?: -1, weeklyRetention.toIntOrNull() ?: -1,
-        monthlyRetention.toIntOrNull() ?: -1)
+    val setup = ImmichSetup(media, database, mediaPath, databasePath,
+        timezone, ml && snapshot.mlSupported == true, port.toIntOrNull() ?: 0)
     val databaseMount = selected(StoragePurpose.Database)
-    val backupMount = selected(StoragePurpose.Backup)
-    val sharedStorage = databaseMount != null && backupMount != null && (
-        databaseMount.id == backupMount.id || (databaseMount.deviceGroup.isNotBlank() &&
-            databaseMount.deviceGroup == backupMount.deviceGroup)
-        )
     val compatibility = validation?.checks?.takeIf { it.isNotEmpty() } ?: snapshot.checks
 
     DiscoverPage("Set up Immich", back) {
@@ -147,26 +125,6 @@ internal fun ImmichSetupScreen(
             { mountPicker = StoragePurpose.Database }, { filePicker = StoragePurpose.Database },
             { changePath(StoragePurpose.Database, "") })
 
-        SetupSection("Database backups") {
-            ToggleSetting("Enable database backups", backupEnabled, !busy) { backupEnabled = it }
-            if (backupEnabled) {
-                StorageField(StoragePurpose.Backup, backupMount, backupPath, !busy, verified, files != null || unlockFiles != null,
-                    { mountPicker = StoragePurpose.Backup }, { filePicker = StoragePurpose.Backup },
-                    { changePath(StoragePurpose.Backup, "") })
-                if (sharedStorage) {
-                    DiscoverSecondary("The database and backups share storage. Use a separate drive for better protection.")
-                }
-                Text("Backup frequency", style = MaterialTheme.typography.bodyMedium)
-                NexoraSegments(listOf("Daily", "Weekly"), if (backupFrequency == "daily") 0 else 1,
-                    { if (!busy) backupFrequency = if (it == 0) "daily" else "weekly" }, Modifier.fillMaxWidth())
-                if (backupFrequency == "daily") {
-                    NumberSetting("Daily retention", retention, !busy, 1..30) { retention = it }
-                }
-                NumberSetting("Weekly retention", weeklyRetention, !busy, 0..52) { weeklyRetention = it }
-                NumberSetting("Monthly retention", monthlyRetention, !busy, 0..24) { monthlyRetention = it }
-                DiscoverSecondary("Database backups do not back up photos and videos. RAID does not replace independent backups.")
-            }
-        }
         SetupSection("Application settings") {
             MotionOutlinedButton({ timezonePicker = true }, enabled = !busy) { Text("Timezone · $timezone") }
             ToggleSetting("Machine learning", ml && snapshot.mlSupported == true, enabled = !busy && snapshot.mlSupported == true) {

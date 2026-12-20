@@ -1,11 +1,9 @@
 """No real provider, service, network, block device or host configuration calls."""
 from contextlib import nullcontext
-import gzip
 import json
 import os
 from pathlib import Path
 import stat
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,7 +11,6 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "deploy/apps"))
-import app_backup
 from app_common import Blocked, lock, save
 import app_runtime as runtime
 import app_storage as storage
@@ -32,7 +29,7 @@ class Fixture(unittest.TestCase):
         self.root = dict(id="a" * 64, path=str(self.home), availableBytes=8 * 1024**3,
                          filesystem="ext4", _mount=storage.mounted_id(fd), _members={"disk1"},
                          _ssd=True, _uuid="fixture")
-        self.config = worker.options(dict(media="a" * 64, database="a" * 64, backup="a" * 64,
+        self.config = worker.options(dict(media="a" * 64, database="a" * 64,
                                           timezone="Etc/UTC", ml=True))
         self.job = dict(jobId="a1" * 16, action="install", version=immich.VERSION,
                         config=self.config, registered=False, state="queued", stage="queued")
@@ -50,7 +47,7 @@ class StorageTest(Fixture):
         with storage.locations(self.config, [self.root]) as paths:
             self.assertFalse(any(p.exists() for p in paths.values()))
         with storage.locations(self.config, [self.root], self.job["jobId"], create=True) as paths:
-            self.assertEqual(len(set(paths.values())), 3)
+            self.assertEqual(set(paths), {"media", "database"})
             self.assertTrue(all(p.is_dir() for p in paths.values()))
         for job in (None, "c" * 32):
             with self.assertRaises(Blocked), storage.locations(self.config, [self.root], job):
@@ -99,13 +96,10 @@ class StorageTest(Fixture):
                    options="rw", fstype="ext4", fsroot="/", label="General_Storage")
         self.assertEqual(storage.candidate(self.home, row, {})["name"], "General_Storage")
 
-    def test_capacity_aggregated_and_shared_physical_disks_warn(self):
-        other = self.root | dict(id="b" * 64, _members={"disk1", "disk2"}, _uuid="other")
+    def test_capacity_aggregates_media_and_database(self):
         checks = []
-        worker.storage_checks(checks, self.config | dict(backup=other["id"]),
-                              [self.root | dict(availableBytes=3 * 1024**3), other])
+        worker.storage_checks(checks, self.config, [self.root | dict(availableBytes=3 * 1024**3)])
         self.assertTrue(any(c["required"] and not c["ok"] for c in checks))
-        self.assertTrue(any(c["name"] == "Backup separation" and not c["ok"] for c in checks))
 
 
 class AdmissionTest(Fixture):
@@ -115,7 +109,6 @@ class AdmissionTest(Fixture):
                      dict(retention=0), dict(monthlyRetention=25), dict(weeklyRetention=53)):
             with self.assertRaises(Blocked):
                 worker.options(self.config | item)
-        self.assertEqual(worker.options(self.config | dict(backupEnabled=False, backup=""))["backup"], "")
 
     def test_nonblocking_lock_and_private_atomic_history(self):
         path = self.home / "lock"
@@ -181,13 +174,10 @@ class AdmissionTest(Fixture):
 
 
 class HostTest(Fixture):
-    def test_scheduled_units_only_call_the_fixed_worker(self):
-        units = runtime.unit_files(self.config)
-        self.assertIn("03:30:00 Etc/UTC", units[runtime.TIMER])
-        self.assertIn("Persistent=true", units[runtime.TIMER])
+    def test_only_guarded_startup_is_generated(self):
+        units = runtime.unit_files()
+        self.assertEqual(set(units), {runtime.SERVICE})
         self.assertIn("ExecStart=/usr/local/bin/nexora-apps autostart", units[runtime.SERVICE])
-        self.assertNotIn(runtime.TIMER, runtime.unit_files(self.config | dict(backupEnabled=False)))
-        self.assertIn("Sun ", runtime.unit_files(self.config | dict(backupFrequency="weekly"))[runtime.TIMER])
 
     def test_open_requires_attestation_overlay_dns_and_live_https_ping(self):
         policy = dict(url="https://photos.example:9443", netbird_ip="100.90.80.11", first_run_restricted=True)
@@ -219,35 +209,6 @@ class HostTest(Fixture):
         self.assertFalse(runtime.healthy(self.job, self.ids))
         self.assertTrue(runtime.healthy(self.job, self.ids))
         ping.assert_called_once()
-
-
-class BackupTest(Fixture):
-    def test_failed_dump_keeps_previous_archives(self):
-        existing = self.home / "older.sql.gz"
-        existing.write_bytes(b"retain")
-        self.stub(app_backup.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "pg_dump"))
-        with self.assertRaises(Blocked):
-            app_backup.dump(self.home, self.job, "c" * 64)
-        self.assertEqual(existing.read_bytes(), b"retain")
-        self.assertEqual(list(self.home.glob(".dump-*")), [])
-
-    def test_success_publishes_owner_only_and_prunes_only_our_files(self):
-        def fake_dump(command, **kw):
-            self.assertIn("pg_dump", command)
-            self.assertIn("--no-password", command)
-            kw["stdout"].write(b"fixture SQL")
-        self.stub(app_backup.subprocess, "run", side_effect=fake_dump)
-        self.config.update(retention=1, weeklyRetention=0, monthlyRetention=0)
-        old = self.home / f"immich-{self.job['jobId']}-20200101T030000000000Z.sql.gz"
-        old.touch(mode=0o600)
-        unrelated = self.home / "unrelated.sql.gz"
-        unrelated.touch()
-        app_backup.dump(self.home, self.job, "c" * 64)
-        self.assertTrue(unrelated.exists())
-        self.assertFalse(old.exists())
-        archive, = self.home.glob("immich-*.sql.gz")
-        self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
-        self.assertEqual(gzip.decompress(archive.read_bytes()), b"fixture SQL")
 
 
 if __name__ == "__main__":

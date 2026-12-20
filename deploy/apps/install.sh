@@ -92,6 +92,41 @@ replace_file "$source_dir/nexora-deploy.conf" /etc/tmpfiles.d/nexora-deploy.conf
 exec {lock} < /run/nexora-deploy.lock
 flock -xn "$lock" || fail 'Another deployment or maintenance operation is active.'
 
+retire_legacy_database_timer() {
+    local timer=nexora-immich-backup.timer worker=nexora-immich-backup.service timer_path worker_path answer
+    local base="$user_home/.config/systemd/user"
+    local listed timer_state enablement
+    listed=$(as_owner /usr/bin/systemctl --user list-unit-files --no-legend --no-pager "$timer")
+    if [[ -z $listed ]]; then return 0; fi
+    case $(as_owner /usr/bin/systemctl --user show -p ActiveState --value "$worker") in
+        inactive|failed) ;;
+        *) fail 'The earlier backup worker is still active. Let it finish before rerunning setup.' ;;
+    esac
+    timer_state=$(as_owner /usr/bin/systemctl --user show -p ActiveState --value "$timer")
+    enablement=$(as_owner /usr/bin/systemctl --user show -p UnitFileState --value "$timer")
+    if [[ $timer_state =~ ^(inactive|failed)$ && $enablement =~ ^(disabled|masked|masked-runtime)$ ]]; then return 0; fi
+    timer_path=$(as_owner /usr/bin/systemctl --user show -p FragmentPath --value "$timer")
+    worker_path=$(as_owner /usr/bin/systemctl --user show -p FragmentPath --value "$worker")
+    [[ $timer_path == "$base/$timer" && $worker_path == "$base/$worker" &&
+        -z $(as_owner /usr/bin/systemctl --user show -p DropInPaths --value "$timer") &&
+        -z $(as_owner /usr/bin/systemctl --user show -p DropInPaths --value "$worker") ]] ||
+        fail 'Review the existing Immich backup timer. It is outside the known Nexora configuration.'
+    as_owner /usr/bin/grep -Fxq 'Description=Nexora Immich database backup schedule' "$timer_path" &&
+        as_owner /usr/bin/grep -Fxq 'ExecStart=/usr/local/bin/nexora-apps backup' "$worker_path" ||
+        fail 'Review the existing Immich backup timer. It is outside the known Nexora configuration.'
+    printf '%s\n' 'Nexora can retire its old Immich database backup schedule. Saved dumps and Immich settings are preserved.'
+    printf '%s' 'Retire the Nexora-owned Immich backup timer? [y/N] '
+    IFS= read -r answer
+    [[ ${answer,,} == y || ${answer,,} == yes ]] || fail 'Discover upgrade skipped. The existing backup schedule is still active.'
+    as_owner /usr/bin/systemctl --user disable --now "$timer"
+    case $(as_owner /usr/bin/systemctl --user show -p ActiveState --value "$worker") in
+        inactive|failed) ;;
+        *) fail 'The earlier backup worker is still active. Let it finish before rerunning setup.' ;;
+    esac
+}
+
+retire_legacy_database_timer
+
 shopt -s nullglob
 modules=("$source_dir/"*.py)
 catalog=("$repo/catalog/immich/"*.json)

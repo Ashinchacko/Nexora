@@ -57,6 +57,8 @@ class MountVerificationTest(unittest.TestCase):
             b"UUID=other /Storage/./Media ext4 rw 0 0\n",
             b"UUID=other /Storage/Med\\151a ext4 rw 0 0\n",
             b"LABEL=Media /elsewhere ext4 rw 0 0\n",
+            b"LABEL=media /elsewhere ext4 rw 0 0\n",
+            b"UUID=other /Storage/media ext4 rw 0 0\n",
             f"UUID={UUID.upper()} /elsewhere btrfs rw 0 0\n".encode(),
         ):
             with self.subTest(entry=entry), self.assertRaises(StorageError):
@@ -78,6 +80,21 @@ class MountVerificationTest(unittest.TestCase):
         with patch.object(mounting, "run") as run, self.assertRaises(StorageError):
             mounting.check_target({**PLAN, "target": "/Storage/../other"})
         run.assert_not_called()
+
+    def test_discover_occupied_names_and_reject_a_case_insensitive_collision(self):
+        fstab = b"UUID=old /Storage/Persistent btrfs defaults 0 0\nLABEL=Offline /other ext4 defaults 0 0\n"
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            root = Path(temp)
+            (root / "mEdia").mkdir()
+            stack.enter_context(patch.object(mounting, "STORAGE", root))
+            stack.enter_context(patch.object(mounting.pool, "_mounts", return_value=[{"target": str(root / "Current" / "nested")}]))
+            stack.enter_context(patch.object(mounting.pool, "_inventory", return_value=[{"label": "Detected"}]))
+            live_fstab = fstab.replace(b"/Storage/", f"{root}/".encode())
+            stack.enter_context(patch.object(mounting.pool, "_read_fstab", return_value=(live_fstab, None)))
+            stack.enter_context(patch.object(mounting, "_local_account"))
+            self.assertEqual(mounting.unavailable_names(), {"mEdia", "Current", "Detected", "Persistent", "Offline"})
+            with self.assertRaisesRegex(StorageError, "already in use"):
+                mounting.check_target({**PLAN, "target": str(root / "Media")})
 
     def test_persistence_keeps_unrelated_entries_and_verifies_mount(self):
         self._exercise_persistence(fail=False)

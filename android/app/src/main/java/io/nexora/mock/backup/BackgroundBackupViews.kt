@@ -28,7 +28,7 @@ import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.SectionTitle
 
 @Composable
-internal fun BackupAdministratorDialog(account: String?, result: (CharArray?) -> Unit) {
+internal fun BackupAdministratorDialog(account: String?, result: (CharArray?) -> Unit, purpose: String = "backup") {
     var password by remember { mutableStateOf("") }
     var finished by remember { mutableStateOf(false) }
     val callback by rememberUpdatedState(result)
@@ -48,7 +48,7 @@ internal fun BackupAdministratorDialog(account: String?, result: (CharArray?) ->
         title = { Text("Administrator password") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                account?.let { MetricLabel("Authorize the backup for $it.") }
+                account?.let { MetricLabel("Authorize the $purpose for $it.") }
                 OutlinedTextField(password, { value ->
                     if (value.length <= 256 && value.none { it == '\n' || it == '\r' || it == '\u0000' }) password = value
                 }, label = { Text("Linux sudo password") }, singleLine = true,

@@ -20,6 +20,7 @@ confirm() {
 base=/usr/local/libexec/nexora-backup-infra
 policy=/etc/nexora/backup-jobs.json
 repair=false
+lock=
 if [[ $* == --initial && $# == 1 ]]; then
     if [[ -f $policy ]]; then
         /usr/bin/python3 -I -B "$base/policy.py" --initial
@@ -29,24 +30,18 @@ if [[ $* == --initial && $# == 1 ]]; then
 fi
 if [[ $* == --repair && $# == 1 ]]; then
     repair=true
-    if [[ -e $policy || -L $policy ]]; then
-        [[ -f $policy && ! -L $policy ]] || error 'Repair requires a regular backup policy.'
-    else
-        [[ -f /etc/nexora-apps.json && ! -L /etc/nexora-apps.json && -x /usr/local/bin/nexora-apps ]] ||
-            error 'Repair requires registered jobs or an enrolled Discover deployment.'
-    fi
+    [[ -f $policy && ! -L $policy ]] || error 'Repair requires a regular backup policy.'
     [[ -t 0 && -t 1 ]] || error 'Run independent backup repair from an interactive terminal.'
 else
     (( $# == 0 )) || error 'Unrecognized argument.'
 fi
 if ! $repair && [[ ! -e $policy && ! -L $policy ]]; then
-    confirm 'Configure independent Nexora backups after storage initialization?' || exit 0
+    confirm 'Enable independent System Backup for the Btrfs root filesystem?' || exit 0
 fi
 
 local_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 missing=()
-packages=(python btrfs-progs snapper restic)
-if $repair && [[ ! -e $policy ]]; then packages=(python); fi
+packages=(python btrfs-progs snapper)
 for package in "${packages[@]}"; do
     if ! pacman -Q "$package" >/dev/null 2>&1; then missing+=("$package"); fi
 done
@@ -59,7 +54,7 @@ if (( ${#missing[@]} )); then
     pacman -Syu --needed "${missing[@]}" || error 'Complete the full system upgrade before retrying.'
 fi
 
-modules=(engine.py folders.py replication.py local_snapshot.py policy.py manual.py applications.py)
+modules=(engine.py replication.py local_snapshot.py policy.py manual.py scope.py)
 for file in "${modules[@]}"; do
     [[ -f $local_dir/$file && ! -L $local_dir/$file ]] || error "Missing backup launcher asset $file."
 done
@@ -77,7 +72,7 @@ for directory in /etc/nexora /etc/systemd/system /usr/local/libexec "$base"; do
             error "Writable backup installation directory: $directory"
     fi
 done
-if $repair && [[ -e /var/lib/nexora-backup-jobs/operation.lock || -L /var/lib/nexora-backup-jobs/operation.lock ]]; then
+if [[ -e /var/lib/nexora-backup-jobs/operation.lock || -L /var/lib/nexora-backup-jobs/operation.lock ]]; then
     lock=/var/lib/nexora-backup-jobs/operation.lock
     [[ -f $lock && ! -L $lock && $(stat -c '%u' "$lock") == 0 ]] ||
         error 'An existing independent backup lock is unsafe.'
@@ -86,9 +81,6 @@ if $repair && [[ -e /var/lib/nexora-backup-jobs/operation.lock || -L /var/lib/ne
     flock -n 9 || error 'Wait for the independent backup job to finish and retry.'
 fi
 [[ -d /etc/nexora ]] || install -d -o root -g root -m 0755 /etc/nexora
-if ! $repair && [[ ! -e /etc/nexora/backup-secrets && ! -L /etc/nexora/backup-secrets ]]; then
-    install -d -o root -g root -m 0700 /etc/nexora/backup-secrets
-fi
 install -d -o root -g root -m 0755 "$base"
 for file in "${modules[@]}"; do
     install -o root -g root -m 0644 -T -- "$local_dir/$file" "$base/$file"
@@ -96,10 +88,17 @@ done
 for file in "${units[@]}"; do
     install -o root -g root -m 0644 -T -- "$local_dir/$file" "/etc/systemd/system/$file"
 done
+if [[ -n ${lock:-} ]]; then
+    flock -u 9
+    exec 9<&-
+fi
 systemctl daemon-reload
 systemctl enable --now nexora-backup-infra-report.timer
+if [[ -f $policy ]]; then
+    /usr/bin/python3 -I -B "$base/policy.py" --retire-server-backup
+fi
 if $repair; then
-    if [[ -e $policy ]]; then /usr/bin/python3 -I -B "$base/policy.py" --repair; fi
+    /usr/bin/python3 -I -B "$base/policy.py" --repair
     systemctl start --no-block nexora-backup-infra-report.service
 else
     /usr/bin/python3 -I -B "$base/policy.py"

@@ -170,14 +170,10 @@ internal class SystemBackupModel(application: Application) : AndroidViewModel(ap
             is BackupOperation.Compare -> view.canManage && view.snapshots.any { it.id == operation.id }
             is BackupOperation.RegisteredJob -> (if (operation.verify) view.canManageRegisteredSettings else view.canRunBackups) &&
                 view.registeredBackups.orEmpty().any {
-                it.id == operation.id && it.latest?.status != "running" && (!operation.verify || !it.local && !it.discoverManaged)
+                it.id == operation.id && it.latest?.status != "running" && (!operation.verify || !it.local)
             }
-            is BackupOperation.RunSources -> view.canRunBackups && operation.ids.isNotEmpty() &&
-                operation.ids.distinct().size == operation.ids.size && operation.ids.all { id ->
-                    view.registeredBackups.orEmpty().any { it.id == id && !it.system && it.latest?.status != "running" }
-                }
             is BackupOperation.ApplyRegisteredSettings -> view.canManageRegisteredSettings &&
-                view.registeredBackups.orEmpty().any { it.id == operation.id && !it.discoverManaged }
+                view.registeredBackups.orEmpty().any { it.id == operation.id }
             is BackupOperation.Create -> view.canCreateSnapshot
         }
         if (!valid(active) || !allowed) return
