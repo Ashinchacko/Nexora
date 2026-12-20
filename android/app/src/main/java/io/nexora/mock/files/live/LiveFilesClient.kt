@@ -21,7 +21,19 @@ internal data class LiveLocation(
 )
 
 internal data class LiveShortcut(val label: String, val target: FileTarget)
-internal data class LiveCatalog(val locations: List<LiveLocation>, val quickAccess: List<LiveShortcut>)
+internal data class LiveCatalog(
+    val locations: List<LiveLocation>,
+    val quickAccess: List<LiveShortcut>,
+    val storageOverview: LiveStorageOverview? = null,
+)
+
+internal data class LiveStorageOverview(val mounts: List<LiveSystemMount>, val drives: List<LiveDrive>)
+internal data class LiveSystemMount(val path: String, val fsType: String, val totalBytes: Long?, val usedBytes: Long?)
+internal data class LivePartition(val name: String, val mounts: List<String>)
+internal data class LiveDrive(
+    val name: String, val model: String, val sizeBytes: Long?,
+    val mounts: List<String>, val partitions: List<LivePartition>,
+)
 
 internal data class LiveEntry(
     val name: String,
@@ -64,6 +76,7 @@ internal class LiveFilesClient(
             quickAccess = payload.getJSONArray("quick_access").objects { shortcut ->
                 LiveShortcut(shortcut.string("label"), FileTarget(shortcut.string("location_id"), shortcut.string("path")))
             },
+            storageOverview = payload.optJSONObject("storage_overview")?.let(::decodeStorageOverview),
         )
     }
 
@@ -124,6 +137,21 @@ internal class LiveFilesClient(
         return "files/$action?$query"
     }
 }
+
+private fun decodeStorageOverview(payload: JSONObject) = LiveStorageOverview(
+    mounts = payload.getJSONArray("mounts").objects {
+        LiveSystemMount(it.string("path"), it.string("fs_type"),
+            it.nullable("total_bytes", JSONObject::integer), it.nullable("used_bytes", JSONObject::integer))
+    },
+    drives = payload.getJSONArray("drives").objects { drive ->
+        LiveDrive(drive.string("name"), drive.string("model"), drive.nullable("size_bytes", JSONObject::integer),
+            drive.getJSONArray("mounts").strings(), drive.getJSONArray("partitions").objects { partition ->
+                LivePartition(partition.string("name"), partition.getJSONArray("mounts").strings())
+            })
+    },
+)
+
+private fun JSONArray.strings(): List<String> = List(length()) { getString(it) }
 
 internal fun validLiveFileName(name: String): Boolean =
     name.isNotEmpty() && name != "." && name != ".." && name == name.trim() &&

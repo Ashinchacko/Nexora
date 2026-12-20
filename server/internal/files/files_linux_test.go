@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -133,6 +134,32 @@ func TestLocationsPoolAliasesUSBAndShortcuts(t *testing.T) {
 	}
 	if inv.QuickAccess[0].Label != "Pictures" || inv.QuickAccess[0].Path != "Photos" || inv.QuickAccess[1].Path != "" || inv.QuickAccess[1].LocationID != disk.ID {
 		t.Fatal(inv.QuickAccess)
+	}
+}
+
+func TestOverviewReportsSystemMountsAndPartitionsWithoutGrantingAccess(t *testing.T) {
+	f := setup(t)
+	total := int64(100_000)
+	f.mounts = append(f.mounts,
+		cpu.StorageMount{Path: "/", Type: "btrfs", Root: "/@", ID: 17, Source: "/dev/sdd2"},
+		cpu.StorageMount{Path: "/home", Type: "btrfs", Root: "/@home", ID: 18, Source: "/dev/sdd2"},
+		cpu.StorageMount{Path: "/var/lib/nexora-data", Type: "btrfs", Root: "/@data", ID: 19, Source: "/dev/sdd2"},
+	)
+	f.devices = append(f.devices, cpu.StorageDevice{Name: "sdd", System: true, Partitions: []string{"sdd1", "sdd2"},
+		Filesystems: []cpu.StorageFilesystem{{TotalBytes: &total, MountIDs: map[string]uint64{"/": 17, "/home": 18}}}})
+	inv := f.locations(t)
+	if len(inv.Locations) != 1 || inv.Locations[0].MountPath != testMount {
+		t.Fatalf("unexpected browsable locations: %+v", inv.Locations)
+	}
+	if o := inv.Overview.Mounts; len(o) != 2 || o[0].Path != "/" || o[0].TotalBytes == nil || *o[0].TotalBytes != total || o[1].Path != "/home" {
+		t.Fatalf("unexpected system mounts: %+v", o)
+	}
+	parts := inv.Overview.Drives[0].Partitions
+	if len(parts) != 2 || parts[0].Name != "sdd1" || len(parts[0].Mounts) != 0 || !slices.Equal(parts[1].Mounts, []string{"/", "/home"}) {
+		t.Fatalf("unexpected partitions: %+v", parts)
+	}
+	if _, err := New([]RootConfig{{MountPath: "/"}}, func() []cpu.StorageDevice { return f.devices }); err == nil {
+		t.Fatal("raw root was allowed as a browsable location")
 	}
 }
 

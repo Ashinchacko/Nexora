@@ -53,7 +53,9 @@ internal fun FilesScreen(
     val haptic = rememberNexoraHaptics()
 
     var stack by rememberSaveable(stateSaver = navigationSaver) { mutableStateOf(emptyList<FileTarget>()) }
+    var overviewStack by rememberSaveable { mutableStateOf(arrayListOf<FilesOverview>()) }
     val target = stack.lastOrNull()
+    val overview = overviewStack.lastOrNull()
     var direction by remember { mutableIntStateOf(1) }
     var pendingRecent by remember { mutableStateOf<FileTarget?>(null) }
     var order by rememberSaveable { mutableStateOf(FileOrder.Name) }
@@ -102,7 +104,14 @@ internal fun FilesScreen(
         direction = -1
         pendingRecent = null
         pendingCreate = null
-        stack = stack.dropLast(1)
+        if (target != null) stack = stack.dropLast(1)
+        else overviewStack = ArrayList(overviewStack.dropLast(1))
+    }
+
+    fun openOverview(next: FilesOverview) {
+        if (next == overview) return
+        direction = 1
+        overviewStack = ArrayList(overviewStack + next)
     }
 
     fun home() {
@@ -110,6 +119,7 @@ internal fun FilesScreen(
         pendingRecent = null
         pendingCreate = null
         stack = emptyList()
+        overviewStack = arrayListOf()
     }
 
     fun saveHistory(operation: suspend () -> Unit) {
@@ -127,7 +137,8 @@ internal fun FilesScreen(
         revision++
     }
 
-    BackHandler(enabled = target != null) { back() }
+    val canGoBack = target != null || overview != null
+    BackHandler(enabled = canGoBack) { back() }
 
     LaunchedEffect(client, foreground, catalogRevision) {
         if (!foreground) return@LaunchedEffect
@@ -204,12 +215,13 @@ internal fun FilesScreen(
     Box(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
             Row(
-                Modifier.fillMaxWidth().padding(start = if (target == null) 16.dp else 4.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                Modifier.fillMaxWidth().padding(start = if (canGoBack) 4.dp else 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (target != null) Tool(Mark.Back, "Back in Files", ::back)
+                if (canGoBack) Tool(Mark.Back, "Back in Files", ::back)
                 Text(
-                    "Files", Modifier.weight(1f).semantics { heading() },
+                    if (target == null) overview?.title ?: "Files" else "Files",
+                    Modifier.weight(1f).semantics { heading() },
                     style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold
                 )
                 if (target != null) {
@@ -237,8 +249,10 @@ internal fun FilesScreen(
                 }
             }
 
-            MotionDestination(target, direction, modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (target == null) {
+            MotionDestination(target ?: overview, direction, modifier = Modifier.weight(1f).fillMaxWidth()) {
+                if (target == null && overview != null) {
+                    StorageOverview(overview, catalog, catalogIssue, ::refresh, { openOverview(FilesOverview.Home) }, ::open)
+                } else if (target == null) {
                     LiveFilesHome(
                         server = serverName,
                         catalog = catalog,
@@ -246,7 +260,7 @@ internal fun FilesScreen(
                         favorites = localHistory.favorites,
                         recents = localHistory.recent,
                         onRetry = ::refresh,
-                        onChooseLocation = { locationPicker = LocationPicker.Browse },
+                        onOverview = ::openOverview,
                         open = ::open,
                         showInfo = { info = it },
                         toggleFavorite = { bookmark -> saveHistory { history.toggle(bookmark) } },
@@ -315,7 +329,7 @@ internal fun FilesScreen(
             }
         }
 
-        if (writable || (target == null && writableLocations.isNotEmpty())) {
+        if (writable || (target == null && overview == null && writableLocations.isNotEmpty())) {
             MotionFloatingActionButton(
                 onClick = {
                     if (target == null) locationPicker = LocationPicker.CreateFolder

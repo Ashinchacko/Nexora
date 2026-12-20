@@ -6,6 +6,8 @@ The Files tab uses the paired administrator session over the existing NetBird HT
 
 Files discovers mounted, supported local filesystems from the service’s Linux mount table. With no policy, `/Storage/main` and `/Storage/secondary` are eligible in read-only mode while mounted. Btrfs member disks appear through their logical mounted pool. To expose other storage or enable a specific data directory for writes, supply an administrator-owned JSON policy. An explicit policy replaces the defaults. Use `[]` to disable all locations.
 
+The Files landing page has **System /** and **Home ~** entries. System shows system mount metadata, physical drives, partitions, and links to authorized locations. Home shows explicitly authorized read-only directories under `/home/`. An item in the drive inventory cannot be used as a directory. The server sends overview metadata separately from opaque location IDs. A private home directory requires its own scoped export before a Home folder appears.
+
 This example authorizes writes on the mounted main pool, a second mounted pool read-only, and a separate read-only configuration folder. Replace the example filesystem UUID with the actual one. Grant write permission only on the individual data directories the `nexora` account should modify.
 
 ```json
@@ -40,12 +42,14 @@ Every route requires the existing administrator bearer session and uses the resp
 
 | Method | Route | Parameters |
 | --- | --- | --- |
-| GET | `/api/v1/files/locations` | No parameters. Returns `locations` and `quick_access`. |
+| GET | `/api/v1/files/locations` | No parameters. Returns `locations`, `quick_access` and `storage_overview`. |
 | GET | `/api/v1/files/list` | Query `location_id`, `path`, `sort` (`name`, `size`, `modified`), `descending` and `hidden` (`true` or `false`), plus an optional `cursor` from the previous page. Returns `directory`, `entries`, `next_cursor` and `writable`. |
 | GET | `/api/v1/files/info` | Query `location_id`, `path`. Returns `entry`. |
 | POST | `/api/v1/files/mkdir` | JSON `location_id`, parent `path`, and `name`. Returns `entry`. |
 | POST | `/api/v1/files/rename` | JSON `location_id`, source `path`, and `name`. Returns `entry`. |
 
 Location metadata includes `id`, `name`, `mount_path`, `fs_type`, `used_bytes`, `total_bytes`, `raid`, `read_only` and `system`. A verified filesystem UUID keeps an ID stable across a remount at the same path. Without a verified UUID, bookmarks can become unavailable after remount or reboot. Quick access entries contain `label`, `location_id` and `path`. Entry metadata contains `name`, `path`, `type` (`file` or `directory`), `size_bytes`, `modified_ms` and octal `permissions`. Files places directories before files and returns up to 100 entries per page from a sorted listing of up to 10,000 immediate children. A changed listing requires a refresh from the first page. There is no recursive scan.
+
+`storage_overview.mounts` reports visible system mounts with `path`, `fs_type`, `total_bytes` and `used_bytes`. `storage_overview.drives` reports physical drive `name`, `model`, `size_bytes`, `mounts` and `partitions`. Each partition has a `name` and its known direct `mounts`, with an empty list when none is reported. Clients can omit the overview on older servers that lack this field.
 
 Errors return a JSON `error` code such as `invalid_path`, `invalid_name`, `location_unavailable`, `not_found`, `read_only`, `permission_denied`, or `already_exists`. Mounted roots are checked against the current service mount namespace. Symlinks, nested mounts, special files, and conventional credential and database names are outside the browsing scope. Keep secrets outside authorized data directories. Rename uses the kernel’s no-replace operation. Files neither reads nor transfers file contents.

@@ -193,6 +193,73 @@ type quickAccess struct {
 type inventory struct {
 	Locations   []location    `json:"locations"`
 	QuickAccess []quickAccess `json:"quick_access"`
+	Overview    overview      `json:"storage_overview"`
+}
+
+type overview struct {
+	Mounts []overviewMount `json:"mounts"`
+	Drives []overviewDrive `json:"drives"`
+}
+
+type overviewMount struct {
+	Path       string `json:"path"`
+	Type       string `json:"fs_type"`
+	TotalBytes *int64 `json:"total_bytes"`
+	UsedBytes  *int64 `json:"used_bytes"`
+}
+
+type overviewPartition struct {
+	Name   string   `json:"name"`
+	Mounts []string `json:"mounts"`
+}
+
+type overviewDrive struct {
+	Name       string              `json:"name"`
+	Model      string              `json:"model"`
+	Size       *int64              `json:"size_bytes"`
+	Mounts     []string            `json:"mounts"`
+	Partitions []overviewPartition `json:"partitions"`
+}
+
+// A discovered block device or mount is information, never an authorization.
+// Only Locations can be supplied to the directory, info and mutation routes.
+func storageOverview(devices []cpu.StorageDevice, mounts map[string]cpu.StorageMount) overview {
+	result := overview{Mounts: []overviewMount{}, Drives: []overviewDrive{}}
+	byDevice := make(map[string][]string)
+	for _, m := range mounts {
+		visible := m.Path == "/" || m.Path == "/home" || m.Path == "/boot" || m.Path == "/boot/efi" || dataMount(m.Path)
+		if visible && m.ID != 0 && strings.HasPrefix(m.Source, "/dev/") {
+			name := path.Base(m.Source)
+			byDevice[name] = append(byDevice[name], m.Path)
+		}
+	}
+	for _, paths := range byDevice {
+		slices.Sort(paths)
+	}
+	for _, name := range []string{"/", "/home", "/boot", "/boot/efi"} {
+		if m := mounts[name]; m.ID != 0 {
+			result.Mounts = append(result.Mounts, overviewMount{Path: name, Type: m.Type})
+		}
+	}
+	for _, device := range devices {
+		for _, fs := range device.Filesystems {
+			for i, m := range result.Mounts {
+				if fs.MountIDs[m.Path] == mounts[m.Path].ID {
+					result.Mounts[i].TotalBytes, result.Mounts[i].UsedBytes = fs.TotalBytes, fs.UsedBytes
+				}
+			}
+		}
+		if device.Name == "" || device.Kind == "Logical" || device.Kind == "RAID" {
+			continue
+		}
+		drive := overviewDrive{Name: device.Name, Model: device.Model, Size: device.CapacityBytes,
+			Mounts: append([]string{}, byDevice[device.Name]...), Partitions: []overviewPartition{}}
+		for _, name := range device.Partitions {
+			drive.Partitions = append(drive.Partitions, overviewPartition{Name: name, Mounts: append([]string{}, byDevice[name]...)})
+		}
+		result.Drives = append(result.Drives, drive)
+	}
+	return result
 }
 
 func (inv *inventory) add(r root) {
@@ -233,6 +300,9 @@ func (s *Service) discover(id string) (inventory, *root, error) {
 		byPath[m.Path] = m
 	}
 	devices := s.storage()
+	if id == "" {
+		inv.Overview = storageOverview(devices, byPath)
+	}
 	type scope struct {
 		fs   *cpu.StorageFilesystem
 		path string

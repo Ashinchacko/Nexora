@@ -33,14 +33,13 @@ internal fun LiveFilesHome(
     favorites: List<LiveBookmark>,
     recents: List<LiveBookmark>,
     onRetry: () -> Unit,
-    onChooseLocation: () -> Unit,
+    onOverview: (FilesOverview) -> Unit,
     open: (FileTarget) -> Unit,
     showInfo: (FileTarget) -> Unit,
     toggleFavorite: (LiveBookmark) -> Unit,
     clearRecent: () -> Unit
 ) {
     val locations = catalog?.locations.orEmpty()
-    val system = locations.firstOrNull { it.system && it.mountPath == "/" }
     val byId = locations.associateBy { it.id }
     val favoriteTargets = favorites.mapTo(mutableSetOf()) { it.target }
 
@@ -49,23 +48,19 @@ internal fun LiveFilesHome(
         verticalArrangement = Arrangement.spacedBy(9.dp)
     ) {
         item(key = "server-root") {
-            val serverAction: (() -> Unit)? = when {
-                system != null -> { { open(FileTarget(system.id)) } }
-                locations.isNotEmpty() -> onChooseLocation
-                else -> null
-            }
             BrowserServerCard(
                 server = server,
-                detail = when {
-                    system != null -> "Browse server root  /"
-                    locations.isNotEmpty() -> "Choose a storage location"
-                    issue != null -> "Files unavailable"
-                    else -> "Checking storage locations"
-                },
-                open = serverAction
+                detail = "Files and storage",
+                open = { onOverview(FilesOverview.System) }
             )
         }
         item(key = "storage-locations") { SectionLabel("Storage locations") }
+        item(key = "system-overview") {
+            OverviewCard(FilesOverview.System.title, "System mounts and partitions", Mark.Drive) { onOverview(FilesOverview.System) }
+        }
+        item(key = "home-overview") {
+            OverviewCard(FilesOverview.Home.title, "Shared home folders", Mark.Folder) { onOverview(FilesOverview.Home) }
+        }
         if (issue != null) {
             item(key = "storage-error") { LiveFilesStatus(fileMessage(issue), onRetry) }
         } else if (catalog == null) {
@@ -134,7 +129,7 @@ internal fun LiveFilesStatus(message: String, retry: (() -> Unit)? = null) {
 }
 
 @Composable
-private fun LocationCard(
+internal fun LocationCard(
     location: LiveLocation,
     modifier: Modifier = Modifier,
     selected: Boolean = false,

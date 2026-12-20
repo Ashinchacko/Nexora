@@ -33,6 +33,26 @@ class LiveFilesClientTest {
             catalog.locations,
         )
         assertEquals(listOf(LiveShortcut("Photos", FileTarget("pool", "Media/Photos"))), catalog.quickAccess)
+        assertNull(catalog.storageOverview)
+    }
+
+    @Test fun catalogDecodesSystemMountsAndPartitionsWithoutOpeningThem() = runBlocking {
+        val client = LiveFilesClient { _, _ -> JSONObject(
+            """{"locations":[],"quick_access":[],"storage_overview":{
+               "mounts":[{"path":"/","fs_type":"btrfs","total_bytes":128000,"used_bytes":256},
+                         {"path":"/home","fs_type":"btrfs","total_bytes":null,"used_bytes":null}],
+               "drives":[{"name":"sdd","model":"System SSD","size_bytes":130000,"mounts":[],
+                          "partitions":[{"name":"sdd1","mounts":[]},{"name":"sdd2","mounts":["/","/home"]}]}]}}""",
+        ) }
+
+        val result = client.locations()
+        val overview = requireNotNull(result.storageOverview)
+        assertTrue(result.locations.isEmpty())
+        assertEquals(listOf("/", "/home"), overview.mounts.map { it.path })
+        assertEquals(128_000L, overview.mounts.first().totalBytes)
+        assertNull(overview.mounts.last().usedBytes)
+        assertEquals(listOf(LivePartition("sdd1", emptyList()), LivePartition("sdd2", listOf("/", "/home"))),
+            overview.drives.single().partitions)
     }
 
     @Test fun listEncodesIndependentQueryValuesAndCarriesTheOpaqueCursor() = runBlocking {
