@@ -226,8 +226,9 @@ def verify_snapshot(helper, config, identifier, snapshot_id):
                                        "number,cleanup,userdata,read-only"), timeout=45)
     if listing.returncode:
         raise Rejected("Snapper could not verify the requested restore point.")
+    request_tag = f"nexora_request={identifier}"
     matches = [row for row in csv.DictReader(io.StringIO(listing.stdout))
-               if f"nexora_request={identifier}" in (row.get("userdata") or "").split(",")]
+               if any(tag.strip() == request_tag for tag in (row.get("userdata") or "").split(","))]
     if len(matches) != 1 or not (matches[0].get("number") == str(snapshot_id)
             and matches[0].get("cleanup") != "timeline"
             and matches[0].get("read-only") in {"yes", "true", "1"}):

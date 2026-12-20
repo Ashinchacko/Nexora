@@ -66,10 +66,17 @@ class BackgroundTests(unittest.TestCase):
         helper.snapper = lambda config, *args: [config, *args]
         header = "number,type,cleanup,userdata,read-only\n"
         tag = f"nexora_request={IDENTIFIER}"
-        helper.run.return_value.stdout = header + f'23,single,number,"nexora=manual,{tag}",yes\n24,single,timeline,,yes\n'
+        helper.run.return_value.stdout = header + f'23,single,,"nexora=manual, {tag}",yes\n24,single,timeline,,yes\n'
+        background.verify_snapshot(helper, "system", IDENTIFIER, "23")
+        helper.run.return_value.stdout = helper.run.return_value.stdout.replace(", ", ",")
         background.verify_snapshot(helper, "system", IDENTIFIER, "23")
         with self.assertRaisesRegex(background.Rejected, "could not be matched"):
             background.verify_snapshot(helper, "system", IDENTIFIER, "24")
+        listing = helper.run.return_value.stdout
+        helper.run.return_value.stdout = listing.replace(tag, tag + "0")
+        with self.assertRaisesRegex(background.Rejected, "could not be matched"):
+            background.verify_snapshot(helper, "system", IDENTIFIER, "23")
+        helper.run.return_value.stdout = listing
         helper.run.return_value.stdout = helper.run.return_value.stdout.replace('",yes', '",no')
         with self.assertRaisesRegex(background.Rejected, "could not be matched"):
             background.verify_snapshot(helper, "system", IDENTIFIER, "23")
