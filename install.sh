@@ -893,7 +893,8 @@ deploy_backend() {
 }
 
 configure_storage() {
-    local source_dir tool
+    local source_dir tool account
+    local -a access_options=()
     heading 'Optional Btrfs storage'
     if ! confirm 'Inspect or configure a Btrfs storage pool at /Storage/main?'; then
         printf 'Storage skipped. Existing drives and mounts are unchanged.\n'
@@ -907,7 +908,12 @@ configure_storage() {
     for tool in python3 mkfs.btrfs btrfs lsblk findmnt blkid mount umount wipefs swapon udevadm systemctl; do
         command -v "$tool" >/dev/null || { error "Storage requires $tool."; return 1; }
     done
-    as_root /usr/bin/python3 -I -B "$source_dir/deploy/storage/stage.py" <&3 || return 1
+    if [[ -n $pairing_ssh ]]; then
+        account=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
+        ensure_arch_packages getfacl acl setfacl acl || return 1
+        access_options+=("$account")
+    fi
+    as_root /usr/bin/python3 -I -B "$source_dir/deploy/storage/stage.py" "${access_options[@]}" <&3 || return 1
 }
 
 configure_podman() {
@@ -994,6 +1000,21 @@ enroll_backup_ssh() {
     if ! as_root /usr/bin/bash "$source_dir/deploy/backup/enroll.sh" "$account" <&3; then
         printf '%s\n' 'Interactive System Backup enrollment was incomplete. SSH and HTTPS setup continue.' >&2
     fi
+}
+
+configure_files_management() {
+    local source_dir account
+    [[ -n $pairing_ssh ]] || return 0
+    if ! confirm 'Install same-user Files operations and resumable transfers?'; then
+        return 0
+    fi
+    account=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    if ensure_arch_packages python3 python getfacl acl setfacl acl findmnt util-linux loginctl systemd systemd-run systemd &&
+        as_root /usr/bin/bash "$source_dir/deploy/files-sftp/install.sh" "$account" --approved <&3; then
+        return 0
+    fi
+    printf '%s\n' 'Files operation setup was incomplete. HTTPS and SSH setup continue.' >&2
 }
 
 configure_system_updates() {
@@ -1086,10 +1107,11 @@ main() {
         return 1
     fi
     show_summary
+    configure_ssh_terminal || return 1
     configure_storage || return 1
+    configure_files_management || return 1
     configure_backup || return 1
     configure_backup_infrastructure || return 1
-    configure_ssh_terminal || return 1
     enroll_backup_ssh || return 1
     configure_system_updates || return 1
     setup_tls defer-qr || return 1

@@ -15,7 +15,7 @@ if __name__ == "__main__":
 
 from common import LABEL, TARGET, SUBVOL, StorageError, run
 from inventory import discover
-from pool import create_mount, inspect_existing
+from pool import _mounted, create_mount, inspect_existing
 
 PENDING = Path("/var/lib/nexora-storage/pending.json")
 WARNING = ("WARNING: The selected drives will be reformatted. Existing files, partitions "
@@ -149,9 +149,25 @@ def format_pool(mode, disks):
               f"Review {PENDING} before manual recovery. Do not repeat formatting.", file=sys.stderr)
         raise
     PENDING.unlink()
+    return fsid
 
 
-def configure():
+def offer_files_access(fsid, username):
+    # Keep shared validation usable in the standalone provisioning helper.
+    from storage_access import AccessError, account_for, grant_root
+    try:
+        account = account_for(username)
+        answer = ask(f"Grant SSH user {username} (UID {account.pw_uid}) read and write access directly at {TARGET}? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            return
+        root = "/" + SUBVOL
+        grant_root(TARGET, int(_mounted(TARGET, fsid, root)), account, fsid, root)
+        print(f"Verified create, rename, move and delete access at {TARGET} for {username}.")
+    except (AccessError, StorageError, OSError, ValueError, KeyError, EOFError) as exc:
+        print(f"Optional Files access was not verified: {exc}", file=sys.stderr)
+
+
+def configure(username=None):
     if inspect_existing():
         if ask("Existing verified pool. Type keep to retain it, or Enter to skip: ").lower() == "keep":
             print("Keeping the verified pool unchanged.")
@@ -204,7 +220,9 @@ def configure():
         return
     validate_profile(mode, selected)
     revalidate(selected)
-    format_pool(mode, selected)
+    fsid = format_pool(mode, selected)
+    if username is not None:
+        offer_files_access(fsid, username)
 
 
 def interrupt(signum, _frame):
@@ -212,7 +230,7 @@ def interrupt(signum, _frame):
 
 
 def main():
-    if len(sys.argv) != 1 or os.geteuid() or not sys.stdin.isatty():
+    if len(sys.argv) > 2 or os.geteuid() or not sys.stdin.isatty():
         raise StorageError("Start storage setup from the interactive Nexora installer")
     os.umask(0o077)
     os.environ.clear()
@@ -221,7 +239,7 @@ def main():
         signal.signal(sig, interrupt)
     with open("/run/nexora-storage.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        configure()
+        configure(sys.argv[1] if len(sys.argv) == 2 else None)
 
 
 if __name__ == "__main__":

@@ -74,20 +74,36 @@ def _mounted(target, uuid, root):
     return m["id"]
 
 
-def _directory(path):
+def _directory(path, mounted=False):
     try:
         st = path.lstat()
     except FileNotFoundError:
         return False
-    _check(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o022,
+    _check(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o002,
            f"Unsafe storage directory {path}. Check owner, permissions and symlinks.")
+    if mounted and st.st_mode & 0o020:
+        # Provisioning imports pool without installing optional Files modules.
+        import storage_access
+        # Extended ACLs report their mask in the group bits. Confirm it is
+        # a named-user grant, not a group-writable directory.
+        try:
+            with storage_access.open_directory(str(path)) as fd:
+                acl = storage_access.access_acl(fd)
+        except storage_access.AccessError as exc:
+            raise StorageError("Could not inspect storage root permissions.") from exc
+        _check("mask:" in acl and any(k.startswith("user:") and k != "user:" for k in acl)
+               and not any("w" in rights for k, rights in acl.items() if k.startswith("group:")),
+               "Unexpected writable group permission on the mounted pool.")
+    else:
+        _check(not st.st_mode & 0o020,
+               f"Unsafe storage directory {path}. Check owner, permissions and symlinks.")
     return True
 
 
 def _check_target(mounted=False):
     path = Path(TARGET)
     _directory(path.parent)
-    if _directory(path) and not mounted:
+    if _directory(path, mounted=mounted) and not mounted:
         _check(not any(path.iterdir()), f"{TARGET} must be empty before mounting.")
 
 
@@ -277,7 +293,12 @@ def create_mount(uuid: str, mode: str, paths: list[str]):
         with _new_mount(top, uuid, "/", "-t", "btrfs", "-o", "rw,subvolid=5", "UUID=" + uuid) as top_id:
             _verify_pool(top, uuid, expected, mode)
             _check(not os.path.lexists(top / SUBVOL), "Storage subvolume already exists.")
-            run("btrfs", "subvolume", "create", str(top / SUBVOL))
+            # Preserve the normal traversal policy for a new installer pool.
+            previous_umask = os.umask(0o022)
+            try:
+                run("btrfs", "subvolume", "create", str(top / SUBVOL))
+            finally:
+                os.umask(previous_umask)
             _verify_subvolume(top / SUBVOL)
             _check(_mounted(top, uuid, "/") == top_id, "Temporary mount changed.")
             run("umount", str(top))
@@ -287,7 +308,12 @@ def create_mount(uuid: str, mode: str, paths: list[str]):
             top.rmdir()
             private.rmdir()
     target = Path(TARGET)
-    target.parent.mkdir(mode=0o755, exist_ok=True)
+    try:
+        target.parent.mkdir(mode=0o755)
+    except FileExistsError:
+        pass
+    else:
+        target.parent.chmod(0o755)
     _directory(target.parent)
     target.mkdir(mode=0o755, exist_ok=True)
     _check_target()

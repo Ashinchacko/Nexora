@@ -794,7 +794,9 @@ internal fun NexoraApp(
                         }
                         val active = client?.takeIf { it.sessionId == auth.session.id && it.pairing == pairing }
                         if (active != null) {
-                            FilesScreen(active, history, profile.name, content)
+                            FilesScreen(active, history, profile.name, content,
+                                beginDocumentPicker = { sftp.beginDocumentPicker(active) },
+                                endDocumentPicker = { sftp.endDocumentPicker(active) })
                         } else {
                             Column(content.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 SectionTitle("Files")

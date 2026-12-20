@@ -59,7 +59,7 @@ internal class SshFailure(val kind: Kind) : IOException() {
 internal class SshUpdateUnavailable(val missing: Boolean) : IOException()
 internal class SshDiscoverUnavailable(val missing: Boolean) : IOException()
 
-internal class SshBackupAuthorizationFailure(val kind: Kind) : IOException() {
+internal class SshBackupAuthorizationFailure(val kind: Kind, val passwordRejected: Boolean = false) : IOException() {
     enum class Kind { CANCELLED, REJECTED, UNAVAILABLE, UNCONFIRMED }
 }
 
@@ -196,6 +196,19 @@ internal class SshTransport(context: Context) {
         storageBackgroundAuthorizationCommand(request, prompt)
     }
 
+    fun filesAdminCapabilities(pairing: Pairing, attempt: SshConnectAttempt, allowed: () -> Boolean): String =
+        fixedRequest(pairing, "$filesAdminHelper capabilities", attempt, null, allowed)
+
+    fun filesAdminStatus(pairing: Pairing, id: String, attempt: SshConnectAttempt, allowed: () -> Boolean): String =
+        fixedRequest(pairing, filesAdminStatusCommand(id), attempt, null, allowed)
+
+    fun filesAdminSubmit(
+        pairing: Pairing, payload: ByteArray, attempt: SshConnectAttempt,
+        allowed: () -> Boolean, onPassword: () -> CharArray?,
+    ): String = sudoAuthorization(pairing, attempt, allowed, onPassword) { prompt ->
+        filesAdminSubmitCommand(payload, prompt)
+    }
+
     fun backgroundBackupStatus(
         pairing: Pairing, operationId: String?, attempt: SshConnectAttempt, allowed: () -> Boolean,
     ): String {
@@ -249,6 +262,7 @@ internal class SshTransport(context: Context) {
         prompt: String, allowed: () -> Boolean, onPassword: () -> CharArray?,
     ): String {
         val challenge = BackgroundSudoPrompt(prompt)
+        val rejection = SudoPasswordRejection(prompt)
         val body = ByteArrayOutputStream()
         val buffer = ByteArray(4096)
         var sent = false
@@ -274,8 +288,9 @@ internal class SshTransport(context: Context) {
                 if (++stderrCount > 8192) {
                     throw backupAuthFailure(SshBackupAuthorizationFailure.Kind.UNCONFIRMED)
                 }
+                rejection.feed(byte)
                 if (!challenge.feed(byte) || body.size() != 0) continue
-                if (sent) throw backupAuthFailure(SshBackupAuthorizationFailure.Kind.REJECTED)
+                if (sent) throw SshBackupAuthorizationFailure(SshBackupAuthorizationFailure.Kind.REJECTED, passwordRejected = true)
                 val password = onPassword() ?: throw backupAuthFailure(SshBackupAuthorizationFailure.Kind.CANCELLED)
                 try {
                     if (!allowed()) throw backupAuthFailure(SshBackupAuthorizationFailure.Kind.CANCELLED)
@@ -289,6 +304,9 @@ internal class SshTransport(context: Context) {
             }
             if (channel.isClosed && input.available() == 0 && errors.available() == 0) {
                 if (body.size() > 0) return body.toString(Charsets.UTF_8.name())
+                if (sent && channel.exitStatus == 1 && rejection.confirmed) {
+                    throw SshBackupAuthorizationFailure(SshBackupAuthorizationFailure.Kind.REJECTED, passwordRejected = true)
+                }
                 throw backupAuthFailure(when (channel.exitStatus) {
                     -1 -> SshBackupAuthorizationFailure.Kind.UNCONFIRMED
                     126, 127 -> SshBackupAuthorizationFailure.Kind.UNAVAILABLE
@@ -482,6 +500,48 @@ internal class SshTransport(context: Context) {
             override fun log(level: Int, message: String) = Unit
         }
     }
+}
+
+private const val filesAdminHelper = "/usr/local/bin/nexora-files-admin"
+private val filesRequestId = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+internal fun filesAdminStatusCommand(id: String): String {
+    require(filesRequestId.matches(id))
+    return "$filesAdminHelper status $id"
+}
+
+/** Accept only sudo's explicit password errors. Stderr is bounded and never shown or logged. */
+internal class SudoPasswordRejection(private val prompt: String) {
+    private val line = StringBuilder()
+    private var overflow = false
+    var confirmed = false
+        private set
+
+    fun feed(byte: Int) {
+        if (confirmed) return
+        if (byte == '\n'.code) {
+            if (!overflow) {
+                val message = line.toString().trimEnd('\r').removePrefix(prompt)
+                confirmed = message == "Sorry, try again." || incorrectAttempt.matches(message)
+            }
+            line.clear()
+            overflow = false
+        } else if (line.length < 160) {
+            line.append(byte.toChar())
+        } else {
+            overflow = true
+        }
+    }
+
+    private companion object {
+        val incorrectAttempt = Regex("sudo: [1-9][0-9]* incorrect password attempts?")
+    }
+}
+
+internal fun filesAdminSubmitCommand(payload: ByteArray, prompt: String): String {
+    require(payload.size in 1..16_384 && prompt.matches(Regex("\\[NEXORA_SUDO_[0-9a-f]{32}\\]")))
+    val argument = Base64.getUrlEncoder().withoutPadding().encodeToString(payload)
+    return "/usr/bin/env LC_ALL=C /usr/bin/sudo -k -S -p '$prompt' -- $filesAdminHelper submit $argument"
 }
 
 internal fun storageAuthorizationCommand(request: String): String {

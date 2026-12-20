@@ -25,8 +25,36 @@ class SftpFilesPolicyTest {
             "/home/owner/.ssh/authorized_keys", "/srv/data/../etc", "/srv//data", "/many\nlines").forEach {
             assertFalse(it, SftpPathPolicy.allowed(it))
         }
-        assertTrue(SftpPathPolicy.allowed("/etc/ssh/ssh_host_ed25519_key.pub"))
+        assertFalse(SftpPathPolicy.allowed("/etc/ssh/ssh_host_ed25519_key.pub"))
+        assertFalse(SftpPathPolicy.allowed("/home/owner/Project/.ENV.production"))
+        assertFalse(SftpPathPolicy.allowed("/home/owner/.local/state/nexora-apps/immich/project/.db-password"))
+        assertTrue(SftpPathPolicy.allowed("/etc/os-release"))
         assertThrows(LiveFilesFailure::class.java) { SftpPathPolicy.resolve("/home/owner", "../guest") }
+    }
+
+    @Test
+    fun manualNavigationUsesMostSpecificLocationAndKeepsLiteralNames() {
+        val root = LiveLocation("root", "Root", "/", "", null, null, null, true, true)
+        val home = root.copy(id = "home", mountPath = "/home/owner", isHome = true)
+        val mount = root.copy(id = "mount", mountPath = "/home/owner/Volume", system = false)
+        val locations = listOf(root, home, mount)
+        assertEquals(FileTarget("mount", "O'Brien 世界"), SftpPathPolicy.targetFor("/home/owner/Volume/O'Brien 世界/", locations))
+        assertEquals(FileTarget("home", "Volume 2"), SftpPathPolicy.targetFor("/home/owner/Volume 2", locations))
+        assertEquals(FileTarget("root"), SftpPathPolicy.targetFor("/", locations))
+        assertEquals(FileTarget("home", " existing \\name "),
+            SftpPathPolicy.targetFor("/home/owner/ existing \\name ", locations))
+        assertThrows(LiveFilesFailure::class.java) { SftpPathPolicy.targetFor("/home/owner/../guest", locations) }
+        assertThrows(LiveFilesFailure::class.java) { SftpPathPolicy.targetFor("/home/owner/.ssh", locations) }
+    }
+
+    @Test
+    fun typeSortingRetainsFoldersFirstWithEitherDirection() {
+        val folder = LiveEntry("Folder", "Folder", true, 0, 0, "")
+        val archive = LiveEntry("z.ArChive", "z.ArChive", false, 0, 0, "")
+        val video = LiveEntry("a.Video", "a.Video", false, 0, 0, "")
+        val entries = listOf(video, archive, folder)
+        assertEquals(listOf(folder, archive, video), sortLiveEntries(entries, FileOrder.Type, false))
+        assertEquals(listOf(folder, video, archive), sortLiveEntries(entries, FileOrder.Type, true))
     }
 
     @Test

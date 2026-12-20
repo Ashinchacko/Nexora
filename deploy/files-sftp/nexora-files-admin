@@ -1,0 +1,714 @@
+#!/usr/bin/python3 -I
+"""Explicit sudo admission, root-owned job definitions and per-UID read-only receipts."""
+
+import base64
+import contextlib
+import errno
+import fcntl
+import grp
+import json
+import os
+import pwd
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import time
+import types
+
+ENTRY = "/usr/local/bin/nexora-files-admin"
+STATE = "/var/lib/nexora-files-admin"
+STORAGE_LOCK = "/run/nexora-storage.lock"
+ENV = {"PATH": "/usr/bin", "LC_ALL": "C.UTF-8"}
+ROOT_UID = 0
+DIRECTORY = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+CREATE = ("mkdir", "create")
+TRANSFER = ("rename", "copy", "move")
+META = ("chmod", "chown")
+MOUNTS = ("/Storage", "/media", "/run/media", "/mnt", "/srv", "/data")
+RESERVED = ("/", "/home", "/tmp", "/var/tmp", "/var/local", *MOUNTS)
+SCRATCH = ("/etc/scratch", "/opt/scratch", "/var/local", "/var/tmp")
+SYSTEM = ("/boot", "/efi", "/usr", "/etc", "/bin", "/sbin", "/opt", "/lib", "/lib64",
+          "/root", "/proc", "/dev", "/sys", "/lost+found")
+PROTECTED = {"nexora-immich", "nexorabackups", "nexora-backups", "nexora-apps", "snapshots",
+             "backups", "containers", "credentials", "secrets", "passwd", "shadow", "gshadow",
+             "sudoers", "ssh", "authorized_keys", "swapfile", "swap.img", "lost+found"}
+
+
+def installed(name):
+    """Load only the installed scripts, never a module from the SSH account or cwd."""
+    path = "/usr/local/bin/" + name
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or info.st_nlink != 1:
+            raise PermissionError("Unsafe Files installation")
+        module = types.ModuleType(name)
+        exec(compile(source.read(), path, "exec"), vars(module))
+        return module
+
+
+def protect(condition):
+    F.require(condition, "protected", "This location or item is protected from administrative Files changes.")
+
+
+def valid_path(path, grant=False):
+    F.validate(path)
+    parts = path[1:].split("/")
+    if not any(F.under(path, root) for root in SCRATCH):
+        protect(path != "/" and not any(F.under(path, root) for root in (*SYSTEM, "/var")))
+    protect(not F.under(path, "/run") or F.under(path, "/run/media"))
+    protect(all(not name.startswith(".") and name.lower() not in PROTECTED
+                and not name.lower().startswith(("ssh_host_", "id_rsa", "id_ed25519"))
+                and not name.lower().endswith((".kdbx", ".jks", ".keystore")) for name in parts))
+    if grant:
+        protect(A.valid_volume(path))
+    else:
+        protect(path not in RESERVED and not (parts[0] == "home" and len(parts) <= 2))
+        protect(not any(F.under(home, path) for home in HOMES))
+
+
+def decode(token):
+    F.require(0 < len(token) <= 21846 and re.fullmatch("[A-Za-z0-9_-]+", token))
+    raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+    F.require(len(raw) <= F.HEADER and base64.urlsafe_b64encode(raw).rstrip(b"=").decode() == token)
+
+    def unique(pairs):
+        result = dict(pairs)
+        F.require(len(result) == len(pairs))
+        return result
+
+    request = json.loads(raw.decode(), object_pairs_hook=unique)
+    validate(request)
+    return request
+
+
+def validate(req):
+    F.require(type(req) is dict and type(req.get("op")) is str)
+    op = req["op"]
+    F.require(op in (*CREATE, *TRANSFER, *META, "delete", "grant_root", "acl"))
+    F.validate_id(req["jobId"])
+    valid_path(req["path"], op == "grant_root")
+    F.require(type(req["mountId"]) is int and req["mountId"] > 0)
+    allowed = {"op", "jobId", "path", "mountId"}
+    if op in CREATE:
+        allowed.add("parentIdentity")
+        F.require("parentIdentity" not in req or isinstance(req["parentIdentity"], str))
+    elif op != "grant_root":
+        allowed.add("identity")
+        F.require(isinstance(req["identity"], str) and 0 < len(req["identity"]) <= 160)
+    if op in TRANSFER:
+        allowed.update(("destination", "destinationMountId", "conflict"))
+        valid_path(req["destination"])
+        F.require(type(req["destinationMountId"]) is int and req["destinationMountId"] > 0)
+        F.require(req.get("conflict", "fail") in ("fail", "skip", "keepBoth"))
+        if op == "rename":
+            F.require(os.path.dirname(req["path"]) == os.path.dirname(req["destination"])
+                      and req.get("conflict", "fail") == "fail")
+        F.require(op != "rename" or req["mountId"] == req["destinationMountId"])
+        F.require(req["path"] != req["destination"] or (op == "copy" and req.get("conflict") == "keepBoth"))
+    if op == "acl":
+        allowed.update(("aclType", "aclId", "aclMode"))
+        F.require(req["aclType"] in ("user", "group") and type(req["aclId"]) is int
+                  and 0 <= req["aclId"] < 2**31)
+        F.require("aclMode" not in req or (isinstance(req["aclMode"], str)
+                                          and re.fullmatch("[r-][w-][x-]", req["aclMode"])))
+        try:
+            (pwd.getpwuid if req["aclType"] == "user" else grp.getgrgid)(req["aclId"])
+        except KeyError:
+            raise F.Failure("invalid", "Choose an existing Linux user or group.") from None
+    if op in META:
+        allowed.add("recursive")
+        F.require(type(req.get("recursive", False)) is bool)
+        if op == "chmod":
+            allowed.update(("mode", "fileMode"))
+            F.require("mode" in req and ("fileMode" not in req or req.get("recursive")))
+            for key in ("mode", "fileMode"):
+                if key in req:
+                    F.require(isinstance(req[key], str) and re.fullmatch("0[0-7]{3}", req[key]))
+        else:
+            allowed.update(("ownerUid", "ownerGid"))
+            F.require("ownerUid" in req or "ownerGid" in req)
+            for key, lookup in (("ownerUid", pwd.getpwuid), ("ownerGid", grp.getgrgid)):
+                if key in req:
+                    F.require(type(req[key]) is int and 0 <= req[key] < 2**31)
+                    try:
+                        lookup(req[key])
+                    except KeyError:
+                        raise F.Failure("invalid", "Choose an existing Linux user or group.") from None
+    F.require(req.keys() <= allowed)
+
+
+def verify_mount(fd, mid, table, path):
+    mount = F.mount_for(fd, table)
+    F.changed(mount["mountId"] == mid and not F.missing_mount(path, mount))
+    F.require(not mount["readOnly"], "readonly", "This filesystem is mounted read-only.")
+    root, fs = mount["mount"], mount["fs"]
+    protect(fs in A.LOCAL_FILESYSTEMS or (root == "/tmp" and fs == "tmpfs"))
+    protect(not F.under(path, "/Storage") or F.under(root, "/Storage"))
+    protect(root in ("/", "/home", "/tmp", "/var", "/opt", *SCRATCH) or A.valid_volume(root) or F.under(root, "/home"))
+    if A.valid_volume(root):
+        # UUID and FSROOT also distinguish an alias of another system subvolume.
+        A.mount_identity(root, mid)
+    with F.pinned(root) as volume:
+        F.changed(F.mount_id(volume) == mid and os.fstat(fd).st_dev == os.fstat(volume).st_dev)
+        if fs == "btrfs":
+            # Reject arbitrary bind subtrees and even writable, renamed snapshots.
+            protect(os.fstat(volume).st_ino == 256)
+            handle = os.open(".", DIRECTORY, dir_fd=volume)
+            try:
+                # Linux BTRFS_IOC_GET_SUBVOL_INFO, parent_uuid and received_uuid.
+                info = fcntl.ioctl(handle, 0x81F8943C, bytes(504))
+                protect(not any(info[312:344]))
+            finally:
+                os.close(handle)
+        else:
+            protect(table[mid]["_subtree"] == "/")
+        # No second view of a system volume through a bind-mounted data alias.
+        if root != "/":
+            protect(os.fstat(volume).st_dev != os.stat("/").st_dev)
+
+
+def safe_entry(fd):
+    info = os.fstat(fd)
+    F.safe_type(info)
+    protect(stat.S_ISDIR(info.st_mode) or info.st_nlink == 1)
+    protect(not info.st_mode & (stat.S_ISUID | stat.S_ISGID) and not F.locked(fd))
+    protect("security.capability" not in os.listxattr(F.proc(fd)))
+
+
+class Target:
+    """Pin the parent, validating root scratch paths with the administrative policy."""
+
+    def __init__(self, stack, path, mid, table):
+        valid_path(path)
+        self.folder, self.name = os.path.split(path)
+        self.path, self.mid, self.stack = path, mid, stack
+        self.allow_link = False
+        self.parent = stack.enter_context(F.pinned(self.folder))
+        protect(not any(F.under(row["mount"], path) for row in table.values()))
+        protect(not any(F.under(item, path) for item in F.configured_mounts()))
+        verify_mount(self.parent, mid, table, path)
+        F.Target.refresh(self)
+        if self.fd is not None:
+            safe_entry(self.fd)
+
+    def check(self):
+        F.Target.check(self)
+        with F.pinned(self.folder) as current:
+            F.changed(F.same(os.fstat(current), os.fstat(self.parent)) and F.mount_id(current) == self.mid)
+
+    def conflict(self, policy, table):
+        if self.fd is None:
+            return self
+        if policy == "skip":
+            return None
+        F.require(policy == "keepBoth", "conflict", "An item with that name already exists.")
+        base, ext = os.path.splitext(self.name)
+        for i in range(1, 1001):
+            path = os.path.join(self.folder, f"{base} ({i}){ext}")
+            try:
+                os.stat(os.path.basename(path), dir_fd=self.parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return Target(self.stack, path, self.mid, table)
+        raise F.Failure("limit", "No free numbered copy name was found.")
+
+
+def prepare(stack, req, bound=None):
+    """Bind parent inodes, source identity and chosen destination again at worker claim."""
+    op, path, mid = req["op"], req["path"], req["mountId"]
+    table = F.mount_table()
+    if op == "grant_root":
+        volume = stack.enter_context(F.pinned(path))
+        verify_mount(volume, mid, table, path)
+        F.changed(table[mid]["mount"] == path)
+        fsid, subvolume = A.mount_identity(path, mid)
+        proof = dict(fsid=fsid, subvolume=subvolume, volume=F.inode_key(volume))
+        return None, None, proof
+
+    source = Target(stack, path, mid, table)
+    proof = dict(parent=F.inode_key(source.parent))
+    if op in CREATE:
+        F.require(source.fd is None, "conflict", "An item with that name already exists.")
+        if "parentIdentity" in req:
+            F.changed(F.identity(os.fstat(source.parent)) == req["parentIdentity"])
+    else:
+        F.changed(source.fd is not None and F.identity(source.info) == req["identity"])
+    target = None
+    if op in TRANSFER:
+        if op == "move" and req["destinationMountId"] != mid:
+            F.require(stat.S_ISREG(source.info.st_mode), "unsupported",
+                      "Administrative cross-mount moves support individual regular files only.")
+        dest = bound["destination"] if bound else req["destination"]
+        F.require(not F.under(os.path.dirname(dest), path))
+        target = Target(stack, dest, req["destinationMountId"], table)
+        target = target.conflict("fail" if bound else req.get("conflict", "fail"), table)
+        if target:
+            proof.update(destination=target.path, destParent=F.inode_key(target.parent))
+        else:
+            proof.update(skipped=True)
+    return source, target, proof
+
+
+def edit_acl(entries, req):
+    key = f"{req['aclType']}:{req['aclId']}"
+    updated = entries.copy()
+    if "aclMode" not in req:
+        F.require(key in entries, "missing", "This named access rule is no longer present.")
+        del updated[key]
+        return updated
+    # A newly opened mask bit must not revive a dormant permission on another entry.
+    old = entries.get("mask:", entries["group:"])
+    mode = req["aclMode"]
+    mask = "".join(a if a != "-" else b for a, b in zip(old, mode))
+    for name, rights in entries.items():
+        if name.startswith("group:") or (name.startswith("user:") and name != "user:"):
+            updated[name] = "".join(bit if a == b else "-" for bit, a, b in zip(rights, old, mask))
+    updated["mask:"] = mask
+    updated[key] = mode
+    return updated
+
+
+def change_acl(fd, info, req):
+    safe_entry(fd)
+    F.require(req["aclType"] != "user" or req["aclId"] != info.st_uid,
+              "invalid", "Use owner permissions to change access for the file owner.")
+    # Avoid a chmod fallback when a filesystem does not support POSIX ACLs.
+    try:
+        os.getxattr(F.proc(fd), "system.posix_acl_access")
+    except OSError as exc:
+        if exc.errno != errno.ENODATA:
+            raise
+    original = A.access_acl(fd)
+    updated = edit_acl(original, req)
+    F.changed(F.identity(os.fstat(fd)) == F.identity(info))
+    if updated != original:
+        A._set_acl(fd, updated)
+    F.require(A.access_acl(fd) == updated, "partial", "Review the access rules. The update could not be verified.")
+
+
+def change(fd, info, req):
+    safe_entry(fd)
+    F.changed(F.identity(os.fstat(fd)) == F.identity(info))
+    if req["op"] == "chmod":
+        mode = req.get("fileMode", req["mode"]) if stat.S_ISREG(info.st_mode) else req["mode"]
+        os.chmod(F.proc(fd), int(mode, 8))
+        F.changed(stat.S_IMODE(os.fstat(fd).st_mode) == int(mode, 8))
+    else:
+        uid, gid = req.get("ownerUid", info.st_uid), req.get("ownerGid", info.st_gid)
+        os.chown(F.proc(fd), uid, gid)
+        current = os.fstat(fd)
+        F.changed((current.st_uid, current.st_gid) == (uid, gid))
+
+
+def detach(parent, name, mid, stage, old, action):
+    """Move to a root-only directory and verify what was actually detached before acting."""
+    held = secrets.token_hex(16)
+    with F.child(parent, name, mid) as pinned:
+        F.changed(F.identity(os.fstat(pinned)) == F.identity(old))
+        F.rename(parent, name, stage, held)
+        try:
+            with F.child(stage, held, mid) as fd:
+                now = os.fstat(fd)
+                F.changed(F.same(old, now) and old.st_mtime_ns == now.st_mtime_ns and old.st_size == now.st_size
+                          and old.st_mode == now.st_mode and old.st_uid == now.st_uid and old.st_gid == now.st_gid)
+                action(fd, held)
+        except Exception:
+            F.rename(stage, held, parent, name)
+            raise
+
+
+def relocate(source, target, items, before_unlink=None):
+    with F.staging(source) as stage:
+        def remove(fd, held, relative):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                children = []
+                for name in F.names(fd):
+                    F.changed(len(children) < F.MAX_NODES and os.path.join(relative, name) in items)
+                    children.append(name)
+                for name in children:
+                    child = os.path.join(relative, name)
+                    detach(fd, name, source.mid, stage, items[child], lambda sub, key: remove(sub, key, child))
+                os.rmdir(held, dir_fd=stage)
+            else:
+                safe_entry(fd)
+                if before_unlink:
+                    before_unlink(fd)
+                os.unlink(held, dir_fd=stage)
+
+        def act(fd, held):
+            if target:
+                target.check()
+                F.rename(stage, held, target.parent, target.name)
+            else:
+                remove(fd, held, "")
+
+        source.check()
+        try:
+            detach(source.parent, source.name, source.mid, stage, source.info, act)
+        except (F.Failure, OSError) as exc:
+            raise F.Failure("partial", "Operation stopped. Check affected folders before retrying.") from exc
+
+
+def copy_tree(fd, parent, name, items, mid, progress, relative=""):
+    """Copy only preflighted content, preserving original ownership and checking every byte."""
+    before = os.fstat(fd)
+    F.changed(relative in items and F.identity(items[relative]) == F.identity(before))
+    safe_entry(fd)
+
+    def metadata(output):
+        os.fchown(output, before.st_uid, before.st_gid)
+        F.copy_metadata(fd, output, before)
+
+    if stat.S_ISDIR(before.st_mode):
+        os.mkdir(name, 0o700, dir_fd=parent)
+        folder = os.open(name, DIRECTORY, dir_fd=parent)
+        try:
+            for child in F.names(fd):
+                with F.child(fd, child, mid) as nested:
+                    copy_tree(nested, folder, child, items, mid, progress, os.path.join(relative, child))
+            metadata(folder)
+        finally:
+            os.close(folder)
+    else:
+        with open(F.proc(fd), "rb") as data, F.create_file(parent, name) as output:
+            F.stream(data, output, before.st_size, progress, verify=True)
+            metadata(output.fileno())
+    F.changed(F.identity(os.fstat(fd)) == F.identity(before))
+
+
+def copy_or_move(source, target, items, progress, move):
+    with contextlib.ExitStack() as stack:
+        staged = None
+
+        def produce(folder, name):
+            nonlocal staged
+            copy_tree(source.fd, folder, name, items, source.mid, progress)
+            if move:
+                staged = stack.enter_context(F.child(folder, name, target.mid))
+            source.check()
+
+        F.staged_publish(target, produce)
+        if not move:
+            F.sync_directory(target.parent)
+            return
+        try:
+            F.sync_directory(target.parent)
+            F.Target.refresh(target)
+            F.changed(target.fd is not None and F.same(os.fstat(staged), target.info))
+            target.check()
+
+            def verify(detached):
+                # Check the published name as well as the pinned bytes immediately
+                # before deleting the detached source. Failure restores the source.
+                before = F.identity(os.fstat(detached))
+                F.changed(F.digest_fd(detached) == F.digest_fd(target.fd))
+                target.check()
+                F.changed(F.identity(os.fstat(detached)) == before)
+
+            relocate(source, None, items, before_unlink=verify)
+            F.sync_directory(source.parent)
+        except (F.Failure, OSError) as exc:
+            raise F.Failure("partial", "A copy was published. Check both folders before retrying the move.") from exc
+
+
+def perform(req, proof, account, progress):
+    validate(req)
+    with contextlib.ExitStack() as stack:
+        source, target, current = prepare(stack, req, proof)
+        F.changed(current == proof)
+        op = req["op"]
+        if op == "grant_root":
+            A.grant_root(req["path"], req["mountId"], account, proof["fsid"], proof["subvolume"])
+            return
+        source.check()
+        if op in CREATE:
+            def create(folder, name):
+                if op == "mkdir":
+                    os.mkdir(name, 0o700, dir_fd=folder)
+                else:
+                    F.create_file(folder, name).close()
+                with F.child(folder, name, source.mid) as fd:
+                    os.chown(F.proc(fd), account.pw_uid, account.pw_gid)
+                    os.chmod(F.proc(fd), 0o700 if op == "mkdir" else 0o600)
+            F.staged_publish(source, create)
+            F.sync_directory(source.parent)
+            return
+        if op == "acl":
+            change_acl(source.fd, source.info, req)
+            return
+        if op in META and not req.get("recursive"):
+            change(source.fd, source.info, req)
+            return
+
+        items = F.snapshot(source.fd, source.mid, source.path)
+
+        def preflight(fd, relative, _):
+            valid_path(os.path.join(source.path, relative) if relative else source.path)
+            safe_entry(fd)
+            if target:
+                valid_path(os.path.join(target.path, relative) if relative else target.path)
+                F.changed(not F.same(os.fstat(fd), os.fstat(target.parent)))
+
+        F.walk_verified(source.fd, source.mid, items, preflight)
+        source.check()
+        if op in META:
+            try:
+                F.walk_verified(source.fd, source.mid, items, lambda fd, _, info: change(fd, info, req))
+            except (OSError, F.Failure) as exc:
+                raise F.Failure("partial", "Permission changes stopped. Check the affected tree before retrying.") from exc
+        elif op == "copy" or (op == "move" and source.mid != target.mid):
+            copy_or_move(source, target, items, progress, move=op == "move")
+        else:
+            relocate(source, target, items)
+            F.sync_directory(source.parent)
+            if target:
+                F.sync_directory(target.parent)
+
+
+def trusted(info):
+    F.require(info.st_uid == ROOT_UID and not info.st_mode & 0o022, "denied", "Unsafe Files job storage.")
+
+
+@contextlib.contextmanager
+def directory(name, parent=None, mode=None):
+    if mode is not None:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(name, mode, dir_fd=parent)
+    fd = os.open(name, DIRECTORY, dir_fd=parent)
+    try:
+        trusted(os.fstat(fd))
+        if parent is not None:
+            F.changed(F.mount_id(fd) == F.mount_id(parent))
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def acl(fd, uid, directory=False):
+    access, owner = ("--x", "rwx") if directory else ("r--", "rw-")
+    spec = f"u::{owner},u:{uid}:{access},g::---,m::{access},o::---"
+    subprocess.run(["/usr/bin/setfacl", "--set=" + spec, "--", F.proc(fd)], check=True,
+                   stdin=subprocess.DEVNULL, capture_output=True, pass_fds=(fd,), env=ENV, timeout=5)
+    F.require(A.access_acl(fd) == {"user:": owner, f"user:{uid}": access, "group:": "---",
+                                  "mask:": access, "other:": "---"},
+              "denied", "Read-only job access could not be verified.")
+    os.fsync(fd)
+
+
+def publish(folder, name, record, uid):
+    temp = "pending-" + secrets.token_hex(16)
+    try:
+        with F.create_file(folder, temp) as output:
+            output.write(json.dumps(record).encode())
+            output.flush()
+            acl(output.fileno(), uid)
+        os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
+        os.fsync(folder)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp, dir_fd=folder)
+
+
+def read(folder, name):
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder), "rb") as data:
+        info = os.fstat(data.fileno())
+        trusted(info)
+        F.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= F.RESPONSE
+                  and F.mount_id(data.fileno()) == F.mount_id(folder))
+        return json.loads(data.read(F.RESPONSE + 1))
+
+
+def account_record(account):
+    return dict(uid=account.pw_uid, gid=account.pw_gid, name=account.pw_name, home=account.pw_dir)
+
+
+def enroll(account):
+    F.require(account.pw_uid >= 1000 and account.pw_uid != 65534 and account.pw_name != "nexora"
+              and re.fullmatch("[a-z_][a-z0-9_-]{0,31}", account.pw_name))
+    with directory(STATE, mode=0o711) as root:
+        os.fchmod(root, 0o711)
+        with directory("private", root, 0o700) as private:
+            os.fchmod(private, 0o700)
+        with directory(str(account.pw_uid), root, 0o700) as folder:
+            with contextlib.suppress(FileNotFoundError):
+                F.changed(read(folder, "enrollment") == account_record(account))
+            publish(folder, "enrollment", account_record(account), account.pw_uid)
+            acl(folder, account.pw_uid, directory=True)
+        os.fsync(root)
+
+
+@contextlib.contextmanager
+def receipts(account):
+    # The account has search-only permission on both directories. The files themselves
+    # are root-owned with a named read-only ACL, never written by a user process.
+    fd = os.open(STATE + "/" + str(account.pw_uid), os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        trusted(os.fstat(fd))
+        F.changed(read(fd, "enrollment") == account_record(account))
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def save(folder, task, **fields):
+    task["job"].update(updated=time.time(), **fields)
+    publish(folder, task["job"]["jobId"], task, task["account"]["uid"])
+
+
+def status(account, job_id):
+    with receipts(account) as folder:
+        task = read(folder, F.validate_id(job_id))
+    F.changed(task["account"] == account_record(account))
+    job = task["job"]
+    if job["status"] in F.ACTIVE and (
+        task["boot"] != F.boot_id() or
+        (job["status"] == "queued" and time.time() - job["created"] > 120) or
+        (job["status"] == "running" and F.process_token(task["pid"]) != task["token"])
+    ):
+        job.update(status="interrupted", code="interrupted", message="Worker interrupted. Check affected items before retrying.")
+    return job
+
+
+@contextlib.contextmanager
+def admission():
+    with directory(STATE) as root, directory("private", root) as private:
+        F.require(not os.fstat(private).st_mode & 0o077)
+        fcntl.flock(private, fcntl.LOCK_EX)
+        yield private
+
+
+def dispatch(job_id):
+    subprocess.run(["/usr/bin/systemd-run", "--quiet", "--collect", "--unit=nexora-files-admin-" + job_id,
+                    "--property=Type=exec", "--property=UMask=0077", "--property=NoNewPrivileges=yes",
+                    "--", ENTRY, "worker", job_id], stdin=subprocess.DEVNULL, capture_output=True,
+                   timeout=10, check=True, env=ENV)
+
+
+def active_jobs(private):
+    # This small index is updated under the admission lock. Old receipts remain
+    # addressable by ID without scanning the full privileged history on submission.
+    active = []
+    for job_id in F.read_record(private, "active") or []:
+        previous = F.read_record(private, F.validate_id(job_id))
+        try:
+            account = pwd.getpwuid(previous["account"]["uid"])
+        except KeyError:
+            continue
+        if account_record(account) == previous["account"] and status(account, job_id)["status"] in F.ACTIVE:
+            active.append(job_id)
+    F.require(len(active) < 3, "busy", "Wait for an administrator Files job to finish.")
+    return active
+
+
+def submit(account, req):
+    job_id, uid = req["jobId"], account.pw_uid
+    with admission() as private, receipts(account), directory(STATE + "/" + str(uid)) as folder:
+        previous = F.read_record(private, job_id)
+        if previous is not None:
+            F.require(previous["account"] == account_record(account) and previous["request"] == req,
+                      "conflict", "This administrative operation ID was already used.")
+            return status(account, job_id)
+        active = active_jobs(private)
+        with contextlib.ExitStack() as stack:
+            _, _, proof = prepare(stack, req)
+        now = time.time()
+        job = dict(jobId=job_id, op=req["op"], path=req["path"], bytes=0, message="", created=now, updated=now,
+                   status="skipped" if proof.get("skipped") else "queued")
+        if "destination" in req:
+            job["destination"] = proof.get("destination", req["destination"])
+        public = dict(job=job, account=account_record(account), boot=F.boot_id())
+        F.save_record(private, job_id, dict(account=public["account"], request=req, proof=proof, boot=public["boot"]))
+        save(folder, public)
+        if job["status"] == "queued":
+            F.save_record(private, "active", active + [job_id])
+            try:
+                dispatch(job_id)
+            except (OSError, subprocess.SubprocessError):
+                # Admission is locked until this record is durable. A late worker cannot claim it.
+                save(folder, public, status="failed", code="io", message="The system worker could not start.")
+        return job
+
+
+def worker(job_id):
+    with admission() as private:
+        definition = F.read_record(private, F.validate_id(job_id))
+        F.require(definition is not None and definition["request"]["jobId"] == job_id)
+        account = pwd.getpwuid(definition["account"]["uid"])
+        F.changed(definition["account"] == account_record(account))
+        with receipts(account) as fd, directory(STATE + "/" + str(account.pw_uid)) as folder:
+            task = read(fd, job_id)
+            F.changed(task["account"] == definition["account"] and task["boot"] == definition["boot"] == F.boot_id()
+                      and task["job"]["status"] == "queued" and time.time() - task["job"]["created"] <= 120)
+            task.update(pid=os.getpid(), token=F.process_token(os.getpid()))
+            F.require(task["token"])
+            save(folder, task, status="running")
+    with directory(STATE + "/" + str(account.pw_uid)) as folder:
+        total, last = 0, time.monotonic()
+
+        def progress(size):
+            nonlocal total, last
+            total += size
+            if time.monotonic() - last >= 1:
+                save(folder, task, bytes=total)
+                last = time.monotonic()
+
+        try:
+            lock = os.open(STORAGE_LOCK, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            with os.fdopen(lock, "a") as stream:
+                info = os.fstat(stream.fileno())
+                trusted(info)
+                F.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+                perform(definition["request"], definition["proof"], account, progress)
+        except Exception as exc:
+            error = failure(exc)
+            save(folder, task, bytes=total, status="failed", code=error["code"], message=error["message"])
+        else:
+            save(folder, task, bytes=total, status="succeeded")
+
+
+def failure(exc):
+    if isinstance(exc, A.AccessError):
+        return dict(ok=False, code="denied", message=str(exc))
+    return F.error(exc)
+
+
+def command(args):
+    if args == ["capabilities"] or (len(args) == 2 and args[0] == "status"):
+        F.require(os.getuid() == os.geteuid() != 0)
+        account = pwd.getpwuid(os.getuid())
+        if args[0] == "status":
+            return dict(job=status(account, args[1]))
+        with receipts(account):
+            return dict(adminAvailable=True)
+    F.require(os.getuid() == os.geteuid() == 0 and len(args) == 2, "denied", "Interactive sudo is required.")
+    if args[0] == "enroll":
+        enroll(pwd.getpwnam(args[1]))
+        return {}
+    if args[0] == "worker":
+        worker(args[1])
+        return {}
+    F.require(args[0] == "submit")
+    account = pwd.getpwnam(os.environ.get("SUDO_USER", ""))
+    F.require(account.pw_uid > 0 and str(account.pw_uid) == os.environ.get("SUDO_UID")
+              and str(account.pw_gid) == os.environ.get("SUDO_GID"), "denied", "The sudo account changed.")
+    return dict(job=submit(account, decode(args[1])))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        F = installed("nexora-files")
+        A = installed("nexora-files-storage-access")
+        HOMES = {u.pw_dir for u in pwd.getpwall() if u.pw_uid >= 1000 and u.pw_dir.startswith("/")}
+    except Exception:
+        print(json.dumps(dict(ok=False, code="unsupported", message="Check the administrative Files installation.")))
+        sys.exit(1)
+    try:
+        result = dict(ok=True, **command(sys.argv[1:]))
+    except Exception as exc:
+        result = failure(exc)
+    print(json.dumps(result), flush=True)
+    if not result["ok"] and sys.argv[1:2] in (["enroll"], ["worker"]):
+        sys.exit(1)

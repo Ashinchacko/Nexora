@@ -13,6 +13,8 @@ internal class SftpFilesModel(application: Application) : AndroidViewModel(appli
     private data class Scope(val sessionId: String, val pairing: Pairing)
     private var pending: Scope? = null
     private var unlocked: Scope? = null
+    private var documentPicker: SftpFilesClient? = null
+    val hasActiveTransfers: Boolean get() = mutableClient.value?.phoneTransfers?.active == true
     private val mutableUnlocked = MutableStateFlow(false)
     val isUnlocked = mutableUnlocked.asStateFlow()
     private val mutableClient = MutableStateFlow<SftpFilesClient?>(null)
@@ -49,16 +51,53 @@ internal class SftpFilesModel(application: Application) : AndroidViewModel(appli
         if (unlocked != scope || !access()) return
         if (mutableClient.value?.let { it.sessionId == sessionId && it.pairing == pairing } == true) return
         mutableClient.value?.close()
-        mutableClient.value = SftpFilesClient(sessionId, pairing, SshTransport(getApplication()), access, storage)
+        val application: Application = getApplication()
+        val queue = PhoneTransferQueue(application, pairing, access) {
+            mutableClient.value?.takeIf { it.pairing == pairing && it.sessionId == sessionId }?.phoneTransferChanged()
+        }
+        mutableClient.value = SftpFilesClient(sessionId, pairing, SshTransport(application), access, storage,
+            phoneTransfers = queue, receipts = ServerFileReceipts(application, pairing))
     }
 
     fun clear(preservePrompt: Boolean = false) {
         if (!preservePrompt) pending = null
         unlocked = null
+        documentPicker = null
         mutableUnlocked.value = false
         mutableClient.value?.close()
         mutableClient.value = null
         mutableError.value = null
+    }
+
+    fun beginDocumentPicker(active: FilesDataSource): Boolean {
+        val client = mutableClient.value ?: return false
+        if (client !== active || documentPicker != null) return false
+        documentPicker = client
+        return true
+    }
+
+    fun endDocumentPicker(active: FilesDataSource): Boolean {
+        val picking = documentPicker ?: return false
+        if (picking !== active || mutableClient.value !== picking) return false
+        documentPicker = null
+        picking.resume()
+        return true
+    }
+
+    fun leaveForeground() {
+        val picking = documentPicker
+        if (picking != null && picking === mutableClient.value) picking.pause()
+        else if (hasActiveTransfers) mutableClient.value?.pause()
+        else clear(preservePrompt = true)
+    }
+
+    fun temporarilyOffline(cachedSessionId: String?) {
+        if (cachedSessionId != null && unlocked?.sessionId == cachedSessionId) mutableClient.value?.pause()
+        else clear()
+    }
+
+    fun enterForeground() {
+        if (documentPicker == null) mutableClient.value?.resume()
     }
 
     fun retainPairing(pairing: Pairing?) {
