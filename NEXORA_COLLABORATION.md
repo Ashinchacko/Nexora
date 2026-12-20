@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship-process-fix | Process CPU and RSS availability (2026-12-20 06:57:54 UTC) | server/internal/nexora/{processes.go,processes_test.go} | codex/process-metrics-availability | In progress. Android and handoff reserved for Native SSH. | 2026-12-20 06:57:54 UTC |
 | Codex/rinto | Native SSH terminal and optional key registration (2026-12-20 06:29:07 UTC) | android/ including descendants, install.sh, deploy/ssh/ and tests/ssh/ including descendants, README.md, docs/ssh-setup.md, docs/backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/native-ssh | In progress | 2026-12-20 06:29:07 UTC |
 
 ## Handle conflicts
