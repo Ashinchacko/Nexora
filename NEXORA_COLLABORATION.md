@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/raid-wipe-adb | A015 reconnected after release, started 2026-12-20 20:22 UTC | NEXORA_CONTEXT.md (standalone drive wipe verification sentence only) | codex/raid-decommission | Active | 2026-12-20 20:22 UTC |
 
 ## Handle conflicts
 
