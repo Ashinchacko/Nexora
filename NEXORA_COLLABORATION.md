@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship-files-recovery | Files transfer recovery and storage access (2026-12-20 14:38 UTC) | deploy/files-sftp/ and tests/files-sftp/ descendants, deploy/storage/ access-only additions, install.sh (storage and SSH-account handoff only), Android files/live/ and files/ui/ descendants, ssh/SftpConnection.kt, AuthenticatedApp.kt and NexoraApp.kt (Files-only hunks), AndroidManifest.xml (transfer service), Android Files tests, docs/file-management.md, NEXORA_CONTEXT.md (Files section only) | codex/files-transfer-recovery | In progress | 2026-12-20 14:38 UTC |
 | Codex/rinto | Backup Infrastructure (2026-12-20 14:22:39 UTC) | deploy/backup/ and tests/backup/ (descendants), install.sh (backup stages only), server/internal/nexora/backup*.go, android/app/src/{main,test}/java/io/nexora/mock/backup/ (descendants), android/app/src/main/java/io/nexora/mock/{NexoraApp.kt (Backup-only hunks),AuthenticatedApp.kt (Backup-only hunks)}, docs/{system-backup,backup-infrastructure}.md, NEXORA_CONTEXT.md (Backup section only), NEXORA_COLLABORATION.md | codex/backup-infrastructure | In progress. Files integration remains reserved by Files overhaul. | 2026-12-20 14:22:39 UTC |
 
 ## Handle conflicts
