@@ -24,7 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-checker | Isolate Arch update discovery (2026-12-20 08:30 UTC) | server/internal/nexora/updates*.go, server/cmd/nexora-update-checker/ (descendants), deploy/updates/ and tests/updates/ (descendants), docs/system-updates.md, NEXORA_CONTEXT.md (owner-cleared System Updates section only) | codex/isolated-update-checker | Active | 2026-12-20 08:30 UTC |
+| Codex/ship-checker | Isolate Arch update discovery (2026-12-20 08:30 UTC) | server/internal/nexora/updates*.go, server/cmd/nexora/main.go (owner-cleared Updates mode only), deploy/updates/ and tests/updates/ (descendants), docs/system-updates.md, NEXORA_CONTEXT.md (owner-cleared System Updates section only) | codex/isolated-update-checker | Active | 2026-12-20 08:30 UTC |
 | Codex/ship-discover | Immich Discover and rootless Compose (2026-12-20 08:29 UTC) | Apps descendants, Android SSH deployment transport, NexoraApp.kt and shared Live Apps integration paths, Android Apps tests/resources, catalog/, deploy/apps/, install.sh, deploy/podman/, server Podman and API integration, tests/apps/, README.md, docs/podman.md, docs/backend-api.md, docs/immich.md, NEXORA_CONTEXT.md | codex/discover-immich | In progress | 2026-12-20 08:29 UTC |
 
 ## Handle conflicts
