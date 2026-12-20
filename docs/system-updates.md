@@ -10,7 +10,7 @@ The package view uses Arch Security Tracker data through `arch-audit` and compar
 
 ## Installer preparation
 
-The standalone installer stage is `deploy/updates/install.sh <paired-linux-account>`. An administrator running it on Arch approves enrolling the named non-root account and keeping its user manager active after logout. When dependencies are missing, the installer prompts before any full interactive package upgrade. It checks `pacman-contrib`, `tmux`, Python, sudo, polkit, and optional `arch-audit`. The enrolled account still needs its existing sudo authorization for pacman.
+The Nexora installer offers System Updates setup after SSH configuration. For an existing installation, run the standalone installer stage as root with `deploy/updates/install.sh <paired-linux-account>`. An administrator approves enrolling the named non-root account and keeping its user manager active after logout. When dependencies are missing, the installer prompts before any full interactive package upgrade. It checks `pacman-contrib`, `tmux`, Python, sudo, polkit, and optional `arch-audit`. The enrolled account still needs its existing sudo authorization for pacman.
 
 The stage installs the fixed SSH helper, creates the root-owned runtime lock files through systemd-tmpfiles, and enrolls the account in the `nexora-update` group. The polkit rule permits that group to hold a shutdown inhibitor. The Go service remains unprivileged. A fresh SSH login is required after enrollment. Verify that an already-running systemd user manager has picked up the group change before using the feature. [systemd logind configuration](https://www.freedesktop.org/software/systemd/man/262/logind.conf.html)
 
@@ -22,8 +22,8 @@ The server holds a shared job lock and shutdown inhibitor while the upgrade runs
 
 The SSH helper stores a bounded job history in `~/.local/state/nexora-system-updates/jobs.json`, in the enrolled account's private state directory. It records the job ID, Linux user, host, boot ID, tmux session, timestamps, and the actual process exit status when available. Missing terminal sessions with no recorded exit are surfaced as unknown. A changed boot ID interrupts a previously active job. Reboot recommendations require evidence that the running kernel's installed modules disappeared after a successful upgrade. Reviewed job metadata is available to the account after a reconnect. No sudo password or terminal transcript is stored by Nexora.
 
-## Integration status
+## Verification
 
-The discovery service, Android UI and fixed SSH transport, and standalone Arch helper are implemented on `codex/system-updates`. Shared routing, paired HTTPS repository, and main-installer wiring are pending coordination with Live Apps. The Android start action requires verified package and runner state.
+The Android start action requires verified package and runner state. When connection verification is lost, Nexora's protected recovery screen labels the known active job as stale. Restoring verified access refreshes the server's job record. Notifications use that recorded state and can be delivered on reconnection, subject to the app and Android notification settings.
 
 The Linux fixtures exercise duplicate admission, exit status, boot reconciliation, state file safety and real tmux detach with an isolated simulated worker. Actual pacman upgrades, logind persistence on Arch, physical Android recovery, and phone-to-server prompts still need verification in a disposable Arch environment.

@@ -46,6 +46,8 @@ Successful responses use HTTP 200. JSON errors have an `error` field.
 | GET | `/api/v1/storage/devices` | Bearer | Current disks, volumes, MD and Btrfs members, rates and observed events |
 | GET | `/api/v1/storage/devices/history?id=<id>&range=15m` | Bearer | One device or member I/O series |
 | GET | `/api/v1/server` | Bearer | Configured `name`, `platform`, API `version`, Linux `hostname` and nullable integer `uptime_seconds` |
+| GET | `/api/v1/updates` | Bearer | Latest package check, advisories and Arch news |
+| POST | `/api/v1/updates/check` | Bearer | Schedule a shared read-only refresh and return the current snapshot |
 
 Login accepts `application/json` with `username` and `password`, within a 4 KiB request limit. Usernames are case-insensitive and contain 3–32 ASCII letters, digits, underscores, dots, or dashes, beginning with a letter or digit. Protected requests pass `Authorization: Bearer <token>`. Tokens expire after 24 hours and SQLite retains only their SHA-256 digests.
 
@@ -64,6 +66,12 @@ Login accepts `application/json` with `username` and `password`, within a 4 KiB 
 The process accepts at most six login attempts per source IP per minute, forty across the service per minute, and two simultaneous Argon2id operations. Clients should honor `Retry-After` on HTTP 429. Login limits use the direct socket address.
 
 The first administrator is provisioned locally. Account management, host operations, other telemetry, certificate renewal, and NetBird Management API access are outside this API version.
+
+## System Updates
+
+The update snapshot has a `status` of `checking`, `available`, `current`, `failed`, or `repository_unavailable`. `checked_at` gives the last successful package-check timestamp in RFC 3339 when available. `available_count` is nullable. `packages` provides `name`, `installed_version`, `available_version`, `security_fix`, and optional advisory severity and CVEs. The `security` object reports status, nullable `fix_count`, and `unfixed` packages. The `announcements` object reports status and official news items with `title`, `url`, `published_at`, and `requires_review`.
+
+The check route accepts an empty body or `{}`. Concurrent requests reuse the same check, and manual refreshes share a cooldown. Failure states may include a retained package snapshot. Upgrades start and run through the fixed SSH helper with normal Linux authorization. [Arch System Updates](system-updates.md)
 
 ## Files
 

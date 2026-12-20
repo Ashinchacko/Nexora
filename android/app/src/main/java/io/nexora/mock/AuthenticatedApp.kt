@@ -1,5 +1,7 @@
 package io.nexora.mock
 
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -33,6 +35,7 @@ import io.nexora.mock.design.PrimaryButton
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.ViewModelProvider
 import io.nexora.mock.auth.ApiFailure
 import io.nexora.mock.extras.PowerCommand
 import io.nexora.mock.extras.PowerStatus
@@ -48,7 +51,9 @@ import io.nexora.mock.settings.Appearance
 import io.nexora.mock.terminal.SshTerminalModel
 import io.nexora.mock.files.live.SftpFilesModel
 import io.nexora.mock.auth.Pairing
-import kotlinx.coroutines.delay
+import io.nexora.mock.updates.SystemUpdatesModel
+import io.nexora.mock.updates.UpdateConnection
+import io.nexora.mock.updates.UpdateJobStatus
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
@@ -81,6 +86,9 @@ internal fun AuthenticatedApp(
     val paired = connection
     val signedIn = (access as? AuthState.SignedIn)?.takeIf { !changingServer && auth.hasCurrentAccess() }
     val identity = paired?.server
+    val activity = LocalActivity.current as ComponentActivity
+    val updatesModel = remember(activity) { ViewModelProvider(activity)[SystemUpdatesModel::class.java] }
+    val systemUpdates by updatesModel.state.collectAsStateWithLifecycle()
     val recoverySession by produceState<String?>(null, access, changingServer) {
         value = null
         while (access is AuthState.ConnectionLost && !changingServer) {
@@ -94,6 +102,7 @@ internal fun AuthenticatedApp(
         val permitted = signedIn?.session?.id ?: auth.cachedSessionId()
         savedSessionId?.takeIf { it != permitted }?.let(protectedState::removeState)
         savedSessionId = permitted
+        if (permitted == null && access !is AuthState.Restoring) updatesModel.clear()
     }
 
     val pairedKey = paired?.pairing?.let { "${it.address}#${it.fingerprint}" }
@@ -118,6 +127,49 @@ internal fun AuthenticatedApp(
             "power:$id:${type.name}", profile.id, identity?.hostname ?: identity?.name ?: "Nexora server",
             type, System.currentTimeMillis(), detail = message,
         ))
+    }
+
+    LaunchedEffect(signedIn?.session?.id, paired?.pairing, systemUpdates, dashboardState.profile?.id) {
+        val sessionId = signedIn?.session?.id ?: return@LaunchedEffect
+        val activePairing = paired?.pairing ?: return@LaunchedEffect
+        val profile = dashboardState.profile ?: return@LaunchedEffect
+        if (!updatesModel.belongsTo(sessionId, activePairing) || systemUpdates.connection != UpdateConnection.Online) {
+            return@LaunchedEffect
+        }
+        fun notify(id: String, type: ServerEventType, timestamp: Long, detail: String) {
+            notifications.accept(ServerEventTemplates.create(
+                "system-updates:${activePairing.fingerprint}:$id", profile.id,
+                identity?.hostname ?: identity?.name ?: "Nexora server", type, timestamp, detail = detail,
+            ))
+        }
+        val snapshot = systemUpdates.snapshot
+        val checkedAt = snapshot?.checkedAt
+        if (snapshot != null && checkedAt != null && !systemUpdates.checking &&
+            systemUpdates.checkError == null && snapshot.packages.isNotEmpty()) {
+            val packages = snapshot.packages.map { it.name to it.availableVersion }
+            notify("packages:${packages.hashCode()}", ServerEventType.SYSTEM_UPDATES_AVAILABLE, checkedAt.toEpochMilli(),
+                "${packages.size} package updates are available.")
+            if ((snapshot.securityCount ?: 0) > 0) {
+                val security = snapshot.packages.filter { it.security }.map { it.name to it.availableVersion }
+                notify("security:${security.hashCode()}", ServerEventType.SECURITY_UPDATES_AVAILABLE, checkedAt.toEpochMilli(),
+                    "${snapshot.securityCount} packages have available security fixes.")
+            }
+        }
+        if (systemUpdates.jobError != null) return@LaunchedEffect
+        val job = systemUpdates.job ?: return@LaunchedEffect
+        when (job.status) {
+            UpdateJobStatus.Active -> notify("${job.id}:started", ServerEventType.SYSTEM_UPDATE_STARTED,
+                job.startedAt.toEpochMilli(), "A system upgrade is active. Open Updates to view its terminal.")
+            UpdateJobStatus.Completed -> job.finishedAt?.toEpochMilli()?.let { finished ->
+                notify("${job.id}:completed", ServerEventType.SYSTEM_UPDATE_COMPLETED, finished, "The upgrade completed successfully.")
+                if (job.rebootRecommended) notify("${job.id}:restart", ServerEventType.SYSTEM_RESTART_RECOMMENDED,
+                    finished, "The running kernel was replaced. Review restart options in Updates.")
+            }
+            UpdateJobStatus.Failed -> job.finishedAt?.toEpochMilli()?.let { finished ->
+                notify("${job.id}:failed", ServerEventType.SYSTEM_UPDATE_FAILED, finished, "Open Updates to review the recorded result.")
+            }
+            UpdateJobStatus.Interrupted, UpdateJobStatus.Unknown -> Unit
+        }
     }
 
     fun requestPower(command: PowerCommand, verified: PowerStatus) {
@@ -296,6 +348,8 @@ internal fun AuthenticatedApp(
                                     requestPower = ::requestPower,
                                     incomingLink = link.takeUnless { startup },
                                     onLinkHandled = onLinkHandled,
+                                    updatesModel = updatesModel,
+                                    updatePackages = { refresh -> auth.systemUpdates(signedIn.session.id, refresh) },
                                 )
                             }
                         }
@@ -335,6 +389,9 @@ internal fun AuthenticatedApp(
                             cached = pending?.get(4)?.takeIf { it.isNotBlank() },
                             lastReadings = recoverySession?.takeIf { it == auth.cachedSessionId() }
                                 ?.let(dashboard.metrics::cachedReadings).orEmpty(),
+                            updateStale = recoverySession?.takeIf { it == auth.cachedSessionId() }?.let { session ->
+                                paired?.pairing?.let { updatesModel.belongsTo(session, it) }
+                            } == true && systemUpdates.job?.status == UpdateJobStatus.Active,
                             onRetry = ::reconnect,
                             onChangeServer = ::changeServer,
                             onForget = { confirmForget = true },
@@ -386,6 +443,7 @@ internal fun AuthenticatedApp(
 @Composable
 private fun ConnectionRecovery(
     reason: String?, title: String?, cached: String?, lastReadings: List<OfflineReading>,
+    updateStale: Boolean,
     onRetry: () -> Unit, onChangeServer: () -> Unit, onForget: () -> Unit,
 ) {
     Box(Modifier.fillMaxSize()) {
@@ -399,6 +457,8 @@ private fun ConnectionRecovery(
             if (cached != null && lastReadings.isEmpty()) Text("Last readings · Stale\n$cached", color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (reason != null) {
                 Text(reason, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (updateStale) Text("Last known system update state is stale. Reconnect to verify the original job.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                 for (reading in lastReadings) {
                     Text("${reading.label} · ${reading.value} · Stale · ${stampLabel.format(reading.at)}",
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)

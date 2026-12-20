@@ -11,8 +11,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.activity.BackEventCompat
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -48,8 +46,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.ViewModelProvider
-import io.nexora.mock.auth.ApiFailure
 import io.nexora.mock.auth.PairedConnection
 import io.nexora.mock.auth.AuthState
 import io.nexora.mock.auth.AuthResult
@@ -158,7 +154,8 @@ internal fun NexoraApp(
     requestPower: (PowerCommand, PowerStatus) -> Unit,
     incomingLink: NexoraLink?,
     onLinkHandled: (NexoraLink) -> Unit,
-    updatePackages: suspend (Boolean) -> JSONObject = { throw ApiFailure(404, "System Updates is unavailable.") },
+    updatesModel: SystemUpdatesModel,
+    updatePackages: suspend (Boolean) -> JSONObject,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val alerts by notifications.state.collectAsStateWithLifecycle()
@@ -232,8 +229,6 @@ internal fun NexoraApp(
         else -> null
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val activity = LocalActivity.current as ComponentActivity
-    val updatesModel = remember(activity) { ViewModelProvider(activity)[SystemUpdatesModel::class.java] }
     val observedUpdates by updatesModel.state.collectAsStateWithLifecycle()
     val updates = observedUpdates.takeIf { updatesModel.belongsTo(auth.session.id, connection.pairing) }
         ?: SystemUpdatesState()

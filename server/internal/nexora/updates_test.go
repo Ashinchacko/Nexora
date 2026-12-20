@@ -160,9 +160,7 @@ func TestArchUpdateNewsIncludesOnlyRecentOfficialManualNotices(t *testing.T) {
 }
 
 func TestArchUpdateRoutesRequireAuthenticationAndOnlyAllowChecks(t *testing.T) {
-	a := &api{}
-	mux := http.NewServeMux()
-	a.updateRoutes(mux)
+	handler := Handler(nil, nil, "fixture", nil)
 	for _, request := range []struct {
 		method, path string
 		code         int
@@ -173,7 +171,7 @@ func TestArchUpdateRoutesRequireAuthenticationAndOnlyAllowChecks(t *testing.T) {
 		{"POST", "/api/v1/updates/upgrade", http.StatusNotFound},
 	} {
 		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequest(request.method, request.path, nil))
+		handler.ServeHTTP(w, httptest.NewRequest(request.method, request.path, nil))
 		if w.Code != request.code {
 			t.Errorf("%s %s returned %d, want %d", request.method, request.path, w.Code, request.code)
 		}

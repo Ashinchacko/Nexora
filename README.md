@@ -63,6 +63,10 @@ sudo nft list table inet nexora_api
 
 The local installer check verifies the service's listener, trusted health endpoint, and loaded firewall rule. To verify network reachability, run the health request from a permitted NetBird peer and confirm that access to the same address and port from a routed non-NetBird interface fails. If another firewall manager reloads the whole ruleset, verify the Nexora table and reload the Nexora firewall service from the recovery connection. See the [pairing and API contract](docs/backend-api.md).
 
+## Arch System Updates
+
+The installer offers System Updates setup for the paired SSH account. It checks package dependencies and asks before enrolling the account for a persistent systemd user manager. The Android **Updates** screen checks Arch packages over the existing administrator HTTPS connection. After confirmation it opens an interactive SSH upgrade that continues on the server if the phone disconnects. The upgrade result is available from the same Updates screen after reconnecting. [Setup, recovery, and operating limits](docs/system-updates.md)
+
 ## Installer checks
 
 The optional SSH setup enables the native Terminal and Files over NetBird. Use the guides to generate a device key before pairing, authorize the phone on Arch, verify the SSH host fingerprint, and unlock the SFTP browser with your Android screen lock. [SSH setup and key management](docs/ssh-setup.md) · [Native Files setup](docs/file-management.md#native-sftp-on-android)
@@ -73,6 +77,9 @@ bash tests/install-storage-test.sh
 python3 -B -m unittest discover -s tests -p 'test_storage*.py'
 bash tests/storage-images.sh  # requires btrfs-progs, uses only fresh sparse images
 bash -n deploy/install-backend.sh
+bash -n deploy/updates/install.sh
+bash tests/updates/installer-stage.sh
+python3 -B tests/updates/job-state.py
 shellcheck install.sh deploy/install-backend.sh tests/install-test.sh tests/install-tls-test.sh
 bash tests/install-test.sh
 bash tests/install-tls-test.sh

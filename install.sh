@@ -956,6 +956,23 @@ configure_ssh_terminal() {
     fi
 }
 
+configure_system_updates() {
+    local source_dir account=''
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    if [[ -n $pairing_ssh ]]; then
+        account=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
+    else
+        if ! confirm 'Configure System Updates for an existing paired SSH account?'; then
+            return 0
+        fi
+        printf 'Paired Linux username: '
+        IFS= read -r -u 3 account || return 1
+    fi
+    if ! as_root /usr/bin/bash "$source_dir/deploy/updates/install.sh" "$account" <&3; then
+        printf '%s\n' 'System Updates setup was skipped or incomplete. HTTPS and SSH setup continue.' >&2
+    fi
+}
+
 main() {
     local result=0
     case "${1:-}" in
@@ -1005,6 +1022,7 @@ main() {
     show_summary
     configure_storage || return 1
     configure_ssh_terminal || return 1
+    configure_system_updates || return 1
     setup_tls defer-qr || return 1
     deploy_backend || return 1
     return "$result"

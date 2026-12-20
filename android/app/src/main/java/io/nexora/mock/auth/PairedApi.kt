@@ -97,6 +97,7 @@ internal class PairedApi(context: Context) : PairedTransport {
             connection.connectTimeout = 3_000
             val filesRequest = path.startsWith("files/")
             val powerRequest = path.startsWith("power/")
+            val updatesRequest = path == "updates" || path == "updates/check"
             connection.readTimeout = when {
                 path.startsWith("services/") -> 8_000
                 powerRequest || filesRequest || path == "services" -> 5_000
@@ -145,6 +146,7 @@ internal class PairedApi(context: Context) : PairedTransport {
                 val buffer = ByteArray(1024)
                 val maxBytes = when {
                     path == "processes" -> 4 * 1024 * 1024
+                    updatesRequest -> 2 * 1024 * 1024
                     path.startsWith("metrics/") || path.startsWith("storage/") || filesRequest || path == "services" -> 512 * 1024
                     else -> 8192
                 }

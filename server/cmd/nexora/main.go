@@ -81,6 +81,7 @@ func run() error {
 		}
 		defer listener.Close()
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		nexora.StartUpdateChecks(ctx)
 		sampled := make(chan struct{})
 		go func() {
 			defer close(sampled)

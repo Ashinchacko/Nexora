@@ -58,6 +58,7 @@ func (a *api) routes() http.Handler {
 	a.powerRoutes(mux)
 	a.serviceRoutes(mux)
 	a.processRoutes(mux)
+	a.updateRoutes(mux)
 	serveFiles := a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
 		if a.files == nil {
 			apiError(w, http.StatusServiceUnavailable, "location_unavailable")
