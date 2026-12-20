@@ -186,7 +186,7 @@ def unit(identifier):
 
 def reserved_job_plans(jobs):
     deleted = {job.get("uuid") for job in jobs
-               if job.get("operation") == "delete" and job["status"] == "succeeded"}
+               if job.get("operation") in ("delete", "remove") and job["status"] == "succeeded"}
     for job in jobs:
         if job.get("operation") not in {None, "create"}:
             continue
@@ -197,7 +197,7 @@ def reserved_job_plans(jobs):
 
 def unfinished_decommission_members(jobs):
     return {hardware_id(member["stable_id"], member["path"])
-            for job in jobs if job.get("operation") == "delete"
+            for job in jobs if job.get("operation") in ("delete", "remove")
             and job["status"] != "succeeded" and job.get("change_started")
             for member in job["review"]["members"]}
 
@@ -257,7 +257,7 @@ def publish(*, scan=False):
             drive["reasons"] = [*drive["reasons"][:15], "An unfinished RAID deletion requires administrator review."]
         if drive["id"] in uncertain_wipes:
             drive["reasons"] = [*drive["reasons"][:15], "An unfinished drive wipe requires administrator review."]
-    data.update(version=1, account=account().pw_name, auth_background=True, wipe_drive=True,
+    data.update(version=1, account=account().pw_name, auth_background=True, wipe_drive=True, remove_standalone=True,
                 unavailable_names=sorted(unavailable_names, key=lambda value: (value.casefold(), value))[:256],
                 jobs=[{key: job[key] for key in visible if key in job} for job in jobs[:24]])
     atomic(RUNTIME / "status.json", data, group=group, mode=0o640)
@@ -426,7 +426,7 @@ def submit(payload, *, background=False):
     require(sys.stdin.isatty() != background and os.environ.get("SUDO_USER") == user.pw_name
             and os.environ.get("SUDO_UID") == str(user.pw_uid), "Authorize with interactive sudo as the enrolled account.")
     request = decode_request(payload)
-    if isinstance(request, dict) and "delete" in request:
+    if isinstance(request, dict) and ("delete" in request or "remove" in request):
         submit_delete(request, user.pw_name, background=background)
         return
     if isinstance(request, dict) and "scrub" in request:
@@ -541,9 +541,11 @@ def work_wipe(job, progress, save):
 
 
 def validate_delete_request(request, *, background=False):
-    fields = {"id", "delete", "review", "reviewed_at"}
-    require(request.keys() == (fields | {"confirm"} if background else fields), "Invalid RAID deletion request.")
-    identifier, fsid, token = request["id"], request["delete"], request["review"]
+    action = "remove" if "remove" in request else "delete"
+    fields = {"id", action, "review", "reviewed_at"}
+    require((action == "delete" or background) and request.keys() == (fields | {"confirm"} if background else fields),
+            "Invalid storage removal request.")
+    identifier, fsid, token = request["id"], request[action], request["review"]
     require(isinstance(identifier, str) and ID.fullmatch(identifier)
             and isinstance(fsid, str) and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", fsid)
             and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{64}", token),
@@ -557,9 +559,12 @@ def submit_delete(request, username, *, background=False):
 
     identifier, fsid, token = validate_delete_request(request, background=background)
     require(not state_path(identifier).exists(), "This operation was already submitted. Read its original status.")
+    operation = "remove" if "remove" in request else "delete"
     review = inspect_array(fsid)
+    require((operation == "remove") == (review["profile"] == "single"),
+            "This operation does not match the reviewed Btrfs profile.")
     require(review.get("review_id") == token and not review.get("blockers"),
-            "The RAID or its dependencies changed. Return to Storage for a fresh review.")
+            "The storage volume or its dependencies changed. Return to Storage for a fresh review.")
     if background:
         require(request["confirm"] == review["name"], "Type the exact reviewed array name to confirm deletion.")
     else:
@@ -578,19 +583,22 @@ def submit_delete(request, username, *, background=False):
         require(not state_path(identifier).exists(), "This operation was already submitted. Read its original status.")
         for existing in map(observed_status, existing_jobs()):
             require(existing["status"] not in ACTIVE, "Wait for the active storage operation to finish.")
-            require(not (existing.get("operation") == "delete" and existing.get("uuid") == fsid
-                         and existing.get("change_started")),
-                    "An earlier deletion already changed this array. Review its record before continuing.")
+            prior_operation = existing.get("operation")
+            prior_change_pending = prior_operation == "delete" or (
+                prior_operation == "remove" and existing["status"] != "succeeded")
+            require(not (prior_change_pending and existing.get("uuid") == fsid and existing.get("change_started")),
+                    "An earlier operation changed this storage. Review its record before continuing.")
         reviewed = inspect_array(fsid)
-        require(reviewed.get("review_id") == token and reviewed["name"] == review["name"] and not reviewed.get("blockers"),
-                "The RAID or its dependencies changed before admission.")
-        record = {"id": identifier, "operation": "delete", "uuid": fsid, "fsid": fsid, "account": username,
+        require(reviewed.get("review_id") == token and reviewed["profile"] == review["profile"]
+                and reviewed["name"] == review["name"] and not reviewed.get("blockers"),
+                "The storage volume or its dependencies changed before admission.")
+        record = {"id": identifier, "operation": operation, "uuid": fsid, "fsid": fsid, "account": username,
                   "name": reviewed["name"], "target": reviewed["mount"], "profile": reviewed["profile"],
                   "review": reviewed, "status": "queued", "stage": "validation", "completed": [], "released": [],
                   "boot": boot_id(), "created": stamp(), "updated": stamp(), "change_started": False, "erase_started": False}
         require(len(json.dumps(record, ensure_ascii=True)) < 26_000, "The RAID review exceeds the durable job limit.")
         queue_job(record)
-    announce_job(identifier, background, "RAID deletion job")
+    announce_job(identifier, background, "Storage removal job" if operation == "remove" else "RAID deletion job")
 
 
 def work_delete(job, progress, save):
@@ -717,7 +725,7 @@ def work(identifier):
             save()
 
         save()
-        if job.get("operation") == "delete":
+        if job.get("operation") in ("delete", "remove"):
             return work_delete(job, progress, save)
         if job.get("operation") == "scrub":
             return work_scrub(job, progress, save)

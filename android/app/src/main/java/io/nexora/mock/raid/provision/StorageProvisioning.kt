@@ -41,6 +41,7 @@ internal data class ProvisionJob(
     val operation: String? = null, val released: List<String> = emptyList(),
 ) {
     val isDeletion get() = operation == "delete"
+    val isStorageRemoval get() = operation == "remove"
     val isWipe get() = operation == "wipe"
     val isScrub get() = operation == "scrub"
 }
@@ -53,8 +54,9 @@ internal data class RaidDeletionReview(
     val dependencies: List<String>, val blockers: List<String>, val reviewId: String,
     val subvolumeCount: Long? = null,
 ) {
+    val standalone get() = profile == "single"
     val ready get() = revisionPattern.matches(reviewId) && blockers.isEmpty() && mount in mounts &&
-        profile != "single" && validProvisionDriveCount(profile, members.size) &&
+        validProvisionDriveCount(profile, members.size) &&
         members.all { it.serial.isNotBlank() } && totalBytes != null && totalBytes > 0 &&
         usedBytes != null && usedBytes <= totalBytes && snapshotCount != null
 
@@ -63,7 +65,8 @@ internal data class RaidDeletionReview(
 
     fun encode(id: String, serverAt: Long): String {
         require(ready) { "A verified, unblocked deletion review is required." }
-        val body = JSONObject().put("id", id).put("delete", uuid).put("review", reviewId)
+        val action = if (standalone) "remove" else "delete"
+        val body = JSONObject().put("id", id).put(action, uuid).put("review", reviewId)
             .put("reviewed_at", serverAt).put("confirm", name).toString()
         return Base64.getUrlEncoder().withoutPadding().encodeToString(body.toByteArray(Charsets.UTF_8))
     }
@@ -108,6 +111,7 @@ internal data class ProvisionState(
     val drives: List<ProvisionDrive> = emptyList(), val jobs: List<ProvisionJob> = emptyList(),
     val fresh: Boolean = false, val loading: Boolean = false, val error: String? = null,
     val loaded: Boolean = false, val authBackground: Boolean = false, val wipeDrive: Boolean = false,
+    val removeStandalone: Boolean = false,
     val account: String? = null, val serverAt: Long = 0L,
     val arrays: List<ProvisionArrayHealth> = emptyList(),
     val deletionReviews: List<RaidDeletionReview> = emptyList(),
@@ -193,6 +197,7 @@ internal fun decodeProvisionReport(body: JSONObject, username: String): Provisio
         loaded = true, error = error, account = username, serverAt = body.getLong("at"),
         authBackground = body.opt("auth_background") == true,
         wipeDrive = body.opt("wipe_drive") == true,
+        removeStandalone = body.opt("remove_standalone") == true,
         unavailableNames = body.optJSONArray("unavailable_names")?.takeIf { it.length() <= 512 }?.let { values ->
             List(values.length()) { values.optString(it) }.filter(storageNamePattern::matches).toSet()
         }.orEmpty(),
@@ -245,7 +250,8 @@ internal class StorageProvisioning(
 
     fun submitDeletion(review: RaidDeletionReview, nameEntry: String, acknowledged: Boolean): Boolean {
         val current = state.value
-        if (!ready(current) || !review.confirmed(nameEntry, acknowledged) ||
+        if (!ready(current) || (review.standalone && !current.removeStandalone) ||
+            !review.confirmed(nameEntry, acknowledged) ||
             current.deletionReviews.singleOrNull { it.uuid == review.uuid } != review) return false
         val id = newId()
         return authorize(Receipt(id, current.serverAt), review.encode(id, current.serverAt))

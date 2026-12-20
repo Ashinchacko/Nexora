@@ -47,7 +47,9 @@ import io.nexora.mock.R
     }
 }
 
-@Composable private fun StorageMenu(device: StorageDevice, delete: (() -> Unit)? = null, details: () -> Unit) {
+@Composable private fun StorageMenu(
+    device: StorageDevice, delete: (() -> Unit)? = null, remove: (() -> Unit)? = null, details: () -> Unit,
+) {
     var opened by remember(device.id) { mutableStateOf(false) }
     Box {
         MotionIconButton(onClick = { opened = true }) {
@@ -55,6 +57,11 @@ import io.nexora.mock.R
         }
         DropdownMenu(opened, { opened = false }, Modifier.heightIn(max = 420.dp)) {
             DropdownMenuItem(text = { Text("Details") }, onClick = { opened = false; details() })
+            if (remove != null) {
+                HorizontalDivider()
+                DropdownMenuItem(text = { Text("Remove standalone storage") },
+                    onClick = { opened = false; remove() })
+            }
             if (delete != null) {
                 HorizontalDivider()
                 DropdownMenuItem(
@@ -138,6 +145,7 @@ import io.nexora.mock.R
     var wipingDrive by rememberSaveable { mutableStateOf<String?>(null) }
     var inspectingJob by rememberSaveable { mutableStateOf<String?>(null) }
     var deletingArray by rememberSaveable { mutableStateOf<String?>(null) }
+    var removingStandalone by rememberSaveable { mutableStateOf<String?>(null) }
     val selected = storage.devices.find { it.id == selectedId }
     val array = selected?.raid
     val account = provisionAccount
@@ -154,13 +162,35 @@ import io.nexora.mock.R
     }
     val eligible = provision.drives.filter { it.eligible }
     val driveSelection = wizard
-    deletingArray?.let { uuid ->
-        val review = provision.deletionReviews.singleOrNull { it.uuid == uuid }
-        RaidDeletionDialog(review, canProvision, provision.loading, provision.error,
-            onRefresh = refreshProvision, onDismiss = { deletingArray = null },
+    (removingStandalone ?: deletingArray)?.let { uuid ->
+        val standalone = removingStandalone != null
+        val review = provision.deletionReviews.singleOrNull {
+            it.uuid == uuid && (it.standalone == standalone || it.profile.isBlank())
+        }
+        fun closeReview() {
+            removingStandalone = null
+            deletingArray = null
+        }
+        RaidDeletionDialog(review, canProvision, provision.loading, provision.error, standalone,
+            onRefresh = refreshProvision, onDismiss = ::closeReview,
             onAuthorize = { reviewed, name, confirmed ->
-                if (requestDeletion(reviewed, name, confirmed)) deletingArray = null
+                if (requestDeletion(reviewed, name, confirmed)) closeReview()
             })
+    }
+    fun removeAction(device: StorageDevice): (() -> Unit)? {
+        if (!provision.removeStandalone) return null
+        val mounts = device.filesystems.filter { fs ->
+            val profiles = fs.profile.split(", ").filterNot { it.startsWith("system ") }.toSet()
+            fs.type == "btrfs" && (profiles == setOf("data single", "metadata dup")
+                || profiles == setOf("data single", "metadata single"))
+        }.flatMap { it.mounts }
+        val review = provision.deletionReviews.singleOrNull {
+            it.mount in mounts && (it.standalone || it.profile.isBlank())
+        } ?: return null
+        return {
+            removingStandalone = review.uuid
+            refreshProvision()
+        }
     }
     val jobDetails = provision.jobs.firstOrNull { it.id == inspectingJob }
     if (jobDetails != null) {
@@ -170,6 +200,7 @@ import io.nexora.mock.R
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(when {
                         jobDetails.isDeletion -> "RAID deletion"
+                        jobDetails.isStorageRemoval -> "Standalone storage removal"
                         jobDetails.isScrub -> "RAID scrub request"
                         jobDetails.isWipe -> "Drive wipe"
                         else -> "Storage provisioning"
@@ -220,7 +251,7 @@ import io.nexora.mock.R
             )
             selected != null -> DriveDetail(
                 storage, selected, onPerformance, provision.matchingDrive(selected),
-                if (canProvision) ({ drive -> wizard = drive.id }) else null, onWipe,
+                if (canProvision) ({ drive -> wizard = drive.id }) else null, onWipe, removeAction(selected),
             )
             selectedId != null -> Text("Storage item unavailable", Modifier.padding(16.dp))
             else -> {
@@ -249,7 +280,8 @@ import io.nexora.mock.R
                         }
                         if (tab == 0) {
                             items(drives, key = { "drive-${it.id}" }) { d ->
-                                DriveCard(d, { onInspect(d.id) }, Modifier.animateItem(placementSpec = NexoraMotion.placement))
+                                DriveCard(d, { onInspect(d.id) },
+                                    Modifier.animateItem(placementSpec = NexoraMotion.placement), removeAction(d))
                                 provision.matchingDrive(d)?.let { drive ->
                                     ProvisionDriveAction(drive, if (canProvision) ({ wizard = drive.id }) else null,
                                         onWipe?.let { callback -> { callback(drive) } })
@@ -309,7 +341,9 @@ import io.nexora.mock.R
     }
 }
 
-@Composable private fun DriveCard(device: StorageDevice, click: (() -> Unit)? = null, modifier: Modifier = Modifier) =
+@Composable private fun DriveCard(
+    device: StorageDevice, click: (() -> Unit)? = null, modifier: Modifier = Modifier, remove: (() -> Unit)? = null,
+) =
     StorageCard(click, modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             StorageIcon()
@@ -318,7 +352,7 @@ import io.nexora.mock.R
                 Text(device.displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 MetricLabel("${device.identifier} · ${formatBytes(device.capacityBytes)}")
             }
-            if (click != null) StorageMenu(device, details = click)
+            if (click != null) StorageMenu(device, remove = remove, details = click)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             Badge(device.kind.storageLabel())
@@ -333,6 +367,7 @@ import io.nexora.mock.R
     storage: StorageUiState, d: StorageDevice, onPerformance: (String?) -> Unit,
     provisioningDrive: ProvisionDrive?, onInitialize: ((ProvisionDrive) -> Unit)?,
     onWipe: ((ProvisionDrive) -> Unit)?,
+    onRemoveStorage: (() -> Unit)?,
 ) {
     val owners = storage.devices.filter { owner ->
         d.id in owner.childIds || owner.raid?.members.orEmpty().any { it.deviceId == d.id }
@@ -340,6 +375,9 @@ import io.nexora.mock.R
     ObservePerformance(d.id.takeUnless { d.isBtrfsPool }, onPerformance)
     LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
         item { DriveCard(d) }
+        if (onRemoveStorage != null) item {
+            MotionTextButton(onClick = onRemoveStorage) { Text("Remove standalone storage") }
+        }
         if (provisioningDrive != null) item {
             StorageCard {
                 ProvisionDriveSummary(provisioningDrive, d)

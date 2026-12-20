@@ -84,12 +84,15 @@ def _parse_members(raw, fsid):
 def _parse_usage(raw):
     allocated = re.findall(r"^\s*(Data|Metadata),\s*([^:]+):", raw, re.M | re.I)
     profiles = {(kind.lower(), level.strip().lower()) for kind, level in allocated}
-    profile = next((p for p in PROFILE if profiles == {("data", p), ("metadata", p)}), None)
+    if any(profiles == {("data", "single"), ("metadata", meta)} for meta in ("dup", "single")):
+        profile = "single"
+    else:
+        profile = next((p for p in PROFILE if profiles == {("data", p), ("metadata", p)}), None)
     missing = re.findall(r"^\s*Device missing:\s*(\d+)\s*$", raw, re.M)
     total = re.findall(r"^\s*Device size:\s*(\d+)\s*$", raw, re.M)
     used = re.findall(r"^\s*Used:\s*(\d+)\s*$", raw, re.M)
     _require(profile is not None and len(allocated) == 2,
-             "Deletion requires matching Btrfs RAID 0, RAID 1, or RAID 10 data and metadata profiles.")
+             "Removal requires standalone Btrfs or matching Btrfs RAID 0, RAID 1, or RAID 10 profiles.")
     _require(missing == ["0"] and len(total) == 1 and len(used) == 1
              and 0 <= int(used[0]) <= int(total[0]), "Btrfs capacity or missing members could not be verified.")
     return profile, int(total[0]), int(used[0])
@@ -483,8 +486,8 @@ def inspect_array(fsid):
     with _anchored(fsid, Path(mount)) as (fd, anchor):
         label, paths = _parse_members(_capture("btrfs", "filesystem", "show", "--raw", anchor, descriptor=fd), fsid)
         profile, _, _ = _parse_usage(_capture("btrfs", "filesystem", "usage", "--raw", anchor, descriptor=fd))
-        _require(len(paths) >= PROFILE[profile],
-                 "Installed members do not match the selected RAID profile.")
+        valid_members = len(paths) == 1 if profile == "single" else len(paths) >= PROFILE[profile]
+        _require(valid_members, "Installed members do not match the Btrfs profile.")
         known = {disk.path: disk for disk in discover(reserved_label=None)}
         _require(set(paths) <= set(known), "An array member is unavailable in the protected disk inventory.")
         members = [_member(known[path], fsid, mounts) for path in paths]
@@ -512,6 +515,9 @@ def inspect_array(fsid):
     deps, blockers, jobs = _backup_inventory(fsid, mounts)
     configs, config_blockers = _snapshot_inventory(mounts, {r["dev_t"] for r in records})
     blockers.extend(config_blockers)
+    if profile == "single":
+        blockers.extend(f"Resolve backup job {job['id']} before removal." for job in jobs)
+        blockers.extend(f"Resolve Snapper configuration {name} before removal." for name in configs)
     deps.extend(f"Snapper configuration {name}" for name in configs)
     deps.extend(in_use := _consumer_inventory(proof, allow_propagated=True))
     blockers.extend(in_use)

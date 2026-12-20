@@ -145,6 +145,29 @@ class ProvisionPlanTests(unittest.TestCase):
         self.assertEqual(queue.call_args.args[0]["review"], review)
         self.assertEqual(json.loads(response.getvalue()), {"id": request["id"], "status": "queued"})
 
+    def test_standalone_review_requires_remove_operation_and_rejects_dependencies(self):
+        fsid = "12345678-1234-1234-1234-123456789abc"
+        request = {"id": "a" * 32, "remove": fsid, "review": "b" * 64,
+                   "reviewed_at": engine.stamp(), "confirm": "Media"}
+        review = {"name": "Media", "review_id": request["review"], "profile": "single", "mount": "/Storage/Media"}
+        with (patch("decommission_inventory.inspect_array", return_value=review) as inspect,
+              patch.object(engine, "state_path", return_value=Mock(**{"exists.return_value": False})),
+              patch.object(engine, "acquire", return_value=contextlib.nullcontext()),
+              patch.object(engine, "existing_jobs", return_value=[]),
+              patch.object(engine, "boot_id", return_value="current"), patch.object(engine, "queue_job") as queue,
+              contextlib.redirect_stdout(io.StringIO())):
+            delete = {key: value for key, value in request.items() if key != "remove"}
+            with self.assertRaisesRegex(StorageError, "profile"):
+                engine.submit_delete({**delete, "delete": fsid}, "owner", background=True)
+            inspect.return_value = {**review, "blockers": ["A backup is still using the volume."]}
+            with self.assertRaisesRegex(StorageError, "dependencies changed"):
+                engine.submit_delete(request, "owner", background=True)
+            queue.assert_not_called()
+            inspect.return_value = review
+            engine.submit_delete(request, "owner", background=True)
+        self.assertEqual(queue.call_args.args[0]["operation"], "remove")
+        self.assertEqual(queue.call_args.args[0]["review"], review)
+
     def test_protected_and_changed_devices_are_rejected(self):
         current = drive()
         for disk in (replace(current, mounts=("/boot",)), replace(current, reasons=("active swap",)),

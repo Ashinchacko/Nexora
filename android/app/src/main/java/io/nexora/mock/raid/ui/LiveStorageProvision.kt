@@ -113,17 +113,17 @@ private fun stageLabel(stage: String) = when (stage) {
 }
 
 private fun deletionStageLabel(stage: String) = when (stage) {
-    "validation" -> "Validating the reviewed array"
+    "validation" -> "Validating the reviewed storage"
     "queue" -> "Registering server job"
     "schedules" -> "Disabling associated schedules"
     "fstab_backup" -> "Backing up the mount configuration"
-    "unmount" -> "Unmounting the array"
+    "unmount" -> "Unmounting storage"
     "fstab" -> "Removing the persistent mount"
     "snapper" -> "Retiring local snapshot configuration"
     "signatures" -> "Removing filesystem signatures"
     "refresh" -> "Refreshing device inventory"
     "verification" -> "Verifying released drives"
-    "complete" -> "RAID deletion finished"
+    "complete" -> "Storage operation finished"
     else -> stage.replace('_', ' ').replaceFirstChar { it.uppercase() }
 }
 
@@ -143,8 +143,12 @@ internal fun ProvisionJobCard(
     StorageCard(onClick = onOpen) {
         SectionTitle(job.name)
         Field("Status", status)
-        if (job.isDeletion || job.isWipe) {
-            Field("Operation", if (job.isWipe) "Wipe drive" else "Delete RAID array")
+        if (job.isDeletion || job.isStorageRemoval || job.isWipe) {
+            Field("Operation", when {
+                job.isWipe -> "Wipe drive"
+                job.isStorageRemoval -> "Remove standalone storage"
+                else -> "Delete RAID array"
+            })
             Field("Stage", deletionStageLabel(job.stage))
             Field("Released drives", job.released.joinToString("\n").ifBlank { "None confirmed" })
         } else if (job.isScrub) {
@@ -158,12 +162,14 @@ internal fun ProvisionJobCard(
         if (details) {
             job.dataPath?.let { Field("File access path", it) }
             val completed = when {
-                job.isDeletion -> job.completed.map(::deletionStageLabel).distinct()
+                job.isDeletion || job.isStorageRemoval || job.isWipe ->
+                    job.completed.map(::deletionStageLabel).distinct()
                 job.isScrub -> emptyList()
                 else -> job.completed.mapNotNull(::stageLabel).distinct()
             }
             if (completed.isNotEmpty()) Field("Completed stages", completed.joinToString("\n"))
-            if (job.isDeletion && job.status in setOf("partial", "failed", "interrupted")) {
+            if ((job.isDeletion || job.isStorageRemoval || job.isWipe) &&
+                job.status in setOf("partial", "failed", "interrupted")) {
                 Text("Review the server job before attempting recovery. Reconnecting only checks the recorded result.",
                     color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             } else if (job.formatStarted && job.status in setOf("partial", "failed", "interrupted")) {

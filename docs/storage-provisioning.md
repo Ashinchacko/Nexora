@@ -20,6 +20,12 @@ After acceptance, the systemd worker owns the operation separately from the SSH 
 
 Mounted Btrfs arrays with matching RAID profiles under `/Storage` display the last scrub status, progress, result and reported device error counters. Start and cancel are separately authorized through SSH and sudo. A start runs independently of the phone and uses Btrfs scrub with repair disabled. The filesystem must remain mounted while scrubbing. [Btrfs scrub behavior](https://btrfs.readthedocs.io/en/latest/btrfs-scrub.html)
 
+## Remove standalone storage
+
+Open **System → Storage → Physical Drives** and choose **Remove standalone storage** from the drive menu or details. Review the mount, drive identity, and dependencies. Type the exact storage name and authorize with sudo. The persistent job backs up fstab, unmounts the reviewed storage normally, and removes only its matching UUID-based startup mount entries.
+
+This works for supported whole-drive standalone Btrfs volumes mounted directly under `/Storage`. Active consumers, backup and Snapper configurations, and custom or ambiguous mounts must be resolved before admission. The operation preserves the filesystem, its files and snapshots, and the mount directory. After verification, the drive can be reused through the separate **Wipe drive** action.
+
 ## Wipe an unused physical drive
 
 Under **Physical Drives**, choose **Wipe drive** for an eligible drive with existing signatures. Review the device path, serial number, and detected signatures. Type the exact device path and authorize using the existing sudo dialog. The persistent job clears filesystem signatures on the reviewed partitions before clearing the whole-drive signatures and partition table. Wipe completes without creating a replacement filesystem or mount.

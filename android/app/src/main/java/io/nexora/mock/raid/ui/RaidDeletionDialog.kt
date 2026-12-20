@@ -32,7 +32,7 @@ import io.nexora.mock.raid.provision.RaidDeletionReview
 @Composable
 internal fun RaidDeletionDialog(
     review: RaidDeletionReview?, canAuthorize: Boolean, loading: Boolean, error: String?,
-    onRefresh: () -> Unit, onDismiss: () -> Unit,
+    standalone: Boolean, onRefresh: () -> Unit, onDismiss: () -> Unit,
     onAuthorize: (RaidDeletionReview, String, Boolean) -> Unit,
 ) {
     var name by remember(review?.reviewId) { mutableStateOf("") }
@@ -41,19 +41,20 @@ internal fun RaidDeletionDialog(
     val errorColor = MaterialTheme.colorScheme.error
     NexoraDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Delete RAID array") },
+        title = { Text(if (standalone) "Remove standalone storage" else "Delete RAID array") },
         text = {
             Column(
                 Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (review == null) {
-                    Text(error ?: if (loading) "Checking the RAID array…" else
-                        "The server has no verified deletion review for this array.")
+                    Text(error ?: if (loading) "Checking the storage volume…" else
+                        "The server has no verified removal review for this volume.")
                     MotionTextButton(onClick = onRefresh, enabled = !loading) { Text("Refresh review") }
                 } else {
-                    Field("Array name", review.name)
-                    Field("RAID profile", when (review.profile.lowercase()) {
+                    Field(if (standalone) "Storage name" else "Array name", review.name)
+                    Field(if (standalone) "Filesystem profile" else "RAID profile", when (review.profile.lowercase()) {
+                        "single" -> "Standalone Btrfs"
                         "raid0" -> "Btrfs RAID 0"
                         "raid1" -> "Btrfs RAID 1"
                         "raid10" -> "Btrfs RAID 10"
@@ -72,10 +73,14 @@ internal fun RaidDeletionDialog(
                     }
                     Field("Applications and backups", review.dependencies.joinToString("\n").ifBlank { "None reported" })
                     if (review.blockers.isNotEmpty()) {
-                        Text("Resolve before deletion", color = errorColor, style = MaterialTheme.typography.titleSmall)
+                        Text(if (standalone) "Resolve before removal" else "Resolve before deletion",
+                            color = errorColor, style = MaterialTheme.typography.titleSmall)
                         review.blockers.forEach { Text(it, color = errorColor) }
                     }
-                    if (review.ready) {
+                    if (review.ready && standalone) {
+                        Text("This unmounts the volume and removes its startup mount entry. Files and snapshots stay on the drive.")
+                        Text("Use Wipe drive separately if you want to clear the filesystem signatures.")
+                    } else if (review.ready) {
                         Text("Deleting this array destroys normal access to its files, subvolumes, and local snapshots.",
                             color = errorColor, style = MaterialTheme.typography.titleSmall)
                         Text("The worker removes filesystem signatures. Secure physical erasure is a separate operation.")
@@ -84,7 +89,7 @@ internal fun RaidDeletionDialog(
                         OutlinedTextField(
                             value = name, onValueChange = { if (it.length <= review.name.length) name = it },
                             modifier = Modifier.fillMaxWidth(), singleLine = true,
-                            label = { Text("Type the exact array name") },
+                            label = { Text(if (standalone) "Type the exact storage name" else "Type the exact array name") },
                         )
                         Row(
                             Modifier.fillMaxWidth().toggleable(confirmed, role = Role.Checkbox) { confirmed = it }
@@ -93,7 +98,8 @@ internal fun RaidDeletionDialog(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Checkbox(confirmed, onCheckedChange = null)
-                            Text("I confirm deletion of this RAID array.")
+                            Text(if (standalone) "I confirm removal of this storage mount."
+                                else "I confirm deletion of this RAID array.")
                         }
                     } else if (review.ready) {
                         Text(error ?: if (loading) "Updating the review…" else

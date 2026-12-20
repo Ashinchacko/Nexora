@@ -122,6 +122,42 @@ class WorkerExecutionTests(unittest.TestCase):
         self.assertEqual([entry.args[0]["path"] for entry in mocked["remove_member_signature"].call_args_list], paths)
         mocked["final_verification"].assert_called_once_with(reviewed)
 
+    def test_standalone_removal_retires_the_mount_and_preserves_disk_and_policy(self):
+        reviewed = review(profile="single", members=[{"path": "/dev/test-drive"}])
+        job = {**job_for(reviewed), "operation": "remove"}
+        stages = []
+        with mock_workflow(reviewed) as mocked:
+            decommission.run_job(job, stages.append, Mock())
+        self.assertEqual([entry.args for entry in mocked["run"].call_args_list],
+                         [("umount", "--", TARGET), ("systemctl", "daemon-reload")])
+        mocked["replace_config"].assert_called_once_with(decommission.FSTAB, b"before", b"after", kind="fstab")
+        mocked["retire_schedules"].assert_not_called()
+        mocked["retire_snapper"].assert_not_called()
+        mocked["remove_member_signature"].assert_not_called()
+        mocked["final_verification"].assert_called_once_with(reviewed, preserve_signatures=True)
+        self.assertEqual(stages, ["fstab_backup", "unmount", "fstab", "verification", "complete"])
+        self.assertEqual(job["released"], ["/dev/test-drive"])
+        self.assertTrue(job["change_started"])
+        self.assertFalse(job.get("erase_started", False))
+
+    def test_busy_standalone_unmount_can_be_reviewed_again_when_identity_is_unchanged(self):
+        reviewed = review(profile="single", members=[{"path": "/dev/test-drive"}])
+        job = {**job_for(reviewed), "operation": "remove"}
+        with mock_workflow(reviewed) as mocked:
+            mocked["run"].side_effect = StorageError("target is busy")
+            with self.assertRaisesRegex(StorageError, "target is busy"):
+                decommission.run_job(job, Mock(), Mock())
+        self.assertFalse(job["change_started"])
+        mocked["replace_config"].assert_not_called()
+        mocked["remove_member_signature"].assert_not_called()
+
+    def test_standalone_review_cannot_run_as_signature_erasing_raid_deletion(self):
+        reviewed = review(profile="single", members=[{"path": "/dev/test-drive"}])
+        with mock_workflow(reviewed) as mocked, self.assertRaisesRegex(StorageError, "profile"):
+            decommission.run_job(job_for(reviewed), Mock(), Mock())
+        mocked["run"].assert_not_called()
+        mocked["remove_member_signature"].assert_not_called()
+
     def test_busy_unmount_prevents_config_changes_and_signature_removal(self):
         reviewed = review()
         job = job_for(reviewed)

@@ -264,11 +264,13 @@ def remove_member_signature(member, uuid):
         os.close(fd)
 
 
-def final_verification(review):
-    verify_unmounted_members(review, remaining=[])
+def final_verification(review, *, preserve_signatures=False):
+    verify_unmounted_members(review, remaining=review["members"] if preserve_signatures else [])
     current, _ = read_config(FSTAB, 1 << 20)
     text = current.decode(errors="surrogateescape")
-    require(remove_fstab(text, review) == text, "A persistent mount entry for the array remains.")
+    require(remove_fstab(text, review) == text, "A persistent entry for the storage mount remains.")
+    if preserve_signatures:
+        return
     for member in review["members"]:
         fd = os.open(member["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
@@ -282,6 +284,9 @@ def run_job(job, progress, save):
     from engine import STATE, acquire, safe_directory
 
     review = job["review"]
+    standalone = job.get("operation") == "remove"
+    require(standalone == (review["profile"] == "single"),
+            "The operation does not match the reviewed Btrfs profile.")
     require(not job.get("released") and not job.get("change_started") and not job.get("erase_started"),
             "A deletion must never resume after changes have started.")
     artifacts = STATE / f"{job['id']}.decommission"
@@ -296,18 +301,30 @@ def run_job(job, progress, save):
 
         progress("fstab_backup")
         before, revised = prepare_fstab(review, artifacts)
-        progress("schedules")
-        job["change_started"] = True
-        save()
-        retire_schedules(review)
+        if not standalone:
+            progress("schedules")
+            job["change_started"] = True
+            save()
+            retire_schedules(review)
         current = inspect_array(review["uuid"])
-        require(same_authorization(review, current, allow_schedule_changes=True),
-                "Array identity or dependencies changed before unmount.")
+        require(same_authorization(review, current, allow_schedule_changes=not standalone),
+                "Storage identity or dependencies changed before unmount.")
         refuse_changed_mounts(review)
+        if standalone:
+            job["change_started"] = True
         progress("unmount")
         for record in sorted(review["mount_records"], key=lambda mount: mount["target"].count("/"), reverse=True):
             require(current_mount_id(record["target"]) == str(record["id"]), "A reviewed mount changed before unmount.")
-            run("umount", "--", record["target"])
+            try:
+                run("umount", "--", record["target"])
+            except StorageError:
+                if standalone and not job.get("unmounted"):
+                    try:
+                        if current_mount_id(record["target"]) == str(record["id"]):
+                            job["change_started"] = False
+                    except (StorageError, OSError):
+                        pass  # The mount outcome is uncertain. Keep the recovery checkpoint.
+                raise
             job.setdefault("unmounted", []).append(record["target"])
             save()
 
@@ -316,6 +333,12 @@ def run_job(job, progress, save):
         if before != revised:
             replace_config(FSTAB, before, revised, kind="fstab")
         run("systemctl", "daemon-reload")
+        if standalone:
+            progress("verification")
+            final_verification(review, preserve_signatures=True)
+            job["released"] = [member["path"] for member in review["members"]]
+            progress("complete")
+            return
         progress("snapper")
         retire_snapper(review, artifacts)
 

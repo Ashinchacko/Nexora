@@ -90,6 +90,9 @@ class DecommissionInventoryTests(unittest.TestCase):
         self.assertEqual(report[0], "raid10")
         report = evidence._parse_usage(USAGE.replace("RAID1", "RAID0"))
         self.assertEqual(report[0], "raid0")
+        for metadata in ("DUP", "single"):
+            standalone = USAGE.replace("Data,RAID1", "Data,single").replace("Metadata,RAID1", f"Metadata,{metadata}")
+            self.assertEqual(evidence._parse_usage(standalone)[0], "single")
         for usage in (
             USAGE.replace("Metadata,RAID1", "Metadata,DUP"),
             USAGE.replace("Data,RAID1", "Data,RAID0"),

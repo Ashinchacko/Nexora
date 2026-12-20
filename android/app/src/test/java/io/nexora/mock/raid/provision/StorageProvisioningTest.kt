@@ -49,6 +49,12 @@ class StorageProvisioningTest {
         assertFalse(review.copy(snapshotCount = null).confirmed("Media", true))
         assertTrue(review.copy(profile = "raid0", members = review.members.take(1)).confirmed("Media", true))
         assertFalse(review.copy(members = review.members.take(1)).confirmed("Media", true))
+        val standalone = review.copy(profile = "single", members = review.members.take(1))
+        assertTrue(standalone.confirmed("Media", true))
+        val removal = JSONObject(String(Base64.getUrlDecoder().decode(standalone.encode(id, state.serverAt)),
+            Charsets.UTF_8))
+        assertEquals(uuid, removal.getString("remove"))
+        assertFalse(removal.has("delete"))
         val encoded = review.encode(id, state.serverAt)
         val request = JSONObject(Base64.getUrlDecoder().decode(encoded).toString(Charsets.UTF_8))
         assertEquals(setOf("id", "delete", "review", "reviewed_at", "confirm"), request.keys().asSequence().toSet())
@@ -131,6 +137,8 @@ class StorageProvisioningTest {
         val current = decodeProvisionReport(supported, "owner")
         assertTrue(current.authorizationAvailable)
         assertFalse(current.wipeDrive)
+        assertFalse(current.removeStandalone)
+        assertTrue(decodeProvisionReport(supported.put("remove_standalone", true), "owner").removeStandalone)
         assertTrue(decodeProvisionReport(supported.put("wipe_drive", true), "owner").wipeDrive)
     }
 }
