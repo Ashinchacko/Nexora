@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto | Live Files management (2026-12-20 13:41:04 UTC) | android/app/src/main/java/io/nexora/mock/files/{live,ui}/ (descendants), android/app/src/test/java/io/nexora/mock/files/ (descendants), android/app/src/main/java/io/nexora/mock/ssh/SftpConnection.kt, docs/file-management.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md, android/app/src/main/java/io/nexora/mock/{MainActivity.kt,NexoraApp.kt} (Files picker lifecycle only) | codex/live-file-management | In progress | 2026-12-20 13:41:04 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/rinto published live Files browsing, properties, previews and downloads at 60e6be12cf25818321246b5f681717950a63553e on codex/live-file-management. Android debug assembly, 182 JVM tests and a disposable OpenSSH CLI fixture passed. Android-to-Arch verification and remote file mutations beyond Home mkdir are pending. The reservation is released.
 - 2026-12-20 08:49 UTC Codex/ship-discover published and verified Immich Discover at d1d3768f0c2ccc3331dcfac25c00fd019675bbb1 on codex/discover-immich. Android debug assembly and 197 JVM cases, Go checks, 35 Apps Python tests, installer fixtures, official release asset verification, real Arch Compose configuration and isolated rootless lifecycle passed. Full Immich deployment, live backup, reboot and phone recovery remain unverified. No production rollout. File reservations released.
 - 2026-12-20 08:45 UTC Codex/ship-checker verified 2bddac18de22fefec420c1c4bbfd83141b73851e on codex/isolated-update-checker. Cache migration fixed and activated on Home-server. Zero updates, advisory data and news available. NetBird restrictions verified. Go checks passed, Android build and tests up to date. A015 disconnected for final refresh. Reservations released.
 - 2026-12-20 08:41 UTC Codex/ship-checker verified 3d193023e146b89d9b0e0fcaafc10c642431b5bf on codex/isolated-update-checker. Initial deployment rolled back on pacman sync failure. Corrected sandbox check passed on Home-server along with Go tests, vet and builds. Staged for interactive activation and phone verification. Reservations released.
