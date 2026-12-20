@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | Backup Infrastructure (2026-12-20 14:22:39 UTC) | deploy/backup/ and tests/backup/ (descendants), install.sh (backup stages only), server/internal/nexora/backup*.go, android/app/src/{main,test}/java/io/nexora/mock/backup/ (descendants), android/app/src/main/java/io/nexora/mock/{NexoraApp.kt (Backup-only hunks),AuthenticatedApp.kt (Backup-only hunks)}, docs/{system-backup,backup-infrastructure}.md, NEXORA_CONTEXT.md (Backup section only), NEXORA_COLLABORATION.md | codex/backup-infrastructure | In progress. Files integration remains reserved by Files overhaul. | 2026-12-20 14:22:39 UTC |
 | Codex/ship-files-overhaul | Native Files overhaul (2026-12-20 14:07 UTC) | Android files/live/ and files/ui/ descendants, ssh/SftpConnection.kt, Android Files tests, deploy/files-sftp/ and tests/files-sftp/ descendants, docs/file-management.md, NexoraApp.kt (Files call site), NEXORA_CONTEXT.md (owner-approved appended Files section only) | codex/files-overhaul | In progress | 2026-12-20 14:07 UTC |
 
 ## Handle conflicts
