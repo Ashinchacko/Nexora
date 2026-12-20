@@ -77,3 +77,7 @@ The Go service and paired-only Android integration are on `codex/secure-backend`
 - Synchronize with GitHub before beginning. Use descriptive commit messages and push only the assigned changes to the authorized branch.
 - Preserve other contributors’ work. Never force-push shared branches, merge unresolved conflicts, or commit secrets, API tokens, passwords, or private keys.
 - Delegate independently scoped work when useful. Give each sub-agent distinct write ownership. Use lightweight models for straightforward tasks and stronger models for complex architecture, debugging, or security work. The primary agent reviews the result, maintains the context, and verifies coordination.
+
+### Processes work log
+
+- 2026-12-20 Codex/ship-process integrated the read-only process inventory and unprivileged SSH helper on codex/secure-process-control after System Updates released SshTransport.kt. No authentication or installer edits. Debug assembly, 181 JVM tests, Go tests, vet, static builds and disposable signal checks passed. Live SSH, syslog delivery and phone verification remain pending. See docs/process-control.md and the coordination branch for publication details.

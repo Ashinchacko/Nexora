@@ -136,3 +136,57 @@ func TestProcessColdRequestWarmsCPU(t *testing.T) {
 		t.Fatalf("idle task did not have measured zeros: %+v", p)
 	}
 }
+
+func TestProcessStatesAndHints(t *testing.T) {
+	const scope = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexora-workload-demo.scope\n"
+	for _, state := range []string{"R", "S", "I", "T", "t", "D", "Z", "X", "invalid"} {
+		stat := fmt.Sprintf("420001 (abc) %s 0 0 0 0 0 0 0 0 0 0 1 2 0 0 0 0 0 0 17 0 0", state)
+		row, _, ok := parseProcessStat(stat, 420001)
+		fillProcessStatus(&row, "Uid: 1000 1000 1000 1000\n", nil)
+		want := state
+		if state == "X" || state == "invalid" {
+			want = "?"
+		}
+		if !ok || row.State != want || row.OwnerUID == nil || *row.OwnerUID != 1000 {
+			t.Fatalf("unexpected state or owner %+v", row)
+		}
+		eligible := want != "?" && want != "t" && want != "Z"
+		if (processHint(row, scope) == "allowed") != eligible {
+			t.Fatal(state)
+		}
+	}
+	uid := uint64(1000)
+	row := processRow{PID: 420001, OwnerUID: &uid, State: "S", Start: 7}
+	for _, tc := range []struct{ path, want string }{
+		{"0::/init.scope", "protected"}, {"0::/user.slice/session-2.scope", "protected"},
+		{"0::/system.slice/sshd.service", "protected"}, {"0::/system.slice/netbird.service", "protected"},
+		{"0::/system.slice/nexora-process.service", "protected"},
+		{"0::/user.slice/libpod-123.scope", "podman"}, {"0::/system.slice/music.service", "services"},
+		{"0::/nexora-workload-demo.scope", "protected"}, {scope + "0::/other", "protected"},
+	} {
+		if got := processHint(row, tc.path); got != tc.want {
+			t.Fatalf("%s: %s", tc.path, got)
+		}
+	}
+	for _, other := range []uint64{0, 999, 1001, 65534} {
+		row.OwnerUID = &other
+		if processHint(row, "0::/system.slice/music.service") != "services" {
+			t.Fatal("managed workloads must direct users to Services")
+		}
+		if processHint(row, scope) != "protected" {
+			t.Fatal(other)
+		}
+	}
+}
+
+func TestProcessesAPIStaysReadOnly(t *testing.T) {
+	mux := http.NewServeMux()
+	(&api{}).processRoutes(mux)
+	for _, action := range []string{"suspend", "resume", "terminate", "force-terminate"} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/processes/420001/"+action, nil))
+		if w.Code != 404 {
+			t.Fatal(w.Code)
+		}
+	}
+}

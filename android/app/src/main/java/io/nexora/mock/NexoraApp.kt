@@ -855,7 +855,19 @@ internal fun NexoraApp(
                     route == "Network" || route.startsWith("metric:") -> ResourceScreen(raid, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
                         prefs.range, network, { range -> model.display { it.copy(range = range) } },
                         { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory)
-                    processesRoute -> LiveProcessesScreen(processes, content)
+                    processesRoute -> {
+                        val allowed by rememberUpdatedState(allowTerminal)
+                        val controls = remember(metrics, lifecycle) {
+                            val transport = io.nexora.mock.ssh.SshTransport(context.applicationContext)
+                            val access = { lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && allowed() }
+                            ProcessControl(auth.account.username, { metrics.processes.value }, access, metrics::refreshProcesses) { bytes ->
+                                processExchange { attempt ->
+                                    transport.processRequest(metrics.pairing, bytes, attempt, access)
+                                }
+                            }
+                        }
+                        LiveProcessesScreen(processes, content, controls::check, controls::perform)
+                    }
                     route == "Hardware" -> DemoHardwareScreen(model.demo, content, cpu.current, memory.current, raid)
                     route == "Logs" -> DemoJournalScreen(model.demo, content)
                     route == "Files" -> {

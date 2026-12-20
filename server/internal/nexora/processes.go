@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,15 +23,19 @@ const (
 )
 
 type processRow struct {
-	Name  string   `json:"name"`
-	PID   int      `json:"pid"`
-	Start uint64   `json:"start_ticks"`
-	Owner string   `json:"owner"`
-	CPU   *float64 `json:"cpu_percent"`
-	RSS   *uint64  `json:"rss_bytes"`
+	State    string   `json:"state"`
+	Control  string   `json:"control"`
+	Name     string   `json:"name"`
+	PID      int      `json:"pid"`
+	Start    uint64   `json:"start_ticks"`
+	OwnerUID *uint64  `json:"owner_uid"`
+	Owner    string   `json:"owner"`
+	CPU      *float64 `json:"cpu_percent"`
+	RSS      *uint64  `json:"rss_bytes"`
 }
 
 type processSnapshot struct {
+	Boot      string       `json:"boot_id"`
 	Timestamp int64        `json:"timestamp_ms"`
 	Total     int          `json:"total"`
 	Processes []processRow `json:"processes"`
@@ -43,6 +48,7 @@ type processSample struct {
 
 type processMonitor struct {
 	mu             sync.Mutex
+	boot           string
 	proc           string
 	passwd         string
 	ticksPerSecond uint64
@@ -52,7 +58,11 @@ type processMonitor struct {
 }
 
 func (a *api) processRoutes(mux *http.ServeMux) {
-	monitor := &processMonitor{proc: "/proc", passwd: "/etc/passwd", ticksPerSecond: processClockTicks("/proc/self/auxv")}
+	boot, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	monitor := &processMonitor{
+		boot: strings.TrimSpace(string(boot)),
+		proc: "/proc", passwd: "/etc/passwd", ticksPerSecond: processClockTicks("/proc/self/auxv"),
+	}
 	mux.HandleFunc("GET /api/v1/processes", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
 		state, err := monitor.read(r.Context())
 		if err != nil {
@@ -111,7 +121,11 @@ func parseProcessStat(stat string, pid int) (processRow, uint64, bool) {
 		}
 		return r
 	}, stat[len(prefix):right])
-	row := processRow{Name: name, PID: pid, Start: start}
+	state := fields[0]
+	if len(state) != 1 || !strings.Contains("RSITtDZ", state) {
+		state = "?"
+	}
+	row := processRow{Name: name, PID: pid, Start: start, State: state, Control: "protected"}
 	// stat field 24 is resident memory in pages. Kernel threads have
 	// a measured zero here even though status omits their VmRSS field.
 	if len(fields) > 21 {
@@ -148,6 +162,7 @@ func fillProcessStatus(row *processRow, data string, names map[uint64]string) {
 			fields := strings.Fields(strings.TrimPrefix(line, "Uid:"))
 			if len(fields) > 1 {
 				if uid, err := strconv.ParseUint(fields[1], 10, 32); err == nil {
+					row.OwnerUID = &uid
 					row.Owner = names[uid]
 					if row.Owner == "" {
 						row.Owner = strconv.FormatUint(uid, 10)
@@ -208,7 +223,7 @@ func (m *processMonitor) read(ctx context.Context) (processSnapshot, error) {
 		return processSnapshot{}, err
 	}
 	now = time.Now()
-	m.current = processSnapshot{Timestamp: now.UnixMilli(), Total: len(rows), Processes: rows}
+	m.current = processSnapshot{Boot: m.boot, Timestamp: now.UnixMilli(), Total: len(rows), Processes: rows}
 	m.at = now
 	m.previous = next
 	return m.current, nil
@@ -238,6 +253,7 @@ func (m *processMonitor) collect(ctx context.Context, previous map[int]processSa
 		stat, statErr := dir.ReadFile("stat")
 		at := time.Now()
 		status, _ := dir.ReadFile("status")
+		cgroup, _ := dir.ReadFile("cgroup")
 		dir.Close()
 		if statErr != nil {
 			continue
@@ -247,6 +263,10 @@ func (m *processMonitor) collect(ctx context.Context, previous map[int]processSa
 			continue
 		}
 		fillProcessStatus(&row, string(status), names)
+		row.Control = processHint(row, string(cgroup))
+		if row.Control == "allowed" && m.boot == "" {
+			row.Control = "denied"
+		}
 		point := processSample{start: row.Start, ticks: ticks, at: at}
 		if before, ok := previous[pid]; ok {
 			row.CPU = processCPU(before, point, m.ticksPerSecond)
@@ -256,4 +276,42 @@ func (m *processMonitor) collect(ctx context.Context, previous map[int]processSa
 	}
 	slices.SortFunc(rows, func(a, b processRow) int { return a.PID - b.PID })
 	return rows, next, nil
+}
+
+var workloadScope = regexp.MustCompile(`^nexora-workload-[a-z][a-z0-9_]{0,39}\.scope$`)
+
+// Hints select the appropriate UI. They never authorize an operation.
+// Only the SSH-side helper can verify the configured user and executable.
+func processHint(row processRow, cgroup string) string {
+	if row.PID <= 1 || row.PID == os.Getpid() || row.OwnerUID == nil {
+		return "protected"
+	}
+	path, ok := strings.CutPrefix(strings.TrimSuffix(cgroup, "\n"), "0::/")
+	if !ok || strings.Contains(path, "\n") {
+		return "protected"
+	}
+	leaf := filepath.Base(path)
+	switch {
+	case strings.HasPrefix(leaf, "libpod-"):
+		return "podman"
+	case strings.HasPrefix(leaf, "sshd"), strings.HasPrefix(leaf, "netbird"),
+		strings.HasPrefix(leaf, "systemd"),
+		strings.HasPrefix(leaf, "nexora-") && strings.HasSuffix(leaf, ".service"):
+		return "protected"
+	case strings.HasSuffix(leaf, ".service"):
+		return "services"
+	case workloadScope.MatchString(leaf):
+		if *row.OwnerUID < 1000 || *row.OwnerUID == 65534 {
+			return "protected"
+		}
+		uid := strconv.FormatUint(*row.OwnerUID, 10)
+		if path != "user.slice/user-"+uid+".slice/user@"+uid+".service/app.slice/"+leaf {
+			return "protected"
+		}
+		if row.Start == 0 || row.State == "?" || row.State == "t" || row.State == "Z" {
+			return "denied"
+		}
+		return "allowed"
+	}
+	return "protected"
 }

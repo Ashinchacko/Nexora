@@ -130,6 +130,16 @@ internal class SshTransport(context: Context) {
         SftpConnection(session, channel, attempt, timer)
     }
 
+    fun processRequest(
+        pairing: Pairing, payload: ByteArray, attempt: SshConnectAttempt, allowed: () -> Boolean,
+    ): String {
+        check(allowed())
+        val target = pairing.ssh ?: throw SshFailure(SshFailure.Kind.KEY_MISSING)
+        return withSession(pairing, target, {}, attempt) { session ->
+            io.nexora.mock.runProcessHelper(session, payload, allowed)
+        }
+    }
+
     private fun <T> withSession(
         pairing: Pairing,
         target: SshTarget,

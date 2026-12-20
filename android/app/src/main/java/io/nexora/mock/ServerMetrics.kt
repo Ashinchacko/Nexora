@@ -18,7 +18,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 
@@ -65,6 +64,8 @@ internal class MetricSession(
     private val serviceState = MutableStateFlow(ServicesUi())
     val services = serviceState.asStateFlow()
     private val serviceRevision = MutableStateFlow(0L)
+    private val processRevision = MutableStateFlow(0L)
+    fun refreshProcesses() = processRevision.update { it + 1 }
     private val processState = MutableStateFlow(ProcessesUi())
     val processes = processState.asStateFlow()
 
@@ -77,12 +78,12 @@ internal class MetricSession(
         SERVICES_INTERVAL
     }
 
-    suspend fun observeProcesses() = poll(flowOf(Unit), "Processes") { _, error ->
+    suspend fun observeProcesses() = poll(processRevision, "Processes") { _, error ->
         processState.value = if (error == null) {
             val processes = decodeProcesses(fetchProcesses())
             currentCoroutineContext().ensureActive()
             processes
-        } else ProcessesUi(loading = false, error = error)
+        } else processState.value.copy(loading = false, error = error)
         CURRENT_INTERVAL
     }
 
