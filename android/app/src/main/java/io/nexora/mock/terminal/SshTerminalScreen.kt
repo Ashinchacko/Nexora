@@ -4,6 +4,7 @@ import android.content.ClipboardManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -11,16 +12,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.nexora.mock.R
 import io.nexora.mock.auth.PairedConnection
 import io.nexora.mock.auth.AuthResult
 import io.nexora.mock.auth.SshTarget
 import io.nexora.mock.auth.ui.SshKeySetup
 import io.nexora.mock.design.MetricLabel
+import io.nexora.mock.design.MotionIconButton
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
-import io.nexora.mock.design.SectionTitle
 import kotlinx.coroutines.launch
 
 @Composable
@@ -30,6 +37,7 @@ internal fun SshTerminalScreen(
     sessionId: String,
     allowed: () -> Boolean,
     saveSshTarget: suspend (SshTarget) -> AuthResult,
+    keyboardVisible: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val pairing = connection.pairing
@@ -39,6 +47,8 @@ internal fun SshTerminalScreen(
     val enabled = terminalStatus == TerminalStatus.Connected
     val connecting = terminalStatus in setOf(TerminalStatus.Connecting, TerminalStatus.Verifying, TerminalStatus.Authenticating)
     val context = LocalContext.current
+    val hostView = LocalView.current
+    val keyboard = remember(hostView) { TerminalKeyboard(hostView) }
     var menu by remember { mutableStateOf(false) }
     var showKey by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
@@ -66,16 +76,33 @@ internal fun SshTerminalScreen(
         }
     }
 
-    Column(modifier.fillMaxSize().background(Color(0xff080808)).imePadding()) {
-        Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 5.dp),
+    Column(modifier.fillMaxSize().background(Color.Black)) {
+        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 2.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                SectionTitle("Terminal")
+                Text("Terminal", style = MaterialTheme.typography.titleSmall)
                 val host = connection.server?.hostname ?: connection.server?.name ?: pairing.ip
-                MetricLabel(if (target == null) "$host · Not configured" else "${target.username}@$host · ${terminalStatus.label}")
+                val status = if (target == null) "Not configured" else terminalStatus.label
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Box(Modifier.size(6.dp).background(
+                        if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline,
+                        CircleShape,
+                    ).semantics { contentDescription = status })
+                    Text(if (target == null) host else "${target.username}@$host",
+                        Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!enabled) MetricLabel(status)
+                }
+            }
+            MotionIconButton(enabled = enabled && buffer != null && access(),
+                onClick = { if (keyboardVisible) keyboard.hide() else keyboard.show() }) {
+                Icon(painterResource(R.drawable.ic_terminal_keyboard),
+                    if (keyboardVisible) "Hide keyboard" else "Show keyboard", Modifier.size(21.dp))
             }
             Box {
-                MotionTextButton(onClick = { menu = true }) { Text("Terminal options") }
+                MotionIconButton(onClick = { menu = true }) {
+                    Icon(painterResource(R.drawable.ic_more), "Terminal options", Modifier.size(21.dp))
+                }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     fun run(action: () -> Unit) { menu = false; action() }
                     if (target != null) {
@@ -106,7 +133,8 @@ internal fun SshTerminalScreen(
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         buffer?.let { screen ->
             key(screen) {
-                TerminalSurface(screen, enabled = enabled && access(), onPasteRequest = ::requestPaste,
+                TerminalSurface(screen, enabled = enabled && access(), keyboard = keyboard,
+                    keyboardVisible = keyboardVisible, onPasteRequest = ::requestPaste,
                     modifier = Modifier.weight(1f).fillMaxWidth())
             }
         }

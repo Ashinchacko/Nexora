@@ -120,7 +120,7 @@ private fun rootFor(route: String) = when {
     else -> Destination.Home
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun NexoraApp(
     model: DashboardViewModel,
@@ -366,7 +366,10 @@ internal fun NexoraApp(
             backOffset = 0f
         }
     }
-    PredictiveBackHandler(enabled = stack.size > 1 && profile != null) { events -> previewBack(events, ::back) }
+    val terminalImeVisible = route == "Terminal" && WindowInsets.isImeVisible
+    PredictiveBackHandler(enabled = stack.size > 1 && profile != null && !terminalImeVisible) { events ->
+        previewBack(events, ::back)
+    }
     val isSection = route in sections || route == FAILED
     val isRoot = route in listOf("Home", "Apps", "Files", "Terminal") || isSection
     val inspected = route.substringAfter(':')
@@ -453,7 +456,7 @@ internal fun NexoraApp(
             }
         },
         bottomBar = {
-            if (profile != null && isRoot) NexoraNavigationBar(rootFor(route).ordinal, Destination.entries.size) {
+            if (profile != null && isRoot && !terminalImeVisible) NexoraNavigationBar(rootFor(route).ordinal, Destination.entries.size) {
                 Destination.entries.forEach { dest ->
                     NexoraNavigationItem(dest.name, selected = rootFor(route) == dest, onClick = { switchRoot(dest) }) { tint ->
                         val glyph = dest.glyph
@@ -464,7 +467,8 @@ internal fun NexoraApp(
             }
         },
     ) { padding ->
-        val area = Modifier.padding(padding).fillMaxSize().graphicsLayer {
+        val terminalInsets = if (route == "Terminal") Modifier.consumeWindowInsets(padding).imePadding() else Modifier
+        val area = Modifier.padding(padding).then(terminalInsets).fillMaxSize().graphicsLayer {
             if (shellMotion) translationX = 20.dp.toPx() * backPreview.value
         }
         MotionDestination(Unit, routeDirection, area, NexoraMotion.Smooth) {
@@ -513,7 +517,7 @@ internal fun NexoraApp(
                         )
                     }
                     route == "Terminal" -> SshTerminalScreen(terminal, connection, auth.session.id, allowTerminal,
-                        saveSshTarget = saveSshTarget, modifier = content)
+                        saveSshTarget = saveSshTarget, keyboardVisible = terminalImeVisible, modifier = content)
                     route == "Settings" -> SettingsScreen(profile, prefs.theme, { theme -> model.display { it.copy(theme = theme) } }, ::open, { powerSheet = true }, content)
                     route == "Account" || route == "Edit profile" -> AccountScreen(auth, connection, onReconnect, onSignOut, onChangeServer, onForgetServer, content)
                     route == "Administration" -> AdministrationScreen(auth, content)
