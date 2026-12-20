@@ -151,8 +151,7 @@ def systemd_property(unit, property_name):
         return None
 
 
-def next_time(name):
-    value = systemd_property(f"nexora-backup-job@{name}.timer", "NextElapseUSecRealtime")
+def parse_time(value):
     if not value:
         return None
     try:
@@ -160,6 +159,22 @@ def next_time(name):
                    .replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
     except (ValueError, OverflowError):
         return None
+
+
+def next_time(name):
+    return parse_time(systemd_property(f"nexora-backup-job-{name}.timer", "NextElapseUSecRealtime"))
+
+
+def jobs_for_running():
+    from applications import ID, describe
+    jobs = load_jobs()
+    app, project = describe()
+    for job in jobs.values():
+        if project is not None and job["kind"] == "folder" and job["source"] == project:
+            job["application"] = "Immich configuration"
+    if app is not None and ID not in jobs:
+        jobs[ID] = app
+    return jobs
 
 
 def history(name):
@@ -186,12 +201,19 @@ def report_rows(jobs, boot_id):
         recent = entries[0] if entries else None
         last = next((entry.get("finished_at_ms") for entry in entries
                      if entry.get("status") == "succeeded" and entry.get("action") == "run"), None)
-        yield {
+        row = {
             "id": name, "label": policy["label"], "kind": policy["kind"], "source": policy["source"],
             "destination": policy["destination"], "calendar": policy.get("calendar"),
-            "next_at_ms": next_time(name) if policy.get("calendar") else None,
-            "last_success_ms": last, "latest": recent, "history": entries[:8],
+            "next_at_ms": (parse_time(policy.get("external_next")) if policy["kind"] == "application"
+                           else next_time(name) if policy.get("calendar") else None),
+            "last_success_ms": max(last or 0, policy.get("external_last_success") or 0) or None,
+            "latest": recent, "history": entries[:8],
         }
+        if "application" in policy:
+            row["application"] = policy["application"]
+        if policy["kind"] == "snapshot":
+            row["retention"] = policy.get("retention", {})
+        yield row
 
 
 def publish(jobs):
@@ -224,6 +246,7 @@ def runner(kind, action):
         ("btrfs", "run"): ("replication", "run_replication"),
         ("btrfs", "verify"): ("replication", "verify_replication"),
         ("snapshot", "run"): ("local_snapshot", "run_snapshot"),
+        ("application", "run"): ("applications", "run_database"),
     }[kind, action]
     return getattr(importlib.import_module(name), call)
 
@@ -258,10 +281,15 @@ def run_job(jobs, name, action, *, manual=False):
             current = time.monotonic()
             if current - progress.last >= 3:
                 persist()
+                if current - progress.last_report >= 4:
+                    publish_if_available(jobs)
+                    progress.last_report = current
                 progress.last = current
 
         progress.last = time.monotonic()
+        progress.last_report = progress.last
         persist()
+        publish_if_available(jobs)
         code = 0
         try:
             result = runner(policy["kind"], action)(policy, progress)
@@ -280,7 +308,7 @@ def run_job(jobs, name, action, *, manual=False):
         finally:
             record["finished_at_ms"] = now()
             persist()
-            publish_if_available(jobs)
+            publish_if_available(jobs_for_running() if policy["kind"] == "application" else jobs)
         return code
 
 
@@ -292,20 +320,36 @@ def main(args):
     os.environ.update(ENV)
     # Python isolated mode omits the entry point directory from its import path.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import manual
     try:
         directory(STATE)
-        jobs = load_jobs()
+        if len(args) in {3, 4} and args[0] == "registered-schedule" and JOB_ID.fullmatch(args[1]):
+            retention = manual.retention_settings(json.loads(args[3])) if len(args) == 4 else None
+            manual.set_schedule(sys.modules[__name__], args[1], args[2] or None, retention)
+            return 0
+        jobs = jobs_for_running()
+        if len(args) >= 3 and args[0] == "launch" and all(JOB_ID.fullmatch(name) for name in args[2:]):
+            action, identifiers = args[1], args[2:]
+            active = manual.policy.checked_call("/usr/bin/systemctl", "list-units", "--all", "--plain",
+                "--no-legend", "--no-pager", "--state=activating,active,deactivating", "nexora-backup-*@*.service")
+            queued = manual.policy.checked_call("/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager")
+            manual.launch(jobs, identifiers, action, set((active + "\n" + queued).split()))
+            return 0
         if args == ["report"]:
             publish(jobs)
             return 0
         if len(args) == 2 and args[0] == "validate":
             return 0 if args[1] in jobs else 1
         if len(args) == 2 and args[0] in {"run", "manual", "verify"} and args[1] in jobs and (
-            args[0] != "verify" or jobs[args[1]]["kind"] != "snapshot"
+            args[0] != "verify" or jobs[args[1]]["kind"] not in {"snapshot", "application"}
         ):
             return run_job(jobs, args[1], "run" if args[0] == "manual" else args[0], manual=args[0] == "manual")
-    except (OSError, ValueError, KeyError):
-        print("The System Backup policy or local job state could not be verified.", file=sys.stderr)
+    except (OSError, KeyError, manual.policy.PolicyError):
+        print("The backup policy or local job state could not be verified.", file=sys.stderr)
+    except ValueError as failure:
+        message = str(failure)
+        print(message if len(message) <= 150 and message.isprintable() else "The backup request could not be verified.",
+              file=sys.stderr)
     return 1
 
 

@@ -946,7 +946,8 @@ internal fun NexoraApp(
                         }
                     }
                     route == "Backup" -> SystemBackupScreen(backup.ui, backupModel::refresh, backupModel::start,
-                        onAttach = { open(BACKUP_SESSION) }, modifier = content)
+                        onAttach = { open(BACKUP_SESSION) }, modifier = content,
+                        onRepair = { switchRoot(Destination.Terminal) }, backupAccount = connection.pairing.ssh?.username)
                     route == BACKUP_SESSION -> SystemUpdateTerminal(auth.session.id, connection.pairing, allowTerminal,
                         terminalImeVisible, ::back, content, backup = true)
                     route == "Updates" -> SystemUpdatesScreen(updates, updatesModel::refresh, updatesModel::start,

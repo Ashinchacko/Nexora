@@ -55,11 +55,15 @@ def parsed_request(body):
         "delete": {"op", "ids"},
         "compare": {"op", "id"},
         "run_backup": {"op", "job"},
+        "run_sources": {"op", "jobs"},
         "verify_backup": {"op", "job"},
+        "registered_schedule": {"op", "job", "calendar"},
         "settings": {"op", "settings"},
         "configure": {"op"},
     }
-    if not isinstance(op, str) or op not in keys or value.keys() != keys[op]:
+    if not isinstance(op, str) or op not in keys or (
+        value.keys() != keys[op] and not (op == "registered_schedule" and value.keys() == keys[op] | {"retention_counts"})
+    ):
         raise Unavailable("Invalid snapshot operation.")
     if "description" in value:
         description = value["description"]
@@ -72,6 +76,16 @@ def parsed_request(body):
     if "job" in value and (not isinstance(value["job"], str) or
                            not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", value["job"])):
         raise Unavailable("Invalid registered backup ID.")
+    if "jobs" in value:
+        jobs = value["jobs"]
+        if not isinstance(jobs, list) or not 1 <= len(jobs) <= 25 or any(
+            not isinstance(job, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", job) for job in jobs
+        ) or len(set(jobs)) != len(jobs):
+            raise Unavailable("Invalid registered backup sources.")
+    if "calendar" in value and value["calendar"] is not None and (
+        not isinstance(value["calendar"], str) or not re.fullmatch(r"[A-Za-z0-9:*.,/~ -]{1,100}", value["calendar"])
+    ):
+        raise Unavailable("Invalid backup schedule.")
     if "ids" in value or "id" in value:
         ids = value.get("ids", [value.get("id")])
         if not isinstance(ids, list) or not 1 <= len(ids) <= 32 or any(
@@ -226,7 +240,7 @@ def worker(path, identifier, encoded):
             return 1
         job.update(state="running")
         save(path, job)
-        command = ["/usr/bin/sudo", "--", ENTRY, "_apply", encoded]
+        command = ["/usr/bin/sudo", "-k", "--", ENTRY, "_apply", encoded]
         if request["op"] == "compare":
             outcome = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=False)
             code = outcome.returncode
@@ -311,13 +325,18 @@ def comparison(config, identifier):
 
 
 def apply(value):
-    if value["op"] in {"run_backup", "verify_backup"}:
-        action = "run" if value["op"] == "run_backup" else "verify"
+    op = value["op"]
+    if op in {"run_backup", "verify_backup", "run_sources", "registered_schedule"}:
         helper = "/usr/local/libexec/nexora-backup-infra/engine.py"
-        if run(["/usr/bin/python3", "-I", "-B", helper, "validate", value["job"]]).returncode:
-            raise Unavailable("This backup job is no longer configured.")
-        prefix = "nexora-backup-manual@" if action == "run" else "nexora-backup-verify@"
-        return subprocess.call(["/usr/bin/systemctl", "start", "--no-block", prefix + value["job"] + ".service"])
+        if op == "registered_schedule":
+            args = ["registered-schedule", value["job"], value["calendar"] or ""]
+            if "retention_counts" in value:
+                args.append(json.dumps(value["retention_counts"], ensure_ascii=True))
+        elif op == "run_sources":
+            args = ["launch", "server", *value["jobs"]]
+        else:
+            args = ["launch", "verify" if op == "verify_backup" else "run", value["job"]]
+        return subprocess.call(["/usr/bin/python3", "-I", "-B", helper, *args])
     if value["op"] == "configure":
         code = subprocess.call(["/usr/bin/systemd-inhibit", "--what=shutdown", "--mode=block",
                                 "--who=Nexora System Backup", "--why=Snapper setup",
@@ -331,7 +350,7 @@ def apply(value):
         print(comparison(config, value["id"]), flush=True)
         return 0
     if op == "create":
-        command = snapper(config, "create", "--print-number", "--description", value["description"],
+        command = snapper(config, "create", "--read-only", "--print-number", "--description", value["description"],
                           *retention_args(value["retention"]))
     elif op in {"description", "retention"}:
         identifier = value["id"]
@@ -358,7 +377,10 @@ def apply(value):
         command = snapper(config, "set-config", *(f"{key}={setting}" for key, setting in settings.items()))
     code = subprocess.call(["/usr/bin/systemd-inhibit", "--what=shutdown", "--mode=block",
                             "--who=Nexora System Backup", "--why=Snapper operation", *command])
-    subprocess.run(["/usr/bin/systemctl", "start", "--no-block", "nexora-backup-status.service"], check=False)
+    try:
+        run(["/usr/bin/systemctl", "start", "nexora-backup-status.service"], timeout=45)
+    except (OSError, subprocess.TimeoutExpired):
+        print("The snapshot report will refresh separately.", file=sys.stderr)
     return code
 
 
@@ -431,8 +453,14 @@ def main(args):
                 raise Unavailable("This operation requires interactive sudo.")
             return apply_with_maintenance_guard(parsed_request(base64.urlsafe_b64decode(args[1])))
         user = pwd.getpwuid(os.getuid())
-        if user.pw_uid == 0 or grp.getgrnam("nexora-backup").gr_gid not in os.getgroups() + [os.getgid()]:
+        try:
+            group = grp.getgrnam("nexora-backup").gr_gid
+        except KeyError:
+            group = None
+        if user.pw_uid == 0 or group not in os.getgroups() + [os.getgid()]:
             raise Unavailable("Enroll the paired Linux account for System Backup.")
+        if not all(path.is_file() for path in (ADMISSION, WORK)):
+            raise Unavailable("Backup runtime files are missing. Repair the SSH helper on the server.")
         os.environ.update(XDG_RUNTIME_DIR=f"/run/user/{user.pw_uid}",
                           HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name,
                           DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{user.pw_uid}/bus")

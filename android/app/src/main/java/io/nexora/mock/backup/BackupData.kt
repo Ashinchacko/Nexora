@@ -14,8 +14,9 @@ internal data class BackupReport(
     val alert: String?,
     val alertCode: String?,
     val upgradeRestoreSupported: Boolean,
+    val rootConfigVerified: Boolean? = null,
 ) {
-    val configured get() = status in setOf("active", "disabled", "schedule_unverified")
+    val configured get() = rootConfigVerified ?: (status in setOf("active", "disabled", "schedule_unverified"))
 
     companion object {
         fun decode(data: JSONObject): BackupReport {
@@ -97,10 +98,12 @@ internal data class BackupReport(
                 settings = settings.map { (key, value) -> requireNotNull(settingNames[key]) to value } +
                     ("Quota accounting" to data.switchLabel("quota_accounting")),
                 settingValues = settings.filterValues { it != "Unavailable" }, loading = false, result = notice,
+                timelineHourly = data.optString("timeline_interval") == "hourly",
                 registeredBackups = data.optJSONObject("independent")?.let { value ->
                     runCatching { decodeRegisteredBackups(value) }.getOrNull()
                 }),
-                status, filesystem, alert, code, data.optBoolean("upgrade_restore_supported"))
+                status, filesystem, alert, code, data.optBoolean("upgrade_restore_supported"),
+                data.opt("root_config_verified") as? Boolean)
         }
     }
 }
@@ -119,8 +122,10 @@ internal data class BackupJob(val id: String, val state: String, val operation: 
     val active get() = state == "starting" || state == "running"
     val success get() = state == "succeeded" && exitStatus == 0
     val result get() = when {
-        active -> "Snapshot operation is active. Open its terminal to respond to sudo or installer prompts."
-        success && operation in setOf("run_backup", "verify_backup") -> "Request accepted. Check the job report for the result."
+        active -> "Open the operation terminal to authorize the backup request."
+        success && operation in setOf("run_backup", "verify_backup", "run_sources") ->
+            "Request accepted. Check the job report for the result."
+        success && operation == "registered_schedule" -> "Backup schedule saved."
         success -> summary ?: "The server recorded a successful snapshot operation."
         state == "failed" -> "The server recorded a failed snapshot operation${exitStatus?.let { " (exit $it)" }.orEmpty()}."
         state == "interrupted" -> "The server restarted during the snapshot operation."
@@ -152,6 +157,12 @@ internal fun BackupOperation.payload(): ByteArray = JSONObject().apply {
         is BackupOperation.RegisteredJob -> {
             put("op", if (operation.verify) "verify_backup" else "run_backup")
             put("job", operation.id)
+        }
+        is BackupOperation.RunSources -> { put("op", "run_sources"); put("jobs", JSONArray(operation.ids)) }
+        is BackupOperation.ApplyRegisteredSettings -> {
+            put("op", "registered_schedule"); put("job", operation.id)
+            put("calendar", operation.calendar ?: JSONObject.NULL)
+            operation.retention?.let { put("retention_counts", JSONObject(it)) }
         }
         BackupOperation.Configure -> put("op", "configure")
         is BackupOperation.ApplySettings -> { put("op", "settings"); put("settings", JSONObject(operation.values)) }

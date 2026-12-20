@@ -27,6 +27,7 @@ internal data class BackupState(
     val error: String? = null,
     val transportError: String? = null,
     val submitting: Boolean = false,
+    val repairNeeded: Boolean = false,
 ) {
     val ui: BackupUi
         get() {
@@ -35,6 +36,7 @@ internal data class BackupState(
             val busy = submitting || jobs?.busy == true || job?.active == true ||
                 report?.status in setOf("snapshot_running", "cleanup_running")
             val canOperate = hasAccess && !busy && job?.state != "unknown"
+            val registered = report?.ui?.registeredBackups
             val health = report?.ui?.health.orEmpty().map { (name, value) ->
                 val attempt = job?.started?.takeIf { checked && job.operation == "create" }
                 name to when {
@@ -54,7 +56,10 @@ internal data class BackupState(
                     report.status in setOf("not_configured", "unavailable"),
                 canEditSettings = canOperate && report?.configured == true,
                 canAttach = hasAccess && job?.active == true,
-                canRunBackups = canOperate && report?.ui?.registeredBackups != null,
+                canRunBackups = canOperate && registered != null,
+                canManageRegisteredSettings = canOperate && registered != null,
+                canRepair = repairNeeded,
+                helperStatus = transportError ?: jobs?.error ?: if (checked) "Available" else null,
                 busy = busy,
                 result = if (submitting) "Submitting the backup request…"
                     else transportError ?: jobs?.error ?: job?.result ?: report?.ui?.result,
@@ -83,7 +88,9 @@ internal class SystemBackupModel(application: Application) : AndroidViewModel(ap
         try {
             while (valid(active)) {
                 requests.withLock { refresh(active, interactive() || mutable.value.jobs?.job?.active == true) }
-                delay(if (mutable.value.jobs?.job?.active == true) 5_000 else if (interactive()) 15_000 else 60_000)
+                val current = mutable.value
+                val registeredActive = current.report?.ui?.registeredBackups.orEmpty().any { it.latest?.status == "running" }
+                delay(if (current.jobs?.job?.active == true || registeredActive) 4_000 else if (interactive()) 8_000 else 60_000)
             }
         } finally {
             if (access === active) {
@@ -116,8 +123,14 @@ internal class SystemBackupModel(application: Application) : AndroidViewModel(ap
                 operation.ids.all { id -> view.snapshots.any { it.id == id && it.canDelete } }
             is BackupOperation.Compare -> view.canManage && view.snapshots.any { it.id == operation.id }
             is BackupOperation.RegisteredJob -> view.canRunBackups && view.registeredBackups.orEmpty().any {
-                it.id == operation.id && it.latest?.status != "running" && (!operation.verify || !it.local)
+                it.id == operation.id && it.latest?.status != "running" && (!operation.verify || !it.local && !it.discoverManaged)
             }
+            is BackupOperation.RunSources -> view.canRunBackups && operation.ids.isNotEmpty() &&
+                operation.ids.distinct().size == operation.ids.size && operation.ids.all { id ->
+                    view.registeredBackups.orEmpty().any { it.id == id && !it.system && it.latest?.status != "running" }
+                }
+            is BackupOperation.ApplyRegisteredSettings -> view.canManageRegisteredSettings &&
+                view.registeredBackups.orEmpty().any { it.id == operation.id && !it.discoverManaged }
             is BackupOperation.Create -> view.canManage
         }
         if (!valid(active) || !allowed) return
@@ -159,14 +172,14 @@ internal class SystemBackupModel(application: Application) : AndroidViewModel(ap
             }
         }
         if (!interactive || !valid(active) || active.pairing.ssh == null) return
-        val report = mutable.value.report
-        if (report?.filesystem != "btrfs" && report?.ui?.registeredBackups.isNullOrEmpty()) return
         val before = mutable.value.jobs?.job
         try {
             val jobs = connect(active, SshBackupCommand.Status)
             if (valid(active)) mutable.update {
                 val retained = if (jobs.job == null && jobs.error != null) jobs.copy(job = it.jobs?.job) else jobs
-                it.copy(jobs = retained, checked = true, transportError = null)
+                it.copy(jobs = retained, checked = true, transportError = null,
+                    repairNeeded = jobs.error?.let { text -> text.startsWith("Enroll ") || text.startsWith("Backup runtime") ||
+                        text.contains("prerequisites") } == true)
             }
             if (jobs.job?.success == true && jobs.job != before && valid(active)) {
                 val report = BackupReport.decode(active.fetch())
@@ -176,8 +189,9 @@ internal class SystemBackupModel(application: Application) : AndroidViewModel(ap
             throw cancelled
         } catch (failure: Exception) {
             if (valid(active)) mutable.update {
-                it.copy(checked = false, transportError = when (failure) {
-                    is SshUpdateUnavailable -> "The System Backup SSH helper is unavailable."
+                it.copy(checked = false, repairNeeded = failure is SshUpdateUnavailable, transportError = when (failure) {
+                    is SshUpdateUnavailable -> if (failure.missing) "The backup SSH helper is missing on the server."
+                        else "The backup SSH helper did not return status. Check its installation and enrollment."
                     is SshFailure -> if (failure.kind == SshFailure.Kind.HOST_KEY) "SSH host-key verification failed."
                         else "Backup job state could not be verified over SSH."
                     else -> "Backup job state could not be verified."
