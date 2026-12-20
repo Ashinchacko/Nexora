@@ -83,6 +83,21 @@ private fun stageLabel(stage: String) = when (stage) {
     else -> null
 }
 
+private fun deletionStageLabel(stage: String) = when (stage) {
+    "validation" -> "Validating the reviewed array"
+    "queue" -> "Registering server job"
+    "schedules" -> "Disabling associated schedules"
+    "fstab_backup" -> "Backing up the mount configuration"
+    "unmount" -> "Unmounting the array"
+    "fstab" -> "Removing the persistent mount"
+    "snapper" -> "Retiring local snapshot configuration"
+    "signatures" -> "Removing filesystem signatures"
+    "refresh" -> "Refreshing device inventory"
+    "verification" -> "Verifying released drives"
+    "complete" -> "RAID deletion finished"
+    else -> stage.replace('_', ' ').replaceFirstChar { it.uppercase() }
+}
+
 @Composable
 internal fun ProvisionJobCard(
     job: ProvisionJob, fresh: Boolean, onOpen: (() -> Unit)? = null, details: Boolean = false,
@@ -99,7 +114,11 @@ internal fun ProvisionJobCard(
     StorageCard(onClick = onOpen) {
         SectionTitle(job.name)
         Field("Status", status)
-        stageLabel(job.stage)?.let { Field("Stage", it) }
+        if (job.isDeletion) {
+            Field("Operation", "Delete RAID array")
+            Field("Stage", deletionStageLabel(job.stage))
+            Field("Released drives", job.released.joinToString("\n").ifBlank { "None confirmed" })
+        } else stageLabel(job.stage)?.let { Field("Stage", it) }
         Field("Mount path", job.target)
         job.fsid?.let { Field("Filesystem UUID", it) }
         job.total?.let { Field("Total capacity", formatBytes(it)) }
@@ -107,9 +126,13 @@ internal fun ProvisionJobCard(
         job.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         if (details) {
             job.dataPath?.let { Field("File access path", it) }
-            val completed = job.completed.mapNotNull(::stageLabel).distinct()
+            val completed = if (job.isDeletion) job.completed.map(::deletionStageLabel).distinct()
+                else job.completed.mapNotNull(::stageLabel).distinct()
             if (completed.isNotEmpty()) Field("Completed stages", completed.joinToString("\n"))
-            if (job.formatStarted && job.status in setOf("partial", "failed", "interrupted")) {
+            if (job.isDeletion && job.status in setOf("partial", "failed", "interrupted")) {
+                Text("Review the server job before attempting recovery. Reconnecting only checks the recorded result.",
+                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            } else if (job.formatStarted && job.status in setOf("partial", "failed", "interrupted")) {
                 Text("Formatting started. Review the server state before taking further action.",
                     color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }

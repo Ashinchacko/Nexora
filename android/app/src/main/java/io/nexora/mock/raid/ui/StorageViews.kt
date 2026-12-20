@@ -23,6 +23,7 @@ import io.nexora.mock.raid.provision.ProvisionArrayHealth
 import io.nexora.mock.raid.provision.ProvisionJob
 import io.nexora.mock.raid.provision.ProvisionPlan
 import io.nexora.mock.raid.provision.ProvisionState
+import io.nexora.mock.raid.provision.RaidDeletionReview
 import io.nexora.mock.home.DashGlyph
 import io.nexora.mock.home.DashIcon
 import androidx.compose.ui.res.painterResource
@@ -46,7 +47,7 @@ import io.nexora.mock.R
     }
 }
 
-@Composable private fun StorageMenu(device: StorageDevice, details: () -> Unit) {
+@Composable private fun StorageMenu(device: StorageDevice, delete: (() -> Unit)? = null, details: () -> Unit) {
     var opened by remember(device.id) { mutableStateOf(false) }
     Box {
         MotionIconButton(onClick = { opened = true }) {
@@ -54,6 +55,13 @@ import io.nexora.mock.R
         }
         DropdownMenu(opened, { opened = false }, Modifier.heightIn(max = 420.dp)) {
             DropdownMenuItem(text = { Text("Details") }, onClick = { opened = false; details() })
+            if (delete != null) {
+                HorizontalDivider()
+                DropdownMenuItem(
+                    text = { Text("Delete RAID array", color = MaterialTheme.colorScheme.error) },
+                    onClick = { opened = false; delete() },
+                )
+            }
         }
     }
 }
@@ -124,10 +132,12 @@ import io.nexora.mock.R
     openProvisionAuthorization: () -> Unit = {},
     discardProvisionAuthorization: () -> Unit = {},
     requestScrub: (ProvisionArrayHealth, Boolean) -> Unit = { _, _ -> },
+    requestDeletion: (RaidDeletionReview, String, Boolean) -> Boolean = { _, _, _ -> false },
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var wizard by rememberSaveable { mutableStateOf<String?>(null) }
     var inspectingJob by rememberSaveable { mutableStateOf<String?>(null) }
+    var deletingArray by rememberSaveable { mutableStateOf<String?>(null) }
     val selected = storage.devices.find { it.id == selectedId }
     val array = selected?.raid
     val account = provisionAccount
@@ -135,13 +145,22 @@ import io.nexora.mock.R
         provision.jobs.none { it.status in setOf("queued", "running") }
     val eligible = provision.drives.filter { it.eligible }
     val driveSelection = wizard
+    deletingArray?.let { uuid ->
+        val review = provision.deletionReviews.singleOrNull { it.uuid == uuid }
+        RaidDeletionDialog(review, canProvision, provision.loading, provision.error,
+            onRefresh = refreshProvision, onDismiss = { deletingArray = null },
+            onAuthorize = { reviewed, name, confirmed ->
+                if (requestDeletion(reviewed, name, confirmed)) deletingArray = null
+            })
+    }
     val jobDetails = provision.jobs.firstOrNull { it.id == inspectingJob }
     if (jobDetails != null) {
         androidx.activity.compose.BackHandler { inspectingJob = null }
         LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Storage provisioning", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    Text(if (jobDetails.isDeletion) "RAID deletion" else "Storage provisioning",
+                        Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                     MotionTextButton(onClick = { inspectingJob = null }) { Text("Back") }
                 }
             }
@@ -259,7 +278,10 @@ import io.nexora.mock.R
                                             it.uuid.equals(arrayInfo.uuid, true) && it.status == "running"
                                         }) "Maintenance" else a.statusLabel
                                         Badge(status, statusTint(status))
-                                        StorageMenu(a) { onInspect(a.id) }
+                                        val deletion = if (arrayInfo.level.lowercase() in setOf("btrfs raid 1", "btrfs raid 10")) {
+                                            { deletingArray = arrayInfo.uuid; refreshProvision() }
+                                        } else null
+                                        StorageMenu(a, delete = deletion) { onInspect(a.id) }
                                     }
                                     Capacity(a)
                                     SyncProgress(arrayInfo)
@@ -283,7 +305,7 @@ import io.nexora.mock.R
                 Text(device.displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 MetricLabel("${device.identifier} · ${formatBytes(device.capacityBytes)}")
             }
-            if (click != null) StorageMenu(device, click)
+            if (click != null) StorageMenu(device, details = click)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             Badge(device.kind.storageLabel())

@@ -197,12 +197,27 @@ def publish(*, scan=False):
                 data["arrays"] = inspect_arrays()
             except (StorageError, OSError, ValueError, LookupError, subprocess.SubprocessError):
                 data["arrays"] = []
+            try:
+                from decommission_inventory import review_arrays
+                candidates = review_arrays()
+                # Worker-only proofs remain in the root-owned job record.
+                fields = ("uuid", "name", "profile", "mount", "mounts", "total_bytes", "used_bytes",
+                          "subvolume_count", "snapshot_count", "dependencies", "blockers", "review_id")
+                data["deletion_candidates"] = [
+                    {**{key: candidate[key] for key in fields if key in candidate},
+                      "members": [{key: member[key] for key in ("path", "model", "serial", "size_bytes")}
+                                 for member in candidate.get("members", [])]}
+                    for candidate in candidates
+                ]
+            except (StorageError, OSError, ValueError, LookupError, subprocess.SubprocessError):
+                data["deletion_candidates"] = []
         except (StorageError, OSError, ValueError, KeyError) as exc:
             data = {"drives": [], "at": stamp(), "error": clean(exc)}
         atomic(inventory, data, group=group, mode=0o640)
     jobs = sorted(map(observed_status, existing_jobs()), key=lambda job: job["created"], reverse=True)
     visible = ("id", "name", "target", "profile", "purpose", "stage", "status", "error", "finished",
-               "fsid", "total", "available", "data_path", "completed", "format_started")
+               "fsid", "total", "available", "data_path", "completed", "format_started",
+               "operation", "uuid", "released", "erasing_member", "change_started", "erase_started")
     data.update(version=1, account=account().pw_name,
                 jobs=[{key: job[key] for key in visible if key in job} for job in jobs[:24]])
     atomic(RUNTIME / "status.json", data, group=group, mode=0o640)
@@ -363,6 +378,9 @@ def submit(payload):
     require(sys.stdin.isatty() and os.environ.get("SUDO_USER") == user.pw_name
             and os.environ.get("SUDO_UID") == str(user.pw_uid), "Authorize with interactive sudo as the enrolled account.")
     request = decode_request(payload)
+    if isinstance(request, dict) and "delete" in request:
+        submit_delete(request, user.pw_name)
+        return
     if isinstance(request, dict) and "scrub" in request:
         submit_scrub(request)
         return
@@ -388,6 +406,81 @@ def submit(payload):
             atomic(state_path(plan["id"]), record)
             raise
         print(f"Storage job accepted: {plan['id']}. Return to Storage to follow progress.")
+
+
+def validate_delete_request(request):
+    require(request.keys() == {"id", "delete", "review", "reviewed_at"}, "Invalid RAID deletion request.")
+    identifier, fsid, token = request["id"], request["delete"], request["review"]
+    require(isinstance(identifier, str) and ID.fullmatch(identifier)
+            and isinstance(fsid, str) and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", fsid)
+            and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{64}", token),
+            "Invalid RAID deletion identity.")
+    require(type(request["reviewed_at"]) is int and -10_000 <= stamp() - request["reviewed_at"] <= 180_000,
+            "The RAID deletion review expired. Return to Storage and review again.")
+    return identifier, fsid, token
+
+
+def submit_delete(request, username):
+    from decommission_inventory import inspect_array
+
+    identifier, fsid, token = validate_delete_request(request)
+    require(not state_path(identifier).exists(), "This operation was already submitted. Read its original status.")
+    review = inspect_array(fsid)
+    require(review.get("review_id") == token and not review.get("blockers"),
+            "The RAID or its dependencies changed. Return to Storage for a fresh review.")
+    print(f"Delete {clean(review['name'])} · {clean(review['profile'])} · {clean(review['mount'])} · {fsid}")
+    for member in review["members"]:
+        print(f"  {member['path']} · {clean(member['model'])} · serial {clean(member['serial'])}")
+    print(f"Files, subvolumes and local snapshots will lose normal access. "
+          f"{review.get('snapshot_count', 0)} local snapshot(s) recorded.")
+    print("This removes Btrfs signatures. It does not securely erase the physical data.")
+    for dependency in review.get("dependencies", []):
+        print("  " + clean(dependency))
+    require(input(f"Type {clean(review['name'])} to authorize this deletion: ") == review["name"],
+            "RAID deletion was cancelled.")
+    with acquire(LOCK):
+        validate_delete_request(request)
+        require(not state_path(identifier).exists(), "This operation was already submitted. Read its original status.")
+        for existing in map(observed_status, existing_jobs()):
+            require(existing["status"] not in ACTIVE, "Wait for the active storage operation to finish.")
+            require(not (existing.get("operation") == "delete" and existing.get("uuid") == fsid
+                         and existing.get("change_started")),
+                    "An earlier deletion already changed this array. Review its record before continuing.")
+        reviewed = inspect_array(fsid)
+        require(reviewed.get("review_id") == token and not reviewed.get("blockers"),
+                "The RAID or its dependencies changed before admission.")
+        record = {"id": identifier, "operation": "delete", "uuid": fsid, "fsid": fsid, "account": username,
+                  "name": reviewed["name"], "target": reviewed["mount"], "profile": reviewed["profile"],
+                  "review": reviewed, "status": "queued", "stage": "validation", "completed": [], "released": [],
+                  "boot": boot_id(), "created": stamp(), "updated": stamp(), "change_started": False, "erase_started": False}
+        require(len(json.dumps(record, ensure_ascii=True)) < 26_000, "The RAID review exceeds the durable job limit.")
+        atomic(state_path(identifier), record, replace=False)
+        try:
+            run("systemctl", "start", "--no-block", unit(identifier))
+        except StorageError:
+            record.update(status="failed", stage="queue", error="Systemd could not accept this deletion job.",
+                          finished=stamp())
+            atomic(state_path(identifier), record)
+            raise
+        print(f"RAID deletion job accepted: {identifier}. Return to Storage to follow the original job.")
+
+
+def work_delete(job, progress, save):
+    from decommission import run_job
+
+    try:
+        require(account().pw_name == job["account"], "Storage provisioning enrollment changed.")
+        run_job(job, progress, save)
+        require(job["released"] == [member["path"] for member in job["review"]["members"]],
+                "The deletion did not verify every reviewed member.")
+        job["status"] = "succeeded"
+    except (RuntimeError, OSError, ValueError, LookupError, subprocess.SubprocessError) as exc:
+        job.update(status="partial" if job.get("change_started") else "failed", error=clean(exc, 450))
+        print(job["error"], file=sys.stderr)
+    finally:
+        job["finished"] = stamp()
+        save()
+    return 0 if job["status"] == "succeeded" else 1
 
 
 def submit_scrub(request):
@@ -456,6 +549,8 @@ def work(identifier):
             save()
 
         save()
+        if job.get("operation") == "delete":
+            return work_delete(job, progress, save)
         plan = job["plan"]
         try:
             require(account().pw_name == plan["account"], "Provisioning enrollment changed.")

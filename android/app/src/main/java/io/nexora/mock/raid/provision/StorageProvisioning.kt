@@ -33,7 +33,33 @@ internal data class ProvisionJob(
     val id: String, val name: String, val target: String, val stage: String, val status: String,
     val error: String?, val finished: Long?, val fsid: String?, val total: Long?, val available: Long?,
     val dataPath: String? = null, val completed: List<String> = emptyList(), val formatStarted: Boolean = false,
-)
+    val operation: String? = null, val released: List<String> = emptyList(),
+) {
+    val isDeletion get() = operation == "delete"
+}
+
+internal data class RaidDeletionMember(val path: String, val model: String, val serial: String, val sizeBytes: Long? = null)
+
+internal data class RaidDeletionReview(
+    val uuid: String, val name: String, val profile: String, val mount: String, val mounts: List<String>,
+    val members: List<RaidDeletionMember>, val totalBytes: Long?, val usedBytes: Long?, val snapshotCount: Long?,
+    val dependencies: List<String>, val blockers: List<String>, val reviewId: String,
+    val subvolumeCount: Long? = null,
+) {
+    val ready get() = revisionPattern.matches(reviewId) && blockers.isEmpty() && mount in mounts && members.size >= 2 &&
+        members.all { it.serial.isNotBlank() } && totalBytes != null && totalBytes > 0 &&
+        usedBytes != null && usedBytes <= totalBytes && snapshotCount != null
+
+    fun confirmed(nameEntry: String, acknowledged: Boolean): Boolean =
+        ready && acknowledged && nameEntry == name
+
+    fun encode(id: String, serverAt: Long): String {
+        require(ready) { "A verified, unblocked deletion review is required." }
+        val body = JSONObject().put("id", id).put("delete", uuid).put("review", reviewId)
+            .put("reviewed_at", serverAt).toString()
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(body.toByteArray(Charsets.UTF_8))
+    }
+}
 
 internal data class ProvisionArrayHealth(
     val uuid: String, val target: String, val status: String?, val started: String?,
@@ -66,6 +92,7 @@ internal data class ProvisionState(
     val loaded: Boolean = false, val pendingAuthorization: Boolean = false,
     val account: String? = null, val serverAt: Long = 0L,
     val arrays: List<ProvisionArrayHealth> = emptyList(),
+    val deletionReviews: List<RaidDeletionReview> = emptyList(),
 )
 
 private val idPattern = Regex("[0-9a-f]{32}")
@@ -81,12 +108,37 @@ private fun JSONObject.values(key: String, max: Int): List<String> {
     return List(array.length()) { i -> array.getString(i) }
 }
 
+private fun JSONObject.deletionReview(): RaidDeletionReview {
+    val members = getJSONArray("members")
+    require(members.length() <= 32)
+    val drives = List(members.length()) { index ->
+        val member = members.getJSONObject(index)
+        RaidDeletionMember(member.getString("path").also { require(pathPattern.matches(it)) },
+            member.getString("model"), member.getString("serial"), member.number("size_bytes"))
+    }
+    require(drives.map { it.path }.distinct().size == drives.size)
+    val blockers = values("blockers", 64)
+    val fingerprint = text("review_id").orEmpty()
+    require(revisionPattern.matches(fingerprint) || fingerprint.isEmpty() && blockers.isNotEmpty())
+    return RaidDeletionReview(getString("uuid").also { require(uuidPattern.matches(it)) },
+        getString("name").also { require(it.isNotBlank() && it.length <= 256) },
+        optString("profile"), getString("mount").also { require(mountPattern.matches(it)) }, values("mounts", 32),
+        drives, number("total_bytes"), number("used_bytes"), number("snapshot_count"),
+        values("dependencies", 64), blockers, fingerprint, number("subvolume_count"))
+}
+
 internal fun decodeProvisionReport(body: JSONObject, username: String): ProvisionState {
     require(body.getInt("version") == 1 && body.getString("account") == username)
     val drives = body.getJSONArray("drives")
     val jobs = body.getJSONArray("jobs")
     val arrays = body.optJSONArray("arrays") ?: JSONArray()
     require(drives.length() <= 64 && jobs.length() <= 24 && arrays.length() <= 8)
+    val reviews = body.optJSONArray("deletion_candidates")
+    val deletionReviews = if (reviews != null && reviews.length() <= 8) {
+        // Ignore malformed optional reviews without masking unrelated storage readings.
+        List(reviews.length()) { index -> runCatching { reviews.getJSONObject(index).deletionReview() }.getOrNull() }
+            .filterNotNull()
+    } else emptyList()
     val error = body.text("error")
     return ProvisionState(
         drives = List(drives.length()) { i ->
@@ -101,10 +153,12 @@ internal fun decodeProvisionReport(body: JSONObject, username: String): Provisio
             val row = jobs.getJSONObject(i)
             ProvisionJob(row.getString("id").also { require(idPattern.matches(it)) },
                 row.getString("name"), row.getString("target"), row.getString("stage"), row.getString("status"),
-                row.text("error"), row.number("finished"), row.text("fsid"), row.number("total"),
+                row.text("error"), row.number("finished"), row.text("uuid") ?: row.text("fsid"), row.number("total"),
                 row.number("available"), row.text("data_path"), row.values("completed", 16),
-                row.optBoolean("format_started"))
+                row.optBoolean("format_started"), operation = row.text("operation"),
+                released = if (row.has("released")) row.values("released", 32) else emptyList())
         },
+        deletionReviews = deletionReviews,
         fresh = error == null && body.getLong("at") > 0,
         loaded = true, error = error, account = username, serverAt = body.getLong("at"),
         arrays = List(arrays.length()) { index ->
@@ -154,6 +208,18 @@ internal class StorageProvisioning(
         val encoded = plan.encode(id, state.serverAt)
         if (encoded.length !in 1..8192) return false
         pending = Pending(id, encoded, SystemClock.elapsedRealtime())
+        mutable.update { it.copy(pendingAuthorization = true) }
+        return true
+    }
+
+    fun submitDeletion(review: RaidDeletionReview, nameEntry: String, acknowledged: Boolean): Boolean {
+        val state = state.value
+        if (!allowed() || pairing.ssh == null || !state.fresh || state.pendingAuthorization ||
+            SystemClock.elapsedRealtime() - advancedAt > 40_000 || state.jobs.any { it.status in setOf("queued", "running") } ||
+            !review.confirmed(nameEntry, acknowledged) ||
+            state.deletionReviews.singleOrNull { it.uuid == review.uuid } != review) return false
+        val id = UUID.randomUUID().toString().replace("-", "")
+        pending = Pending(id, review.encode(id, state.serverAt), SystemClock.elapsedRealtime())
         mutable.update { it.copy(pendingAuthorization = true) }
         return true
     }

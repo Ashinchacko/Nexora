@@ -25,6 +25,62 @@ class StorageProvisioningTest {
         assertThrows(IllegalArgumentException::class.java) { decodeProvisionReport(report, "other") }
     }
 
+    @Test fun reviewedDeletionRequiresExactNameAndAcknowledgment() {
+        val uuid = "84b2257d-9ecd-42e6-956e-0d4acb7faa82"
+        val id = "d".repeat(32)
+        val revision = "7".repeat(64)
+        val fixture = JSONObject("""
+            {"version":1,"account":"owner","at":4000,"drives":[],
+             "deletion_candidates":[{"uuid":"$uuid","name":"Media","profile":"raid1","mount":"/Storage/media",
+              "mounts":["/Storage/media"],"members":[{"path":"/dev/sda","model":"Disk A","serial":"A"},
+              {"path":"/dev/sdb","model":"Disk B","serial":"B"}],
+              "total_bytes":320000000000,"used_bytes":120000000000,"snapshot_count":2,
+              "dependencies":[],"blockers":[],"review_id":"$revision"}],
+             "jobs":[{"id":"$id","name":"Media","target":"/Storage/media","uuid":"$uuid","operation":"delete",
+              "stage":"signatures","status":"partial","completed":["unmount"],"released":["/dev/sda"]}]}
+        """.trimIndent())
+        val state = decodeProvisionReport(fixture, "owner")
+        val review = state.deletionReviews.single()
+        assertTrue(review.confirmed("Media", true))
+        assertFalse(review.confirmed("media", true))
+        assertFalse(review.confirmed("Media", false))
+        assertFalse(review.copy(blockers = listOf("Busy filesystem")).confirmed("Media", true))
+        assertFalse(review.copy(snapshotCount = null).confirmed("Media", true))
+        val encoded = review.encode(id, state.serverAt)
+        val request = JSONObject(Base64.getUrlDecoder().decode(encoded).toString(Charsets.UTF_8))
+        assertEquals(setOf("id", "delete", "review", "reviewed_at"), request.keys().asSequence().toSet())
+        assertEquals(uuid, request.getString("delete"))
+        assertEquals(revision, request.getString("review"))
+        assertEquals(4000, request.getInt("reviewed_at"))
+        assertTrue(storageAuthorizationCommand(encoded).endsWith(" submit $encoded"))
+        val job = state.jobs.single()
+        assertTrue(job.isDeletion)
+        assertEquals(uuid, job.fsid)
+        assertEquals(listOf("/dev/sda"), job.released)
+    }
+
+    @Test fun malformedDeletionReviewDoesNotInvalidateOlderStorageFields() {
+        val state = decodeProvisionReport(JSONObject("""
+            {"version":1,"account":"owner","at":4000,"drives":[],"jobs":[],
+             "deletion_candidates":[{"uuid":"wrong","members":[]}]}
+        """.trimIndent()), "owner")
+        assertTrue(state.fresh)
+        assertTrue(state.deletionReviews.isEmpty())
+    }
+
+    @Test fun blockedReviewWithoutFingerprintDisplaysItsReasonAndCannotBeSubmitted() {
+        val state = decodeProvisionReport(JSONObject("""
+            {"version":1,"account":"owner","at":4000,"drives":[],"jobs":[],
+             "deletion_candidates":[{"uuid":"84b2257d-9ecd-42e6-956e-0d4acb7faa82","name":"Media",
+              "mount":"/Storage/media","mounts":["/Storage/media"],"members":[],"dependencies":[],
+              "blockers":["A backup repository exists on the array."]}]}
+        """.trimIndent()), "owner")
+        val review = state.deletionReviews.single()
+        assertEquals("A backup repository exists on the array.", review.blockers.single())
+        assertFalse(review.confirmed("Media", true))
+        assertThrows(IllegalArgumentException::class.java) { review.encode("d".repeat(32), state.serverAt) }
+    }
+
     @Test fun terminalCommandAcceptsOnlyTheEncodedConfirmedRequest() {
         val id = "a".repeat(32)
         val revision = "b".repeat(64)

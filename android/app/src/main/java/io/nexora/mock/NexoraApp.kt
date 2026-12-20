@@ -299,7 +299,10 @@ internal fun NexoraApp(
                 }
             }
         }
+        val deletedFilesystems = provisionState.jobs
+            .filter { it.isDeletion && it.status == "succeeded" }.mapNotNull { it.fsid }.toSet()
         for (job in provisionState.jobs) {
+            if (job.isDeletion) continue
             val type = when (job.status) {
                 "succeeded" -> ServerEventType.STORAGE_PROVISIONED
                 "failed", "partial", "interrupted" -> if (job.stage == "snapshot") ServerEventType.BACKUP_FAILED
@@ -310,6 +313,11 @@ internal fun NexoraApp(
                 "${job.name} · ${job.error ?: job.target}")
             if (job.status == "succeeded" && storageReading.error == null && !storageReading.loading && storageAt != null) {
                 val ongoing = "provision-mount:$fingerprint:${job.id}"
+                if (job.fsid in deletedFilesystems) {
+                    observedMounts.remove(job.id)
+                    notifications.resolveOngoing(current.id, ongoing)
+                    continue
+                }
                 val mounted = storageReading.devices.any { device -> device.filesystems.any { job.target in it.mounts } }
                 if (mounted) {
                     observedMounts.add(job.id)
@@ -320,6 +328,10 @@ internal fun NexoraApp(
                 }
             }
         }
+    }
+    val completedRaidDeletions = provisionState.jobs.filter { it.isDeletion && it.status == "succeeded" }.map { it.id }
+    LaunchedEffect(provisionState.fresh, completedRaidDeletions) {
+        if (provisionState.fresh && completedRaidDeletions.isNotEmpty() && storageAccess()) backupModel.refresh()
     }
     val backupObserved by backupModel.state.collectAsStateWithLifecycle()
     val backup = backupObserved.takeIf { backupModel.belongsTo(auth.session.id, connection.pairing) } ?: BackupState()
@@ -1007,6 +1019,15 @@ internal fun NexoraApp(
                         discardProvisionAuthorization = provisioning::discard,
                         requestScrub = { array, cancel ->
                             if (provisioning.submitScrub(array, cancel)) open(STORAGE_AUTHORIZATION) else provisioning.refresh()
+                        },
+                        requestDeletion = { review, name, confirmed ->
+                            if (provisioning.submitDeletion(review, name, confirmed)) {
+                                open(STORAGE_AUTHORIZATION)
+                                true
+                            } else {
+                                provisioning.refresh()
+                                false
+                            }
                         })
                     route == STORAGE_AUTHORIZATION -> {
                         val payload = provisioning.payload()
