@@ -24,7 +24,8 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto | Native SSH terminal and optional key registration (2026-12-20 06:29:07 UTC) | android/ including descendants, install.sh, deploy/ssh/ and tests/ssh/ including descendants, README.md, docs/ssh-setup.md, docs/backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/native-ssh | In progress | 2026-12-20 06:29:07 UTC |
+| Codex/ship-services-processes | Integrate Services and Processes into master (2026-12-20 06:49:49 UTC) | server/internal/nexora/{api.go,services.go,services_test.go,processes.go,processes_test.go}, android/app/src/main/java/io/nexora/mock/{NexoraApp.kt,ServerMetrics.kt,auth/{PairedApi.kt,PairedAuthRepository.kt},system/LiveServicesScreen.kt,extras/LiveProcesses.kt}, android/app/src/test/java/io/nexora/mock/{system/LiveServicesTest.kt,extras/LiveProcessesTest.kt}, docs/service-management.md, docs/backend-api.md and NEXORA_CONTEXT.md (Services and Processes sections only) | codex/integrate-services-processes | Owner-approved narrow integration scope. | 2026-12-20 06:49:49 UTC |
+| Codex/rinto | Native SSH terminal and optional key registration (2026-12-20 06:29:07 UTC) | android/ including descendants except owner-approved Services and Processes paths, install.sh, deploy/ssh/ and tests/ssh/ including descendants, README.md, docs/ssh-setup.md, docs/backend-api.md and NEXORA_CONTEXT.md except Services and Processes sections, NEXORA_COLLABORATION.md | codex/native-ssh | In progress | 2026-12-20 06:29:07 UTC |
 
 ## Handle conflicts
 
