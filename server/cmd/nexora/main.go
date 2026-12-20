@@ -19,6 +19,7 @@ import (
 	"nexora/server/internal/cpu"
 	"nexora/server/internal/files"
 	"nexora/server/internal/nexora"
+	"nexora/server/internal/podman"
 )
 
 func main() {
@@ -28,13 +29,18 @@ func main() {
 }
 
 func run() error {
-	mode := flag.String("mode", "serve", "serve, check, admin-status or provision-admin")
+	mode := flag.String("mode", "serve", "serve, check, admin-status, provision-admin, podman-broker or podman-policy-check")
 	configPath := flag.String("config", "/etc/nexora/config.json", "server configuration path")
 	dbPath := flag.String("db", "/var/lib/nexora-data/nexora.db", "administrator and session database")
 	tlsDir := flag.String("tls-dir", os.Getenv("CREDENTIALS_DIRECTORY"), "directory with HTTPS credentials")
 	fileRootsPath := flag.String("file-roots", "", "authorized Files roots JSON (defaults to an optional files.json credential)")
 	flag.Parse()
 	switch *mode {
+	case "podman-policy-check":
+		_, err := podman.OpenPolicy(podman.PolicyPath)
+		return err
+	case "podman-broker":
+		return runPodmanBroker()
 	case "check", "serve":
 		config, err := nexora.ReadConfig(*configPath)
 		if err != nil {
@@ -74,7 +80,8 @@ func run() error {
 			return errors.New("provision the initial administrator before starting the server")
 		}
 		address := net.JoinHostPort(config.Address, "8443")
-		server := nexora.HTTPServer(address, pair, nexora.Handler(store, ca, config.Name, sampler, fileService))
+		apps := nexora.NewAppsAPI(podman.SocketClient{}, filepath.Join(filepath.Dir(*dbPath), "podman-jobs.json"))
+		server := nexora.HTTPServer(address, pair, nexora.HandlerWithApps(store, ca, config.Name, sampler, apps, fileService))
 		listener, err := net.Listen("tcp4", address)
 		if err != nil {
 			return err
@@ -157,4 +164,33 @@ func run() error {
 	default:
 		return errors.New("unknown mode")
 	}
+}
+
+func runPodmanBroker() error {
+	if os.Geteuid() != 0 || os.Getenv("LISTEN_PID") != fmt.Sprint(os.Getpid()) || os.Getenv("LISTEN_FDS") != "1" {
+		return errors.New("Podman broker must be started by its local systemd socket")
+	}
+	socket := os.NewFile(3, podman.SocketPath)
+	listener, err := net.FileListener(socket)
+	_ = socket.Close()
+	if err != nil {
+		return errors.New("could not open Podman broker socket")
+	}
+	defer listener.Close()
+	if listener.Addr().Network() != "unix" || listener.Addr().String() != podman.SocketPath {
+		return errors.New("invalid Podman broker socket")
+	}
+	policy, err := podman.OpenPolicy(podman.PolicyPath)
+	if err != nil {
+		return err
+	}
+	runtime := &podman.Runtime{
+		Contexts:  policy.Contexts,
+		Run:       podman.RunCommand,
+		Installed: podman.Installed,
+		Progress:  podman.ReportProgress,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return podman.ServeBroker(ctx, listener, runtime)
 }

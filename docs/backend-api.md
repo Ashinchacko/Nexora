@@ -124,3 +124,21 @@ Both reads require the existing administrator bearer over the paired HTTPS conne
 `GET /api/v1/processes` requires an administrator bearer token. It returns `timestamp_ms`, `total` and a `processes` array with `name`, `pid`, `start_ticks`, `owner`, nullable `cpu_percent` and nullable `rss_bytes`. The kernel comm name omits command arguments. The effective UID maps to a local account name where available and to its numeric string otherwise. Blank owner and null metrics indicate unavailable data.
 
 CPU uses the change in user plus system ticks, monotonic elapsed time and the kernel tick frequency. One saturated logical CPU is 100%. New, replaced or reset processes and gaps over 30 seconds have null CPU readings. Resident bytes come from VmRSS. Samples are collected on demand and shared for 2.5 seconds between requests. The Android client bounds the response to 4 MiB.
+
+## Podman and Apps
+
+The administrator-only Podman endpoints delegate bounded, fixed operations over a local Unix broker. See [owner policy and operations](podman.md). Launcher entries are Android-private and have no server mutation endpoint.
+
+| Method | Path suffix under `/api/v1/podman` | Scope |
+| --- | --- | --- |
+| GET | `/status` | Podman presence and configured owners with rootless flags |
+| GET | `/containers`, `/services`, `/pods`, `/images`, `/volumes`, `/networks` | One context, sanitized resource array |
+| GET | `/containers/{id}`, `/services/{id}`, `/pods/{id}` | One resource |
+| GET | `/containers/{id}/stats`, `/containers/{id}/logs`, `/services/{id}/logs` | Bounded snapshot or recent log entries |
+| POST | `/{containers,services,pods}/{id}/{start,stop,restart}` | Explicit, allowlisted action and verified result |
+| GET | `/updates` | Latest check results, checking state and recent jobs for a context |
+| POST | `/updates/check` | Request a check for one context or an optional exact container `id` |
+| POST | `/updates/apply` | Start one verified job with query keys `context` and `id` |
+| GET | `/jobs/{id}` | Last known job state |
+
+Inventory and actions require exactly one `context` query value. Resource IDs are full Podman IDs or concrete Podman-related unit names. Context IDs remain part of resource identity even when another context presents the same ID or name. Mutation requests accept an empty body or an empty JSON object. Update and job state are fetched separately from routine inventory. A scoped check produces a partial result with `all_checked` set to false. Job states are `checking`, `downloading_and_restarting`, `checking_health`, `completed` and `failed`. Unknown data remains absent or null. The Android cache is session-scoped.

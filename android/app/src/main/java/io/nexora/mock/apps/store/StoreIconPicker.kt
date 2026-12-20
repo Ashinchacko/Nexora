@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.nexora.mock.apps.data.AppCategory
 import io.nexora.mock.apps.data.AppsCatalog
 import io.nexora.mock.design.MotionOutlinedButton
 import io.nexora.mock.design.MotionTextButton
@@ -24,7 +25,7 @@ import io.nexora.mock.design.NexoraDialog
 
 /** Bundled artwork remains available offline; custom images are copied into app-private storage by the caller. */
 @Composable
-internal fun StoreIconPicker(onDismiss: () -> Unit, onSelect: (String) -> Unit, onPickImage: () -> Unit) {
+internal fun StoreIconPicker(onDismiss: () -> Unit, onSelect: (String) -> Unit, onPickImage: () -> Unit, launcherOnly: Boolean = false) {
     NexoraDialog(
         onDismissRequest = onDismiss,
         title = { Text("Choose an app icon") },
@@ -43,16 +44,27 @@ internal fun StoreIconPicker(onDismiss: () -> Unit, onSelect: (String) -> Unit, 
                     ) { Text("Choose image from device") }
                 }
                 item { Text("Or use a bundled icon", color = StoreColors.SecondaryText) }
-                items(AppsCatalog.entries.chunked(3)) { row ->
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        row.forEach { entry ->
-                            MotionOutlinedButton(
-                                onClick = { onSelect(entry.iconKey) },
-                                modifier = Modifier.size(56.dp).semantics { contentDescription = "Use ${entry.name} icon" },
-                                shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(4.dp),
-                                border = BorderStroke(1.dp, StoreColors.SecondaryText.copy(alpha = 0.4f))
-                            ) { ApplicationIcon(entry.iconKey, entry.name, size = 36.dp) }
+                if (launcherOnly) {
+                    item {
+                        ManagementActionRow("Generic app", categoryIconFor(AppCategory.Utilities)) {
+                            onSelect("generic")
+                        }
+                    }
+                    items(launcherIconCategories.entries.toList(), key = { it.key }) { (key, category) ->
+                        ManagementActionRow(category.label, categoryIconFor(category)) { onSelect(key) }
+                    }
+                } else {
+                    items(AppsCatalog.entries.chunked(3)) { row ->
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            row.forEach { entry ->
+                                MotionOutlinedButton(
+                                    onClick = { onSelect(entry.iconKey) },
+                                    modifier = Modifier.size(56.dp).semantics { contentDescription = "Use ${entry.name} icon" },
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(4.dp),
+                                    border = BorderStroke(1.dp, StoreColors.SecondaryText.copy(alpha = 0.4f))
+                                ) { ApplicationIcon(entry.iconKey, entry.name, size = 36.dp) }
+                            }
                         }
                     }
                 }

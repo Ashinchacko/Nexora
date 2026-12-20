@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.lifecycle.Lifecycle
@@ -17,17 +16,14 @@ import androidx.compose.animation.core.snap
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.material3.ripple
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -54,10 +50,10 @@ import io.nexora.mock.terminal.SshTerminalModel
 import io.nexora.mock.terminal.SshTerminalScreen
 import io.nexora.mock.auth.admin.AccountScreen
 import io.nexora.mock.auth.admin.AdministrationScreen
-import io.nexora.mock.apps.data.*
+import io.nexora.mock.apps.live.LiveAppsScreen
+import io.nexora.mock.apps.live.launcherServerId
+import io.nexora.mock.apps.live.updateEvents
 import kotlinx.coroutines.launch
-import io.nexora.mock.apps.launcher.safeWebUrl
-import io.nexora.mock.apps.store.*
 import io.nexora.mock.design.*
 import io.nexora.mock.extras.*
 import io.nexora.mock.files.data.PreferencesFilesStore
@@ -154,12 +150,8 @@ internal fun NexoraApp(
     val prefs = state.display
     val profile = state.profile?.copy(name = connection.server?.name ?: "Nexora server", address = connection.pairing.address)
     val holder = rememberSaveableStateHolder()
-    val tabHolder = rememberSaveableStateHolder()
-    val haptic = rememberNexoraHaptics()
     val shellMotion = LocalNexoraMotionEnabled.current
     var routeDirection by remember { mutableIntStateOf(1) }
-    var appsDirection by remember { mutableIntStateOf(1) }
-    var tabDirection by remember { mutableIntStateOf(1) }
     var systemSection by rememberSaveable(profile?.id) { mutableStateOf("Services") }
     var stack by rememberSaveable { mutableStateOf(arrayListOf("Home")) }
     val storage = key(profile?.id) {
@@ -170,7 +162,6 @@ internal fun NexoraApp(
         model.metrics.forSession(auth.session.id, connection.pairing)
     }
     val raid by metrics.storage.collectAsStateWithLifecycle()
-    val appState = storage?.apps?.state?.collectAsStateWithLifecycle()?.value
     val scope = rememberCoroutineScope()
     val projection = remember(storage, model.demo) { storage?.let { AppsDemoProjection(model.demo, it.apps, scope) } }
     val projected = projection?.state?.collectAsStateWithLifecycle()?.value ?: demo
@@ -179,24 +170,11 @@ internal fun NexoraApp(
     var requestedPermission by rememberSaveable { mutableStateOf(permissionPrefs.getBoolean("requested", false)) }
     var pendingTestProfile by rememberSaveable { mutableStateOf<String?>(null) }
     var linkedNic by rememberSaveable { mutableStateOf<String?>(null) }
-    var appTab by rememberSaveable(profile?.id) { mutableIntStateOf(0) }
-    var category by rememberSaveable(profile?.id) { mutableStateOf<AppCategory?>(null) }
-    var allApps by rememberSaveable(profile?.id) { mutableStateOf(false) }
-    var detailId by rememberSaveable(profile?.id) { mutableStateOf<String?>(null) }
-    var installingId by rememberSaveable(profile?.id) { mutableStateOf<String?>(null) }
-    var addScreen by rememberSaveable(profile?.id) { mutableStateOf<AddAppChoice?>(null) }
-    var addSheet by rememberSaveable(profile?.id) { mutableStateOf(false) }
-    var pickedMetadata by remember(profile?.id) { mutableStateOf<LocalAppMetadata?>(null) }
-    var pickerError by remember(profile?.id) { mutableStateOf<String?>(null) }
-    var pickerBusy by remember(profile?.id) { mutableStateOf(false) }
-    var pickedIcon by remember(profile?.id) { mutableStateOf<String?>(null) }
-    val profileHash = remember(profile?.id) { profile?.id?.let(::appIconProfileHash) }
-    var query by rememberSaveable(profile?.id) { mutableStateOf("") }
-    var managedId by remember(profile?.id) { mutableStateOf<String?>(null) }
-    var removeId by rememberSaveable(profile?.id) { mutableStateOf<String?>(null) }
+    val appsServerId = launcherServerId(connection.pairing)
+    var appTab by rememberSaveable(appsServerId) { mutableIntStateOf(0) }
+    var appsShortcut by rememberSaveable(appsServerId) { mutableIntStateOf(0) }
     var appMessage by remember { mutableStateOf("") }
     val appSnackbar = remember(profile?.id) { SnackbarHostState() }
-    var pendingInstalls by rememberSaveable(profile?.id) { mutableStateOf(arrayListOf<String>()) }
     val restored = remember(stack, raid.devices, raid.loading, raid.error) {
         // Preserve a pending route until the authenticated inventory is available.
         if (raid.loading || raid.error != null) stack else restoreRoutes(stack,
@@ -315,16 +293,7 @@ internal fun NexoraApp(
             "podman", "apps", "app-updates" -> {
                 switchRoot(Destination.Apps)
                 // Explicit shortcuts open their target tab. Ordinary tab switches keep the current Apps page.
-                category = null
-                allApps = false
-                detailId = null
-                installingId = null
-                addScreen = null
-                addSheet = false
-                pickedMetadata = null
-                pickerError = null
-                pickedIcon = null
-                removeId = null
+                appsShortcut++
                 appTab = when (link.destination) { "podman" -> 3; "app-updates" -> 2; else -> 0 }
                 listOf("Apps")
             }
@@ -398,19 +367,6 @@ internal fun NexoraApp(
         }
     }
     PredictiveBackHandler(enabled = stack.size > 1 && profile != null) { events -> previewBack(events, ::back) }
-    val appsNested = route == "Apps" && profile != null &&
-        (installingId != null || detailId != null || category != null || allApps || addScreen != null)
-    fun backInApps() {
-        appsDirection = -1
-        when {
-            installingId != null -> installingId = null
-            detailId != null -> detailId = null
-            category != null -> category = null
-            allApps -> allApps = false
-            addScreen != null -> { addScreen = null; pickedMetadata = null; pickerError = null; pickedIcon = null }
-        }
-    }
-    PredictiveBackHandler(enabled = appsNested) { events -> previewBack(events, ::backInApps) }
     val isSection = route in sections || route == FAILED
     val isRoot = route in listOf("Home", "Apps", "Files", "Terminal") || isSection
     val inspected = route.substringAfter(':')
@@ -428,45 +384,18 @@ internal fun NexoraApp(
         HomeAction.FailedServices -> { holder.removeState("${profile?.id}:$FAILED"); open(FAILED) }
         else -> open(event.name)
     } }
-    LaunchedEffect(appState, pendingInstalls) {
-        // Actions publish before lifecycle collection may recompose; never finish against a stale snapshot.
-        val snapshot = storage?.apps?.state?.value ?: appState ?: return@LaunchedEffect
-        val activeIds = StoreProjection.list(snapshot).filter { it.state in setOf(
-            StoreState.Preparing, StoreState.Downloading, StoreState.Installing,
-            StoreState.FinishingSetup, StoreState.Updating) }.map { it.catalogId }
-        val trackedIds = (pendingInstalls + activeIds).distinct()
-        val tracked = trackedIds.associateWith { StoreProjection.one(snapshot, it) }
-        val finished = tracked.filterValues { app ->
-            app == null || app.state in setOf(StoreState.Installed, StoreState.UpdateAvailable, StoreState.Available, StoreState.Failed)
-        }
-        val pending = ArrayList(trackedIds - finished.keys)
-        if (pendingInstalls != pending) pendingInstalls = pending
-        if (installingId in finished.keys) {
-            appsDirection = -1
-            installingId = null
-        }
-        val completed = finished.values.filterNotNull().filter { it.state == StoreState.Installed }
-        if (completed.isNotEmpty()) haptic(HapticFeedbackType.Confirm)
-        val failed = finished.values.firstOrNull { it?.state == StoreState.Failed }
-        when {
-            completed.size == 1 -> appMessage = "${completed.single().name} is ready."
-            completed.size > 1 -> appMessage = "${completed.size} apps are ready."
-            failed != null -> appMessage = "${failed.name} could not finish. Open Apps to retry."
-        }
-    }
     LaunchedEffect(appMessage) {
         if (appMessage.isNotBlank()) {
             appSnackbar.showSnackbar(appMessage)
             appMessage = ""
         }
     }
-    CompositionLocalProvider(LocalAppIconProfileHash provides profileHash) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(appSnackbar) },
         topBar = {
             Column {
-            if (appsNested || route in notificationRoutes) Spacer(Modifier.statusBarsPadding())
+            if (route in notificationRoutes) Spacer(Modifier.statusBarsPadding())
             else Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 2.dp).heightIn(min = 50.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (isRoot || profile == null) {
                     Icon(painterResource(R.drawable.nexora_icon), null, Modifier.size(32.dp), tint = Color.Unspecified)
@@ -515,7 +444,7 @@ internal fun NexoraApp(
                 powerMessage, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
-            if (route != "Terminal" && route != "Files" && !cpuDetail && !memoryDetail && !networkDetail &&
+            if (route != "Apps" && route != "Terminal" && route != "Files" && !cpuDetail && !memoryDetail && !networkDetail &&
                 !storageRoute && !servicesRoute && !processesRoute) Text(
                 if (route == "Home" || route == "Hardware") "Live resources · Management in preview" else "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
@@ -569,229 +498,20 @@ internal fun NexoraApp(
                 when {
                     route == "Home" -> HomeScreen(projected, connection, network, prefs.storageId,
                         { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, raid, ::inspectStorage, cpu = cpu, memory = memory)
-                    route == "Apps" -> if (storage != null && appState != null) {
-                        val actions: AppsStoreActions = storage.apps as AppsStoreActions
-                        val rows = remember(appState) { StoreProjection.list(appState) }
-                        val catalogRows = remember(rows) { rows.filter { AppsCatalog.find(it.catalogId) != null } }
-                        fun appFor(id: String?) = id?.let { key -> rows.firstOrNull { it.catalogId == key || it.installedId == key } }
-                        val installingApp = appFor(installingId)
-                        val detailApp = appFor(detailId)
-                        val displayedCategory = category
-                        val appsScene = when {
-                            installingApp != null -> "installation:${installingApp.catalogId}"
-                            detailApp != null -> "detail:${detailApp.catalogId}"
-                            displayedCategory != null -> "category:${displayedCategory.name}"
-                            allApps -> "catalog"
-                            addScreen != null -> "add:$addScreen"
-                            else -> "tabs"
-                        }
-                        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-                            if (uri != null && addScreen == AddAppChoice.LocalApp) {
-                                pickedMetadata = null; pickerError = null; pickerBusy = true
-                                scope.launch {
-                                    val result = readPickedApp(context, uri)
-                                    if (addScreen == AddAppChoice.LocalApp) {
-                                        pickedMetadata = result
-                                        pickerError = if (result == null) "Unsupported or invalid file. Choose an APK, Arch package, or compatible demo manifest." else null
-                                    }
-                                    pickerBusy = false
-                                }
-                            }
-                        }
-                        val iconPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-                            val hash = profileHash
-                            val form = addScreen
-                            if (uri != null && hash != null && form != null) scope.launch {
-                                val icon = copyPickedAppIcon(context, uri, hash)
-                                if (addScreen == form) {
-                                    if (icon != null) pickedIcon = icon else appMessage = "Choose a raster image up to 2 MB and 4096 pixels."
-                                }
-                            }
-                        }
-                        fun launchApp(id: String) { appFor(id)?.let { app ->
-                            if (app.kind == AppKind.WebShortcut && safeWebUrl(app.website)) {
-                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(app.website)).addCategory(Intent.CATEGORY_BROWSABLE)) }
-                                    .onFailure { appMessage = "No browser is available." }
-                            } else appMessage = "${app.name} is a preview app and cannot be launched."
-                        } }
-                        fun openWebsite(url: String) {
-                            if (!safeWebUrl(url)) {
-                                appMessage = "This app does not have a valid website."
-                            } else {
-                                runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
-                                }.onFailure { appMessage = "No browser is available." }
-                            }
-                        }
-                        fun openApp(app: StoreApp) {
-                            if (app.kind == AppKind.WebShortcut) openWebsite(app.website)
-                            else appMessage = "${app.name} is a preview app and cannot be launched."
-                        }
-                        fun showApp(id: String) {
-                            appsDirection = 1
-                            val app = appFor(id)
-                            if (app?.state in setOf(StoreState.Preparing, StoreState.Downloading, StoreState.Installing, StoreState.FinishingSetup, StoreState.Updating)) installingId = id
-                            else detailId = id
-                        }
-                        fun updateApp(id: String) {
-                            appsDirection = 1
-                            val result = actions.update(id)
-                            if (result.success) {
-                                pendingInstalls = ArrayList((pendingInstalls + id).distinct())
-                                installingId = id
-                            } else appMessage = result.message
-                        }
-                        fun installApp(id: String) {
-                            appsDirection = 1
-                            if (appFor(id)?.state == StoreState.UpdateAvailable) {
-                                updateApp(id)
-                            } else {
-                                val result = actions.install(id)
-                                if (result.success) {
-                                    pendingInstalls = ArrayList((pendingInstalls + id).distinct())
-                                    installingId = id
-                                } else appMessage = result.message
-                            }
-                        }
-                        fun cancelInstall(id: String) {
-                            val result = actions.cancel(id)
-                            if (result.success) {
-                                pendingInstalls = ArrayList(pendingInstalls - id)
-                                installingId = null
-                                appMessage = "Operation canceled."
-                            } else appMessage = result.message
-                        }
-                        LaunchedEffect(detailId, detailApp) {
-                            if (detailId != null && detailApp == null) detailId = null
-                        }
-                        MotionDestination(appsScene, appsDirection, content, NexoraMotion.Smooth) {
-                            tabHolder.SaveableStateProvider("${profile.id}:Apps:$appsScene") {
-                            when {
-                                installingApp != null -> InstallationScreen(installingApp, ::backInApps,
-                                    { cancelInstall(installingApp.catalogId) }, content)
-                                detailApp != null -> AppDetailScreen(
-                                    app = detailApp,
-                                    onBack = ::backInApps,
-                                    onInstall = { installApp(detailApp.catalogId) },
-                                    onOpen = { openApp(detailApp) },
-                                    onManage = { managedId = detailApp.catalogId },
-                                    onWishlist = {},
-                                    onOpenWebsite = { openWebsite(detailApp.website) },
-                                    modifier = content,
-                                )
-                                displayedCategory != null -> CategoryScreen(
-                                    displayedCategory, catalogRows.filter { it.category == displayedCategory }, ::backInApps,
-                                    { showApp(it) }, ::installApp, content, onLaunch = ::launchApp)
-                                allApps -> Column(content) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        MotionTextButton(onClick = ::backInApps) { Text("Back") }
-                                        Text("All apps", style = MaterialTheme.typography.titleLarge)
-                                    }
-                                    LazyColumn(contentPadding = PaddingValues(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        browseAppItems(catalogRows, { showApp(it) }, ::installApp, ::launchApp)
-                                    }
-                                }
-                                addScreen == AddAppChoice.WebApp -> AddWebAppScreen(::backInApps, { name, url, iconKey ->
-                                    val result = actions.saveWebApp(name, url, iconKey, onHome = false)
-                                    appMessage = if (result.success) "$name added." else result.message
-                                    if (result.success) backInApps()
-                                }, content, onPickIcon = { iconPicker.launch("image/*") }, selectedIconKey = pickedIcon)
-                                addScreen == AddAppChoice.LocalApp -> AddLocalAppScreen(
-                                    onBack = ::backInApps,
-                                    // Providers may label Arch packages as generic binary data; validation is strict.
-                                    onPickFile = { if (!pickerBusy) picker.launch(arrayOf("*/*")) },
-                                    pickedName = pickedMetadata?.fileName,
-                                    onAdd = { name, iconKey ->
-                                        val result = pickedMetadata?.let { storage.apps.importLocalApp(it, name, iconKey) }
-                                            ?: AppsResult(false, "Choose a supported file first.")
-                                        appMessage = if (result.success) "$name added." else "This file is incompatible or conflicts with an existing app. Choose another file."
-                                        if (result.success) {
-                                            backInApps()
-                                            val imported = result.id?.let { StoreProjection.one(storage.apps.state.value, it) }
-                                            if (imported?.installedId == null && imported != null) {
-                                                pendingInstalls = ArrayList((pendingInstalls + imported.catalogId).distinct())
-                                                installingId = imported.catalogId
-                                            }
-                                        }
-                                    },
-                                    modifier = content,
-                                    pickedType = pickedMetadata?.type?.let { when (it.name) {
-                                        "AndroidApk" -> "Android app (simulated)"
-                                        "ArchPackage" -> "Arch package (simulated)"
-                                        else -> "Nexora demo manifest"
-                                    } },
-                                    validationError = if (pickerBusy) "Reading file…" else pickerError,
-                                    onPickIcon = { iconPicker.launch("image/*") }, selectedIconKey = pickedIcon,
-                                )
-                                else -> Column(content) {
-                                    Text(
-                                        "Apps", modifier = Modifier.padding(start = 14.dp, top = 4.dp, bottom = 8.dp),
-                                        style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold,
-                                    )
-                                    NexoraSegments(
-                                        listOf("Installed", "Discover", "Updates", "Podman"), appTab, {
-                                            tabDirection = it.compareTo(appTab)
-                                            appTab = it
-                                        },
-                                        Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-                                    )
-                                    MotionDestination(appTab, tabDirection, Modifier.weight(1f).fillMaxWidth()) {
-                                    tabHolder.SaveableStateProvider("${profile.id}:Apps:tab:$appTab") {
-                                    val tabContent = Modifier.fillMaxSize()
-                                    when (appTab) {
-                                        0 -> InstalledScreen(StoreProjection.installed(appState), ::launchApp, { managedId = it }, { addSheet = true }, tabContent, onDetails = { showApp(it) })
-                                        1 -> DiscoverScreen(catalogRows, query, { query = it }, { appsDirection = 1; category = it }, { appsDirection = 1; allApps = true }, { showApp(it) }, ::installApp, tabContent, onLaunch = ::launchApp)
-                                        2 -> UpdatesScreen(StoreProjection.updates(appState), ::updateApp, {
-                                            val result = actions.updateAll()
-                                            if (result.success) {
-                                                appsDirection = 1
-                                                val ids = StoreProjection.updates(storage.apps.state.value).filter { it.state == StoreState.Updating }.map { it.catalogId }
-                                                pendingInstalls = ArrayList((pendingInstalls + ids).distinct())
-                                                installingId = ids.firstOrNull()
-                                            } else appMessage = result.message
-                                        }, tabContent, recentlyUpdated = StoreProjection.recentlyUpdated(appState))
-                                        3 -> PodmanScreen(storage.apps, tabContent) { appMessage = it }
-                                    }
-                                    }
-                                    }
-                                }
-                            }
-                            }
-                        }
-                        if (addSheet) AddAppSheet(onDismiss = { addSheet = false }, onChoose = { choice ->
-                            appsDirection = 1
-                            addSheet = false
-                            when (choice) {
-                                AddAppChoice.Browse -> { query = ""; appTab = 1 }
-                                AddAppChoice.WebApp, AddAppChoice.LocalApp -> addScreen = choice
-                            }
-                        })
-                        appFor(managedId)?.let { app ->
-                            AppManagementSheet(app, onDismiss = { managedId = null }, onAction = { selection ->
-                                managedId = null
-                                when (selection) {
-                                    ManageAction.Open -> openApp(app)
-                                    ManageAction.Info -> detailId = app.catalogId
-                                    ManageAction.Update -> updateApp(app.catalogId)
-                                    ManageAction.Restart -> {
-                                        val result = actions.restart(app.catalogId)
-                                        appMessage = if (result.success) "${app.name} restarted." else result.message
-                                    }
-                                    ManageAction.Remove -> removeId = app.catalogId
-                                }
-                            })
-                        }
-                        appFor(removeId)?.let { app ->
-                            AppRemovalDialog(app, onDismiss = { removeId = null }, onConfirm = {
-                                val result = actions.remove(app.catalogId)
-                                appMessage = if (result.success) "${app.name} removed." else result.message
-                                if (result.success) {
-                                    removeId = null
-                                    if (detailId == app.catalogId && appTab == 0) detailId = null
-                                }
-                            })
-                        }
-                    } else LinearProgressIndicator(Modifier.fillMaxWidth())
+                    route == "Apps" -> key(appsShortcut) {
+                        LiveAppsScreen(
+                            sessionId = auth.session.id,
+                            serverId = appsServerId,
+                            repository = model.liveApps,
+                            appTab = appTab,
+                            onTabChange = { appTab = it },
+                            modifier = content,
+                            onMessage = { appMessage = it },
+                            onUpdateSnapshot = { snapshot ->
+                                updateEvents(snapshot, appsServerId, profile.name).forEach(notifications::accept)
+                            },
+                        )
+                    }
                     route == "Terminal" -> SshTerminalScreen(terminal, connection, auth.session.id, allowTerminal,
                         saveSshTarget = saveSshTarget, modifier = content)
                     route == "Settings" -> SettingsScreen(profile, prefs.theme, { theme -> model.display { it.copy(theme = theme) } }, ::open, { powerSheet = true }, content)
@@ -903,5 +623,4 @@ internal fun NexoraApp(
     }
     if (powerSheet) LivePowerSheet(connection.server?.hostname ?: connection.server?.name ?: connection.pairing.address,
         powerPending, powerMessage, loadPower, requestPower, { powerSheet = false })
-}
 }

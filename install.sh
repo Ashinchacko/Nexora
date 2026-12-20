@@ -910,6 +910,20 @@ configure_storage() {
     as_root /usr/bin/python3 -I -B "$source_dir/deploy/storage/stage.py" <&3 || return 1
 }
 
+configure_podman() {
+    heading 'Optional Podman integration'
+    if ! confirm 'Enable Nexora inventory and authorized management for Podman?'; then
+        printf '%s\n' 'Podman setup skipped.'
+        return 0
+    fi
+
+    local source_dir
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    [[ -f $source_dir/deploy/podman/install.sh ]] || { error 'Run from a complete Nexora checkout.'; return 1; }
+    ensure_arch_packages podman podman || return 1
+    as_root bash "$source_dir/deploy/podman/install.sh"
+}
+
 configure_ssh_terminal() {
     local source_dir server choice
     local -a ssh_options=()
@@ -1007,6 +1021,9 @@ main() {
     configure_ssh_terminal || return 1
     setup_tls defer-qr || return 1
     deploy_backend || return 1
+    if ! configure_podman; then
+        error 'Optional Podman setup did not complete. HTTPS pairing remains available.'
+    fi
     return "$result"
 }
 

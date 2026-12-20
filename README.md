@@ -22,6 +22,12 @@ If you approve persistence, the validated token is written atomically to `/etc/n
 
 Rerun the wizard to check a partially completed setup or replace a token after it has been validated. It leaves existing connectivity in place and asks before writing credentials or changing the peer. Stage 1 does not configure sshd, NetBird policies, or enroll other devices.
 
+### Apps and optional Podman setup
+
+Register an existing application from **Apps → Installed** by entering its browser URL. A launcher entry can link to existing containers or services, and removing it only deletes the launcher entry. **Discover** is reserved for the upcoming catalog.
+
+The Arch wizard can install Podman and enable Nexora’s local Podman broker. Existing Podman installations and Quadlet definitions are reused. An administrator explicitly authorizes each rootful or rootless owner and any allowed lifecycle or update targets. [Podman setup and supported updates](docs/podman.md)
+
 ### Optional Btrfs storage
 
 After the API step, press Enter to skip storage without inspecting disks or changing mounts or fstab. Opting in installs missing Python, btrfs-progs and util-linux tools with pacman. Use a trusted checkout. Back up all data separately and keep devices connected and idle throughout setup.
@@ -51,7 +57,7 @@ The installer locates the running NetBird systemd service and interface. It insp
 
 The Go service runs as the unprivileged `nexora` user, with read-only HTTPS credentials supplied by systemd. The binary is installed at `/usr/local/bin/nexora-server`, configuration is in `/etc/nexora/config.json`, and SQLite data is private to Nexora under `/var/lib/nexora-data/`. The installer explicitly asks to create the first administrator and reads the confirmed passphrase with terminal echo disabled. Use at least 15 characters. A rerun preserves the administrator and CA. The installer verifies the candidate before replacing the working binary and restores deployed files if activation fails.
 
-After installation, connect the phone to the same NetBird network and open Nexora. Under **Connect Server**, scan the installer QR code or enter the printed address and CA fingerprint. A valid scan starts verification automatically. Sign in with the administrator created during installation. **Remember me** encrypts the session token using Android Keystore. Nexora verifies the saved connection on startup and offers **Retry** if the server is unreachable. **Settings → Account & server connection** shows verified server details and lets you reconnect, sign out, change servers, or forget the pairing. Dashboard readings and controls are marked **Preview data**.
+After installation, connect the phone to the same NetBird network and open Nexora. Under **Connect Server**, scan the installer QR code or enter the printed address and CA fingerprint. A valid scan starts verification automatically. Sign in with the administrator created during installation. **Remember me** encrypts the session token using Android Keystore. Nexora verifies the saved connection on startup and offers **Retry** if the server is unreachable. **Settings → Account & server connection** shows verified server details and lets you reconnect, sign out, change servers, or forget the pairing. Remaining simulated dashboard controls are labeled as previews.
 
 The service retries its configured NetBird address after interface loss. If NetBird assigns a different address or interface, consult the server configuration, firewall rule, and certificate from LAN SSH or the console before deploying with the new address. Scheduled certificate renewal is deferred.
 

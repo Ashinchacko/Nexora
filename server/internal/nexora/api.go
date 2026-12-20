@@ -26,6 +26,7 @@ const Version = "0.1.0"
 type api struct {
 	cpu      *cpu.Sampler
 	files    http.Handler
+	apps     http.Handler
 	store    *Store
 	ca       []byte
 	name     string
@@ -38,7 +39,11 @@ type api struct {
 }
 
 func Handler(store *Store, ca []byte, name string, sampler *cpu.Sampler, fileService ...http.Handler) http.Handler {
-	a := &api{cpu: sampler, store: store, ca: ca, name: name, now: time.Now, hashing: make(chan struct{}, 2)}
+	return HandlerWithApps(store, ca, name, sampler, nil, fileService...)
+}
+
+func HandlerWithApps(store *Store, ca []byte, name string, sampler *cpu.Sampler, apps http.Handler, fileService ...http.Handler) http.Handler {
+	a := &api{cpu: sampler, apps: apps, store: store, ca: ca, name: name, now: time.Now, hashing: make(chan struct{}, 2)}
 	if len(fileService) != 0 {
 		a.files = fileService[0]
 	}
@@ -58,6 +63,11 @@ func (a *api) routes() http.Handler {
 	a.powerRoutes(mux)
 	a.serviceRoutes(mux)
 	a.processRoutes(mux)
+	if a.apps != nil {
+		mux.Handle("/api/v1/podman/", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+			a.apps.ServeHTTP(w, r)
+		}))
+	}
 	serveFiles := a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
 		if a.files == nil {
 			apiError(w, http.StatusServiceUnavailable, "location_unavailable")

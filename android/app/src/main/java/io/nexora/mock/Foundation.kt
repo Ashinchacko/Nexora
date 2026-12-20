@@ -7,6 +7,7 @@ import io.nexora.mock.files.data.FilesStore
 import io.nexora.mock.raid.data.RaidStore
 import io.nexora.mock.apps.data.AppsStore
 import io.nexora.mock.apps.data.MemoryAppsStore
+import io.nexora.mock.apps.live.LiveAppsRepository
 import io.nexora.mock.settings.DisplayPreferenceStore
 import io.nexora.mock.settings.DisplayPreferences
 import androidx.lifecycle.ViewModel
@@ -92,8 +93,13 @@ internal class DashboardViewModel(private val source: SnapshotSource, private va
     private val filesStore: FilesStore, private val raidStore: RaidStore, private val development: Boolean,
     private val appsStore: AppsStore = MemoryAppsStore(),
     private val defaultProfileId: String = ServerProfile.DEMO_ID,
-    val metrics: ServerMetrics) : ViewModel() {
+    val metrics: ServerMetrics, val liveApps: LiveAppsRepository) : ViewModel() {
     private val stores = mutableMapOf<String, ProfileStorage>()
+
+    override fun onCleared() {
+        liveApps.close()
+        super.onCleared()
+    }
 
     /** Reuse one inventory/authorization boundary across navigation and rotation. */
     suspend fun storageFor(profileId: String): ProfileStorage = withContext(Dispatchers.IO) {
