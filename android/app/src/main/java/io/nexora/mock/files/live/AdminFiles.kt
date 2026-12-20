@@ -97,6 +97,13 @@ internal fun adminItemPath(path: String): Boolean =
     adminFolderPath(path) && path !in adminContainerRoots && path != "/var/local" &&
         (!SftpPathPolicy.beneath(path, "/home") || path.count { it == '/' } > 2)
 
+internal fun canOfferFileDeletion(kind: RemoteEntryKind, ordinary: Boolean, administrator: Boolean): Boolean =
+    when (kind) {
+        RemoteEntryKind.File, RemoteEntryKind.Directory -> ordinary || administrator
+        RemoteEntryKind.Link -> ordinary
+        RemoteEntryKind.Other -> false
+    }
+
 internal fun adminFileReply(body: String): JSONObject {
     val response = try {
         JSONObject(body)

@@ -295,6 +295,7 @@ internal fun LiveDirectory(
     searchActive: Boolean = false,
     thumbnailFor: (suspend (FileTarget, LiveEntry) -> android.graphics.Bitmap?)? = null,
     canAdminister: (FileTarget, LiveEntry) -> Boolean = { _, _ -> false },
+    canDelete: (FileTarget, LiveEntry) -> Boolean = { _, _ -> false },
 ) {
     LazyVerticalGrid(
         columns = if (grid) GridCells.Adaptive(145.dp) else GridCells.Fixed(1),
@@ -346,8 +347,7 @@ internal fun LiveDirectory(
                                 if (entry.kind == RemoteEntryKind.File && supportedTextPreview(entry.name)) add(LiveFileAction.Edit)
                             }
                         }
-                        if (writable && entry.kind in setOf(RemoteEntryKind.File, RemoteEntryKind.Directory, RemoteEntryKind.Link))
-                            add(LiveFileAction.Delete)
+                        if (canDelete(target, entry)) add(LiveFileAction.Delete)
                         if (canAdminister(target, entry)) add(LiveFileAction.Administrator)
                     }.map { it to { action(it, target, entry) } }
                 }.orEmpty(),

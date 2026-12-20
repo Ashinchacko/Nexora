@@ -281,23 +281,6 @@ internal fun FilesScreen(
     LaunchedEffect(canList) {
         if (!canList) adminReview = null
     }
-    var managedFolder by remember(client, target, revision, canList) { mutableStateOf<FileTarget?>(null) }
-    LaunchedEffect(client, target, location, canList, freshPage, revision) {
-        managedFolder = null
-        if (!canList || !freshPage || !client.supportsManagement || target?.path != "" ||
-            location == null || location.system || location.isHome || location.mountId == null ||
-            currentPage?.writable != false || currentPage.filesystemReadOnly != false) return@LaunchedEffect
-        val folder = target.copy(path = "Files")
-        try {
-            val access = client.diagnostics(folder)
-            if (access.canWrite && access.mountId == location.mountId && access.mountPath == location.mountPath) {
-                managedFolder = folder
-            }
-        } catch (failure: LiveFilesFailure) {
-            currentCoroutineContext().ensureActive()
-            disconnected(failure)
-        }
-    }
     LaunchedEffect(client, target, scanQuery, hidden, contentAllowed) {
         val term = scanQuery ?: return@LaunchedEffect
         if (target == null || !contentAllowed) return@LaunchedEffect
@@ -459,6 +442,19 @@ internal fun FilesScreen(
         }
     }
 
+    fun canDelete(item: LiveDownload): Boolean =
+        canOfferFileDeletion(item.entry.kind, mutableRows, canAdminister(item.target, item.entry))
+
+    fun requestDelete(items: List<LiveDownload>) {
+        if (items.isEmpty() || changing || !items.all(::canDelete)) return
+        val single = items.singleOrNull()
+        if (!mutableRows && single != null) {
+            prepareAdmin(AdminFileChange(AdminFileOperation.Delete, single.target, single.entry))
+        } else if (mutableRows) {
+            delete = items
+        }
+    }
+
     fun fileAction(action: LiveFileAction, file: FileTarget, entry: LiveEntry) {
         when (action) {
             LiveFileAction.Copy -> queueClipboard(listOf(file), false)
@@ -466,7 +462,7 @@ internal fun FilesScreen(
             LiveFileAction.Duplicate -> target?.let { paste(PasteRequest(listOf(file), it, false), FileConflict.KeepBoth, false) }
             LiveFileAction.Edit -> edit = LiveDownload(file, entry)
             LiveFileAction.Extract -> extractZip(LiveDownload(file, entry))
-            LiveFileAction.Delete -> delete = listOf(LiveDownload(file, entry))
+            LiveFileAction.Delete -> requestDelete(listOf(LiveDownload(file, entry)))
             LiveFileAction.Administrator -> adminEntry = LiveDownload(file, entry)
         }
     }
@@ -498,6 +494,15 @@ internal fun FilesScreen(
                             searchActive = !searchActive
                             if (!searchActive) { query = ""; scanQuery = null }
                         })
+                    if (target != null) Tool(
+                        if (hidden) Mark.EyeOff else Mark.Eye,
+                        if (hidden) "Hide hidden files" else "Show hidden files",
+                        {
+                            hidden = !hidden
+                            scan = null
+                            selection = emptySet()
+                        },
+                    )
                     Box {
                         Tool(Mark.More, "Files options", { options = true })
                         DropdownMenu(options, { options = false }) {
@@ -509,8 +514,6 @@ internal fun FilesScreen(
                             DropdownMenuItem(text = { Text("Transfers") }, onClick = { options = false; showTransfers = true })
                             if (target != null) {
                                 DropdownMenuItem(text = { Text("Sort & display") }, onClick = { options = false; sortDialog = true })
-                                DropdownMenuItem(text = { Text(if (hidden) "Hide hidden files" else "Show hidden files") },
-                                    onClick = { options = false; hidden = !hidden })
                                 DropdownMenuItem(text = { Text("Refresh folder") }, onClick = { options = false; refresh() })
                                 DropdownMenuItem(text = { Text("Properties and permissions") }, enabled = currentPage != null,
                                     onClick = { options = false; info = FileInspection(target, permissions = true) })
@@ -591,21 +594,6 @@ internal fun FilesScreen(
                                         onSort = { sortDialog = true },
                                         onGrid = { grid = !grid }
                                     )
-                                    if (!writable && freshPage && selection.isEmpty()) {
-                                        managedFolder?.let { folder ->
-                                            MotionTextButton(onClick = { open(folder) }, modifier = Modifier.padding(horizontal = 6.dp)) {
-                                                Text("Open writable Files folder")
-                                            }
-                                        }
-                                        MotionTextButton(onClick = { info = FileInspection(target, permissions = true) },
-                                            modifier = Modifier.padding(horizontal = 6.dp)) {
-                                            Text(when {
-                                                currentPage.filesystemReadOnly == true -> "Read-only filesystem"
-                                                managedFolder != null -> "Mount root permissions"
-                                                else -> "Folder access"
-                                            })
-                                        }
-                                    }
                                     if (searchActive && selection.isEmpty()) {
                                         LiveFolderSearch(query) {
                                             query = it
@@ -638,7 +626,8 @@ internal fun FilesScreen(
                                         download = { download(selectedDownloads) },
                                         copy = if (management) {{ queueClipboard(selection.toList(), false) }} else null,
                                         cut = if (mutableRows) {{ queueClipboard(selection.toList(), true) }} else null,
-                                        delete = if (mutableRows) {{ delete = selectedDownloads }} else null,
+                                        delete = if ((mutableRows || selectedDownloads.size == 1) && selectedDownloads.size == selection.size &&
+                                            selectedDownloads.all(::canDelete)) {{ requestDelete(selectedDownloads) }} else null,
                                         permissions = if (management) {{
                                             if (selection.size == 1) info = FileInspection(selection.single(), permissions = true)
                                             else batchMode = selection.toList()
@@ -676,6 +665,7 @@ internal fun FilesScreen(
                                             searchActive = searchActive,
                                             thumbnailFor = if (contentAllowed) {{ file, entry -> thumbnails.get(client, file, entry) }} else null,
                                             canAdminister = ::canAdminister,
+                                            canDelete = { file, entry -> canDelete(LiveDownload(file, entry)) },
                                         )
                                         }
                                     }
@@ -797,10 +787,6 @@ internal fun FilesScreen(
                 adminEntry = null
                 info = FileInspection(item.target, permissions = true)
             })
-            DropdownMenuItem(text = { Text("Delete permanently", color = MaterialTheme.colorScheme.error) }, onClick = {
-                adminEntry = null
-                prepareAdmin(AdminFileChange(AdminFileOperation.Delete, item.target, item.entry))
-            })
         }
     }
     adminReview?.takeIf { foreground && adminAvailable && management }?.let { request ->
@@ -864,8 +850,10 @@ internal fun FilesScreen(
     }, changing, dismiss = { delete = emptyList() }) {
         if (!changing && management) {
             val items = delete
+            val administratorCandidate = items.singleOrNull()?.takeIf { canAdminister(it.target, it.entry) }
             changing = true
             scope.launch {
+                var administratorRequired = false
                 val failures = mutableListOf<String>()
                 var queued = 0
                 var unknown = false
@@ -878,6 +866,10 @@ internal fun FilesScreen(
                             disconnected(failure)
                             if (failure.code == "unconfirmed") {
                                 unknown = true
+                                break
+                            }
+                            if (failure.code == "delete_requires_administrator" && item == administratorCandidate) {
+                                administratorRequired = true
                                 break
                             }
                             failures += "${item.entry.name} · ${fileMessage(failure)}"
@@ -895,6 +887,10 @@ internal fun FilesScreen(
                     )
                     if (report.isNotEmpty()) notice(report.joinToString(" · "))
                 } finally { changing = false }
+                if (administratorRequired && administratorCandidate != null) {
+                    prepareAdmin(AdminFileChange(AdminFileOperation.Delete, administratorCandidate.target,
+                        administratorCandidate.entry))
+                }
             }
         }
     }

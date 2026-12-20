@@ -588,7 +588,16 @@ internal class SftpFilesClient(
                 actual.size?.let { expected.sizeKnown && it != expected.sizeBytes } == true) changedFile()
         }
         val details = inspect(channel, path)
-        if (!details.canDelete) throw LiveFilesFailure("permission_denied", details.message ?: "Linux denied deletion of this item.")
+        if (!details.canDelete) {
+            // No job has been submitted. Only this preflight verdict can offer a new sudo review.
+            val code = when {
+                details.readOnly == true -> "read_only"
+                details.protected -> "protected"
+                details.readOnly == false -> "delete_requires_administrator"
+                else -> "permission_denied"
+            }
+            throw LiveFilesFailure(code, details.message ?: "Linux denied deletion of this item.")
+        }
         submit(channel, "delete", path, args = guarded(path, details))
     }
 

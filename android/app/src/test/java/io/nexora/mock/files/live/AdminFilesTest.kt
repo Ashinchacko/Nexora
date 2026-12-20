@@ -53,6 +53,16 @@ class AdminFilesTest {
     }
 
     @Test
+    fun deletionCanOfferSudoForRegularEntriesWithoutOrdinaryDirectoryWriteAccess() {
+        assertTrue(canOfferFileDeletion(RemoteEntryKind.File, ordinary = false, administrator = adminItemPath("/example.txt")))
+        assertTrue(canOfferFileDeletion(RemoteEntryKind.Directory, ordinary = false, administrator = adminItemPath("/Storage/temp/example")))
+        assertFalse(canOfferFileDeletion(RemoteEntryKind.File, ordinary = false, administrator = adminItemPath("/etc/ssh/config")))
+        assertTrue(canOfferFileDeletion(RemoteEntryKind.Link, ordinary = true, administrator = false))
+        assertFalse(canOfferFileDeletion(RemoteEntryKind.Link, ordinary = false, administrator = true))
+        assertFalse(canOfferFileDeletion(RemoteEntryKind.Other, ordinary = true, administrator = true))
+    }
+
+    @Test
     fun jobsBindReceiptToTheReviewedRequest() {
         val expected = LiveFileJob(id, "unconfirmed", "move", null, 0, source = "/src", destination = "/dest",
             administrator = true)
