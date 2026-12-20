@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-power | Integrate Power into master (2026-12-20 06:22:30 UTC) | paths changed by a4d7b13 | codex/publish-power | In progress | 2026-12-20 06:22:30 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/ship-power published Power on master at d70268410c58b308d4a76011ac801a46ec06de2c while preserving the frontend cache and Logs tab removal. Go, installer and 148 Android JVM tests passed. No server rollout. Reservations released.
 - 2026-12-20 Codex/ship-files-views published the System and Home Files views at c90a8281df66237c72e3c8eeeb6cb83737536ffc on codex/files-storage-views. Go tests, vet, backend build, Android debug assembly and 158 JVM tests passed. Device and deployment verification pending. Files reservations released.
 - 2026-12-20 Codex/ship-power published graceful server power on codex/live-power at a4d7b1363c561bae877378aecf195118e688eb7b. Go, installer fixtures, exact policy scope and 160 Android JVM tests passed. Read-only Arch startup check passed. No VM or live power action. Reservation released.
 - 2026-12-20 Codex/rinto published unreserved Android caching, incremental graph updates and navigation state retention on codex/frontend-performance at 8057218c7f4897ecb10b9f80d1c443a52e4ddf50. Debug APK, 143 Android JVM tests and 44 Go cases passed. The 80 ms response-delay fixture reduced ten Network returns from 20 requests and 1,625 ms to zero repeat requests and immediate cached data. Phone and live NetBird measurements are pending. The System Logs tab removal and shared auth and navigation draft stay local pending owner clearance for the Power reservations. Released this task's independent Android reservation.
