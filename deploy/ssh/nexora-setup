@@ -1,0 +1,451 @@
+#!/usr/bin/python3 -I
+"""Local administrator utility for authorizing a Nexora Android SSH key."""
+
+import argparse
+import base64
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import shlex
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+
+
+OVERLAY = ipaddress.IPv4Network("100.64.0.0/10")
+KEY_TYPE = "ssh-ed25519"
+SSHD = "/usr/bin/sshd"
+SSH_KEYGEN = "/usr/bin/ssh-keygen"
+SYSTEMCTL = "/usr/bin/systemctl"
+SSH_DIR = Path("/etc/ssh")
+MANAGED_CONFIG = SSH_DIR / "nexora-sshd.conf"
+MANAGED_KEY = SSH_DIR / "nexora_host_ed25519_key"
+MANAGED_UNIT = Path("/etc/systemd/system/nexora-sshd.service")
+DIR_FLAGS = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+MAX_KEYS_BYTES = 1024 * 1024
+
+
+def command(*args, **options):
+    return subprocess.run(args, check=True, text=True, capture_output=True, timeout=10, **options).stdout
+
+
+def prompt(text):
+    print(text, end="", flush=True, file=sys.stderr)
+    value = sys.stdin.readline(4097)
+    if not value or len(value) > 4096 or not value.endswith("\n"):
+        raise ValueError("Expected one bounded line of input.")
+    return value.rstrip("\r\n")
+
+
+def say(text):
+    print(text, file=sys.stderr)
+
+
+def confirm(text):
+    # A second line already queued by a clipboard paste cannot confirm an edit.
+    if sys.stdin.isatty():
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    return prompt(text).lower() in ("y", "yes")
+
+
+def address(value):
+    result = ipaddress.IPv4Address(value)
+    if result not in OVERLAY:
+        raise ValueError("Use a NetBird overlay IPv4 address.")
+    return str(result)
+
+
+def account_for(name):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,31}", name):
+        raise ValueError("Select an existing interactive Linux username.")
+    user = pwd.getpwnam(name)
+    uid_min = 1000
+    for line in Path("/etc/login.defs").read_text().splitlines():
+        match = re.fullmatch(r"\s*UID_MIN\s+(\d+)\s*(?:#.*)?", line)
+        if match:
+            uid_min = int(match[1])
+    shells = {line.strip() for line in Path("/etc/shells").read_text().splitlines() if line.startswith("/")}
+    home = Path(user.pw_dir)
+    if (user.pw_uid < max(uid_min, 1) or user.pw_uid == 65534 or
+            not home.is_absolute() or home == Path("/") or ".." in home.parts or
+            user.pw_shell not in shells or Path(user.pw_shell).name in {"false", "nologin", "sync", "shutdown"} or
+            not os.access(user.pw_shell, os.X_OK)):
+        raise ValueError("The account is a system account or has no supported interactive login.")
+    return user
+
+
+def validated_key(line):
+    parts = line.split()
+    if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+(?: nexora-android)?", line):
+        raise ValueError("Paste one ssh-ed25519 public key with the optional nexora-android comment.")
+    blob = base64.b64decode(parts[1], validate=True)
+    if (blob != struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + blob[-32:] or
+            base64.b64encode(blob).decode() != parts[1]):
+        raise ValueError("Malformed Ed25519 public key.")
+    key = f"{KEY_TYPE} {parts[1]} nexora-android"
+    fingerprint = command(SSH_KEYGEN, "-lf", "-", "-E", "sha256", input=key + "\n").split()[1]
+    if not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fingerprint):
+        raise ValueError("OpenSSH did not confirm an Ed25519 fingerprint.")
+    return key, fingerprint
+
+
+def effective_lines(user, peer, server, port, config_path=None):
+    match = f"user={user},host={peer},addr={peer},laddr={server},lport={port}"
+    options = ("-f", str(config_path)) if config_path else ()
+    return command(SSHD, *options, "-T", "-C", match).splitlines()
+
+
+def settings(lines):
+    return dict(line.split(None, 1) for line in lines if " " in line)
+
+
+def key_path(user, config):
+    if config.get("authorizedkeyscommand", "none") != "none":
+        raise ValueError("An AuthorizedKeysCommand is configured. Have its administrator register the key.")
+    home = Path(user.pw_dir)
+    for candidate in shlex.split(config.get("authorizedkeysfile", "")):
+        replacements = {"%": "%", "h": str(home), "u": user.pw_name, "U": str(user.pw_uid)}
+        try:
+            expanded = re.sub(r"%(.)", lambda m: replacements[m[1]], candidate)
+        except KeyError:
+            continue
+        if candidate == "none" or "%" in expanded or any(c in expanded for c in "*?["):
+            continue
+        path = home / expanded
+        if path.is_relative_to(home) and path != home and ".." not in path.parts:
+            return path
+    raise ValueError("sshd has no supported plain AuthorizedKeysFile inside the selected user's home.")
+
+
+def check_config(user, peer, server, port, config_path=None):
+    options = ("-f", str(config_path)) if config_path else ()
+    command(SSHD, *options, "-t")
+    lines = effective_lines(user.pw_name, peer, server, port, config_path)
+    config = settings(lines)
+    disabled = ("passwordauthentication", "kbdinteractiveauthentication", "hostbasedauthentication",
+                "gssapiauthentication", "kerberosauthentication", "permitemptypasswords")
+    required = {"pubkeyauthentication": "yes", "permittty": "yes", "forcecommand": "none",
+                "chrootdirectory": "none", "strictmodes": "yes"}
+    root = settings(effective_lines("root", peer, server, port, config_path))
+    if (any(config.get(name, "no") != "no" for name in disabled) or
+            any(config.get(name) != value for name, value in required.items()) or
+            config.get("authenticationmethods") not in ("any", "publickey") or
+            root.get("permitrootlogin") != "no" or
+            KEY_TYPE not in config.get("hostkeyalgorithms", "").split(",") or
+            KEY_TYPE not in config.get("pubkeyacceptedalgorithms", "").split(",") or
+            config.get("refuseconnection", "no") != "no"):
+        raise ValueError("Effective sshd policy for this NetBird peer must permit key-only interactive access, "
+                         "disable root login and accept Ed25519. Have the SSH administrator review it from a separate console.")
+    if config.get("usedns", "no") != "no":
+        raise ValueError("Hostname-based SSH matching needs administrator review. Use address-based policy for Nexora.")
+    # sshd -T lists repeated keys on separate lines. Reject ambiguous configured Ed25519 identities.
+    hostkeys = set()
+    for line in lines:
+        if line.startswith("hostkey "):
+            private = line.removeprefix("hostkey ")
+            if not Path(private).is_file():
+                continue
+            public = command(SSH_KEYGEN, "-y", "-f", private, stdin=subprocess.DEVNULL).strip()
+            if public.split()[0] == KEY_TYPE:
+                hostkeys.add(validated_key(" ".join(public.split()[:2]))[1])
+    if len(hostkeys) != 1:
+        raise ValueError("Exactly one configured Ed25519 host key is required. Existing host keys are unchanged.")
+    if str(port) not in {line.removeprefix("port ") for line in lines if line.startswith("port ")}:
+        raise ValueError("The requested port was not found in the effective SSH configuration.")
+    if config_path and {line.removeprefix("listenaddress ") for line in lines if line.startswith("listenaddress ")} != {f"{server}:{port}"}:
+        raise ValueError("The managed SSH service must listen only on the configured NetBird endpoint.")
+    return key_path(user, config), hostkeys.pop()
+
+
+def check_listener(server, port, host):
+    # A local scan transmits no credentials. It corroborates the configured key
+    # against the listener, and cannot supply a new trusted fingerprint.
+    observed = command("/usr/bin/ssh-keyscan", "-T", "3", "-p", str(port), "-t", "ed25519", server)
+    offered = {validated_key(" ".join(row.split()[1:3]))[1]
+               for row in observed.splitlines() if row.split()[1:2] == [KEY_TYPE]}
+    if offered != {host}:
+        raise ValueError("The NetBird listener does not offer the configured Ed25519 host key.")
+
+
+def bootstrap_listener(user, peer, server, port):
+    for unit in ("sshd.service", "sshd.socket", MANAGED_UNIT.name):
+        for check in ("is-active", "is-enabled"):
+            result = subprocess.run((SYSTEMCTL, check, "--quiet", unit), timeout=10)
+            if result.returncode == 0:
+                raise ValueError("An OpenSSH service already runs or starts at boot. Its configuration was preserved.")
+    if command("/usr/bin/ss", "-H", "-ltn", f"sport = :{port}").strip():
+        raise ValueError("The SSH port is already in use. Its listener was preserved.")
+    if os.path.lexists(MANAGED_CONFIG) or os.path.lexists(MANAGED_UNIT):
+        raise ValueError("Managed SSH files already exist. Review them from a server console.")
+    if not confirm(f"Enable a separate key-only OpenSSH service at {server}:{port} for {user.pw_name}? [y/N] "):
+        return None
+    created = []
+    activated = False
+    try:
+        # Stage in root-owned directories and publish without replacing anything.
+        with tempfile.TemporaryDirectory(prefix=".nexora-ssh-", dir=SSH_DIR) as temporary, \
+                tempfile.TemporaryDirectory(prefix=".nexora-ssh-", dir=MANAGED_UNIT.parent) as units:
+            default_key = SSH_DIR / "ssh_host_ed25519_key"
+            if default_key.is_file():
+                host_key = default_key
+            elif MANAGED_KEY.is_file():
+                host_key = MANAGED_KEY
+            else:
+                key = Path(temporary, "host")
+                command(SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-f", str(key))
+                os.link(key, MANAGED_KEY)
+                created.append(MANAGED_KEY)
+                host_key = MANAGED_KEY
+            staged_config = Path(temporary, "sshd.conf")
+            staged_config.write_text(
+                f"Port {port}\nListenAddress {server}\nHostKey {host_key}\n"
+                f"AllowUsers {user.pw_name}@100.64.0.0/10\n"
+                "AddressFamily inet\nUsePAM yes\nUseDNS no\nStrictModes yes\n"
+                "AuthenticationMethods publickey\nPubkeyAuthentication yes\n"
+                "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+                "PermitRootLogin no\nDisableForwarding yes\nPermitTTY yes\n"
+                "AuthorizedKeysFile .ssh/nexora_authorized_keys\n"
+            )
+            staged_config.chmod(0o600)
+            path, host = check_config(user, peer, server, port, staged_config)
+            staged_unit = Path(units, MANAGED_UNIT.name)
+            staged_unit.write_text(
+                "[Unit]\nDescription=Nexora NetBird-only OpenSSH\n"
+                "After=network-online.target\nWants=network-online.target\n"
+                "StartLimitIntervalSec=0\n\n[Service]\n"
+                f"ExecStartPre={SSHD} -t -f {MANAGED_CONFIG}\n"
+                f"ExecStart={SSHD} -D -f {MANAGED_CONFIG}\n"
+                "Restart=on-failure\nRestartSec=5s\n\n"
+                "[Install]\nWantedBy=multi-user.target\n"
+            )
+            staged_unit.chmod(0o644)
+            for source, dest in ((staged_config, MANAGED_CONFIG), (staged_unit, MANAGED_UNIT)):
+                os.link(source, dest)
+                created.append(dest)
+        command(SYSTEMCTL, "daemon-reload")
+        activated = True
+        command(SYSTEMCTL, "enable", "--now", MANAGED_UNIT.name)
+        check_listener(server, port, host)
+        return path, host
+    except BaseException:
+        if activated:
+            try:
+                command(SYSTEMCTL, "disable", "--now", MANAGED_UNIT.name)
+            except (OSError, subprocess.SubprocessError):
+                say("Could not stop the new service automatically. Review nexora-sshd.service from the console.")
+                raise
+        for path in reversed(created):
+            path.unlink(missing_ok=True)
+        if activated:
+            command(SYSTEMCTL, "daemon-reload")
+        raise
+
+
+def enter_directory(path, user, create):
+    fd = os.open("/", DIR_FLAGS)
+    inside = False
+    try:
+        prefix = Path("/")
+        for name in path.parts[1:]:
+            prefix /= name
+            try:
+                child = os.open(name, DIR_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                if not create or not inside:
+                    raise
+                try:
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child = os.open(name, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            inside = inside or prefix == Path(user.pw_dir)
+            entry = os.fstat(fd)
+            if (entry.st_uid != user.pw_uid if inside else entry.st_uid != 0) or entry.st_mode & 0o022:
+                raise ValueError("Unsafe authorized_keys directory ownership or permissions.")
+            if inside and prefix != Path(user.pw_dir) and entry.st_mode & 0o077:
+                raise ValueError("The authorized_keys parent directory must have mode 0700.")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_keys(fd, filename, user):
+    entry = os.stat(filename, dir_fd=fd, follow_symlinks=False)
+    if not stat.S_ISREG(entry.st_mode) or entry.st_uid != user.pw_uid or entry.st_nlink != 1 or entry.st_mode & 0o077:
+        raise ValueError("The authorized_keys file must be an owned, single-link regular file with mode 0600.")
+    opened = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    with os.fdopen(opened, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if before != entry:
+            raise ValueError("The authorized_keys file changed while being opened.")
+        data = stream.read(MAX_KEYS_BYTES + 1)
+    if len(data) > MAX_KEYS_BYTES:
+        raise ValueError("The authorized_keys file is too large for automatic editing.")
+    return data, entry
+
+
+def entries(data):
+    for line in data.splitlines(keepends=True):
+        try:
+            words = shlex.split(line.decode("utf-8"), comments=False)
+        except (UnicodeError, ValueError):
+            # Preserve every unrecognized line byte for byte.
+            yield line, None, "", False
+            continue
+        if len(words) > 1 and words[0] == KEY_TYPE:
+            yield line, words[1], " ".join(words[2:]), False
+        elif len(words) > 2 and not words[0].startswith("#") and words[1] == KEY_TYPE:
+            options = words[0].split(",")
+            managed = options[:2] == ["restrict", "pty"] and len(options) == 3 and options[2].startswith("from=")
+            yield line, words[2], " ".join(words[3:]), managed
+        else:
+            yield line, None, "", False
+
+
+def replace_keys(fd, filename, data, before):
+    temporary = ".nexora-key-" + secrets.token_hex(12)
+    try:
+        file = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        with os.fdopen(file, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if before is None:
+            os.link(temporary, filename, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        else:
+            current = os.stat(filename, dir_fd=fd, follow_symlinks=False)
+            if (current.st_ino, current.st_ctime_ns, current.st_size) != (before.st_ino, before.st_ctime_ns, before.st_size):
+                raise ValueError("The authorized_keys file changed. Retry after the other edit finishes.")
+            os.replace(temporary, filename, src_dir_fd=fd, dst_dir_fd=fd)
+        os.fsync(fd)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+
+
+def operation(action, user, path, peer, key, target):
+    fd = enter_directory(path.parent, user, action == "ssh-add-key")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            data, prior = read_keys(fd, path.name, user)
+        except FileNotFoundError:
+            data, prior = b"", None
+        parsed = list(entries(data))
+        if action == "ssh-add-key":
+            prefix = f'restrict,pty,from="{peer}" '
+            expected = (prefix + key).encode()
+            if any(body == key.split()[1] for _, body, _, _ in parsed):
+                say("This key already exists. Existing entries were preserved. Check any existing key restrictions.")
+                return any(line.rstrip(b"\r\n") == expected for line, _, _, _ in parsed)
+            separator = b"\n" if data and not data.endswith(b"\n") else b""
+            replace_keys(fd, path.name, data + separator + expected + b"\n", prior)
+            say("Public key validated. Existing authorized keys preserved. Android device authorized.")
+            return True
+
+        matches = []
+        for line, body, comment, managed in parsed:
+            if not body or not managed or comment != "nexora-android":
+                continue
+            try:
+                _, fingerprint = validated_key(f"{KEY_TYPE} {body}")
+            except (ValueError, subprocess.CalledProcessError):
+                continue
+            if action == "ssh-list-keys":
+                say(f"{fingerprint}  {comment}")
+            if fingerprint == target:
+                matches.append(line)
+        if action == "ssh-list-keys":
+            return True
+        if len(matches) != 1:
+            raise ValueError("Exactly one matching Nexora-managed key is required. No key was removed.")
+        say("Removing your last authorized key may lock you out. Keep another login or the console available.")
+        if not confirm(f"Remove {target} for {user.pw_name}? [y/N] "):
+            return False
+        replace_keys(fd, path.name, b"".join(line for line, _, _, _ in parsed if line != matches[0]), prior)
+        say("Nexora key removed. Existing unrelated entries were preserved.")
+        return True
+    finally:
+        os.close(fd)
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("action", choices=("ssh-add-key", "ssh-list-keys", "ssh-remove-key"))
+    args.add_argument("--netbird-address", help="Server's approved NetBird IPv4 address")
+    args.add_argument("--pairing-json", action="store_true", help=argparse.SUPPRESS)
+    args.add_argument("--fresh-openssh", action="store_true", help=argparse.SUPPRESS)
+    options = args.parse_args()
+    if os.geteuid() != 0:
+        raise ValueError("Run this local setup command with sudo.")
+    if not sys.stdin.isatty():
+        raise ValueError("Run the setup command from an interactive terminal.")
+    if options.pairing_json and options.action != "ssh-add-key":
+        raise ValueError("Pairing metadata is available for key registration only.")
+    default = os.environ.get("SUDO_USER", "")
+    try:
+        default = account_for(default).pw_name
+    except (KeyError, ValueError):
+        default = ""
+    user = account_for(prompt(f"Linux username{f' [{default}]' if default else ''}: ").strip() or default)
+    server = address(options.netbird_address or prompt("Server NetBird IPv4 address: ").strip())
+    peer = address(prompt("Android phone NetBird IPv4 address: ").strip())
+    if server == peer:
+        raise ValueError("The phone and server must have different NetBird addresses.")
+    port = int(prompt("SSH port [22]: ").strip() or "22")
+    if not 1 <= port <= 65535:
+        raise ValueError("Invalid SSH port.")
+    key = target = fingerprint = ""
+    config = MANAGED_CONFIG if MANAGED_CONFIG.is_file() else None
+    if options.action == "ssh-add-key":
+        bootstrap = options.fresh_openssh and config is None
+        if not bootstrap:
+            path, host = check_config(user, peer, server, port, config)
+            check_listener(server, port, host)
+        key, fingerprint = validated_key(prompt("Paste your Nexora Android SSH public key: "))
+        say(f"Linux user: {user.pw_name}\nKey type: Ed25519\nFingerprint: {fingerprint}")
+        if not confirm("Authorize this Android device? [y/N]: "):
+            return
+        if bootstrap:
+            endpoint = bootstrap_listener(user, peer, server, port)
+            if endpoint is None:
+                return
+            path, host = endpoint
+    else:
+        path = key_path(user, settings(effective_lines(user.pw_name, peer, server, port, config)))
+        if options.action == "ssh-remove-key":
+            target = prompt("Exact Nexora key fingerprint: ").strip()
+            if not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", target):
+                raise ValueError("Enter an exact SHA256 fingerprint.")
+    # All filesystem edits below the home directory run under the selected account.
+    os.initgroups(user.pw_name, user.pw_gid)
+    os.setgid(user.pw_gid)
+    os.setuid(user.pw_uid)
+    os.umask(0o077)
+    if operation(options.action, user, path, peer, key, target) and options.action == "ssh-add-key":
+        say(f"SSH login: {user.pw_name} on TCP {port}\nSSH host fingerprint: {host}")
+        if options.pairing_json:
+            print(json.dumps({"port": port, "username": user.pw_name, "host_key_algorithm": KEY_TYPE,
+                              "host_key_fingerprint": host}, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+        say(f"SSH setup stopped. {error}" if isinstance(error, (ValueError, OSError))
+            else "SSH setup stopped. Check the Linux account and OpenSSH configuration.")
+        sys.exit(1)

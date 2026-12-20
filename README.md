@@ -65,6 +65,8 @@ The local installer check verifies the service's listener, trusted health endpoi
 
 ## Installer checks
 
+For the optional native Terminal, see the [SSH setup and key management guide](docs/ssh-setup.md). It covers generating a device key before pairing, authorizing the phone on Arch, and verifying the SSH host fingerprint.
+
 ```sh
 bash -n install.sh
 bash tests/install-storage-test.sh

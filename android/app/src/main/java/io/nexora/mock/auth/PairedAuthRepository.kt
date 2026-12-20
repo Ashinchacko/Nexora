@@ -272,6 +272,22 @@ internal class PairedAuthRepository(
 
     suspend fun powerStatus(sessionId: String): JSONObject = protectedRequest(sessionId, "power/status")
 
+    suspend fun saveSshTarget(sessionId: String, target: SshTarget): AuthResult = serialized {
+        if (!hasCurrentAccess() || session?.id != sessionId) {
+            return@serialized AuthResult(false, "Verify your Nexora session before changing SSH settings.")
+        }
+        val stored = checkNotNull(connection.value)
+        val updated = stored.copy(pairing = stored.pairing.withSsh(target))
+        try {
+            vault.write(PairedRecord(updated, token.takeIf { remembered }))
+            mutableConnection.value = updated
+            AuthResult(true, "")
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            AuthResult(false, message(failure))
+        }
+    }
+
     suspend fun requestPower(sessionId: String, action: String, id: String): JSONObject {
         require(action == "reboot" || action == "shutdown")
         require(id.matches(Regex("[a-f0-9]{32}")))
@@ -490,7 +506,7 @@ private class PairingVault(context: Context) : PairingStorage {
             val record = JSONObject(bytes.toString(Charsets.UTF_8))
             val fields = record.getJSONObject("pairing")
             require(fields.getInt("version") == 1)
-            val pairing = Pairing.manual(fields.getString("address"), fields.getString("ca_fingerprint"))
+            val pairing = Pairing.stored(fields)
             val token = record.optString("token").takeIf { it.isNotEmpty() }
             require(token == null || token.matches(Regex("[A-Za-z0-9_-]{43}")))
             val ca = record.optString("ca").takeIf(String::isNotEmpty)

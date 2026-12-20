@@ -25,7 +25,7 @@ import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.PrimaryButton
 import kotlinx.coroutines.launch
 
-private enum class PairingPage { Connect, Scanner, Manual }
+private enum class PairingPage { Connect, Scanner, Manual, SshKey }
 
 @Composable
 internal fun PairingScreen(
@@ -98,8 +98,12 @@ internal fun PairingScreen(
                             modifier = Modifier.fillMaxWidth(), enabled = !busy) {
                             Text("Enter details manually")
                         }
+                        MotionTextButton(onClick = { page = PairingPage.SshKey }, enabled = !busy) {
+                            Text("SSH key setup")
+                        }
                         if (onBack != null) MotionTextButton(onClick = ::back, enabled = !busy) { Text("Back") }
                     }
+                    PairingPage.SshKey -> SshKeySetup(onContinue = ::back)
                     PairingPage.Scanner -> PairingQrScanner(
                         onPairing = { candidate ->
                             address = candidate.address

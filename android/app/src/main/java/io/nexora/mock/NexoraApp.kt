@@ -49,6 +49,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.nexora.mock.demo.ServiceStatus
 import io.nexora.mock.auth.PairedConnection
 import io.nexora.mock.auth.AuthState
+import io.nexora.mock.auth.AuthResult
+import io.nexora.mock.auth.SshTarget
+import io.nexora.mock.terminal.SshTerminalModel
+import io.nexora.mock.terminal.SshTerminalScreen
 import io.nexora.mock.auth.admin.AccountScreen
 import io.nexora.mock.auth.admin.AdministrationScreen
 import io.nexora.mock.apps.data.*
@@ -127,6 +131,9 @@ internal fun NexoraApp(
     development: Boolean,
     auth: AuthState.SignedIn,
     connection: PairedConnection,
+    terminal: SshTerminalModel,
+    allowTerminal: () -> Boolean,
+    saveSshTarget: suspend (SshTarget) -> AuthResult,
     onReconnect: () -> Unit,
     onSignOut: () -> Unit,
     onChangeServer: () -> Unit,
@@ -493,7 +500,7 @@ internal fun NexoraApp(
                 powerMessage, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
-            if (!cpuDetail && !memoryDetail && !networkDetail && !storageRoute) Text(
+            if (route != "Terminal" && !cpuDetail && !memoryDetail && !networkDetail && !storageRoute) Text(
                 if (route == "Home" || route == "Hardware") "Live resources · Management in preview" else "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
@@ -769,7 +776,8 @@ internal fun NexoraApp(
                             })
                         }
                     } else LinearProgressIndicator(Modifier.fillMaxWidth())
-                    route == "Terminal" -> DemoTerminalScreen(projection ?: model.demo, content)
+                    route == "Terminal" -> SshTerminalScreen(terminal, connection, auth.session.id, allowTerminal,
+                        saveSshTarget = saveSshTarget, modifier = content)
                     route == "Settings" -> SettingsScreen(profile, prefs.theme, { theme -> model.display { it.copy(theme = theme) } }, ::open, { powerSheet = true }, content)
                     route == "Account" || route == "Edit profile" -> AccountScreen(auth, connection, onReconnect, onSignOut, onChangeServer, onForgetServer, content)
                     route == "Administration" -> AdministrationScreen(auth, content)

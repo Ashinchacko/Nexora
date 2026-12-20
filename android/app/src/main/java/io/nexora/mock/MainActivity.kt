@@ -24,6 +24,7 @@ import io.nexora.mock.notifications.data.NotificationDispatcher
 import io.nexora.mock.notifications.data.PersistentNotificationsRepository
 import io.nexora.mock.notifications.data.PreferencesNotificationStore
 import io.nexora.mock.settings.DisplayPreferenceStore
+import io.nexora.mock.terminal.SshTerminalModel
 import io.nexora.mock.widgets.WidgetRefresh
 import io.nexora.mock.widgets.observeWidgetSnapshots
 import java.util.concurrent.atomic.AtomicBoolean
@@ -42,6 +43,7 @@ class MainActivity : ComponentActivity() {
     private val incomingLink = MutableStateFlow<NexoraLink?>(null)
     private val development get() = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
     private val auth by lazy { PairedAuthRepository.forContext(applicationContext) }
+    private val terminal by lazy { ViewModelProvider(this)[SshTerminalModel::class.java] }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         setTheme(R.style.Theme_Nexora)
@@ -71,6 +73,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             auth.state.collect {
                 model.metrics.retainOnly(auth.cachedSessionId())
+                terminal.retainOnly((it as? AuthState.SignedIn)?.session?.id?.takeIf { auth.hasCurrentAccess() })
             }
         }
         lifecycleScope.launch {
@@ -129,6 +132,7 @@ class MainActivity : ComponentActivity() {
                 ProvideNexoraMotion {
                     AuthenticatedApp(
                         model, auth, notifications, development, startup, incomingLink,
+                        terminal = terminal,
                         onLinkHandled = { incomingLink.compareAndSet(it, null) },
                         updateSystemBars = { dark ->
                             WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -146,6 +150,11 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(Intent(this, MainActivity::class.java))
         incomingLink.value = if (auth.hasCurrentAccess()) NexoraLinks.read(intent) else null
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) terminal.clear()
+        super.onStop()
     }
 
     companion object {

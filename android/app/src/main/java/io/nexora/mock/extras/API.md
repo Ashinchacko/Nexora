@@ -7,7 +7,6 @@ All composables are public in `io.nexora.mock.extras`, inherit the Material 3/Ne
 @Composable fun DemoHardwareScreen(repository: DemoRepository, modifier: Modifier = Modifier)
 @Composable fun DemoJournalScreen(repository: DemoRepository, modifier: Modifier = Modifier)
 @Composable fun DemoAppsScreen(repository: DemoRepository, modifier: Modifier = Modifier)
-@Composable fun DemoTerminalScreen(repository: DemoRepository, modifier: Modifier = Modifier)
 @Composable fun DemoFilesScreen(repository: DemoRepository, modifier: Modifier = Modifier)
 @Composable fun DemoPowerSheet(repository: DemoRepository, onDismiss: () -> Unit, modifier: Modifier = Modifier)
 ```
@@ -16,7 +15,7 @@ All composables are public in `io.nexora.mock.extras`, inherit the Material 3/Ne
 - Hardware: inventory, drive models, typed current CPU frequency/temperature, Linux-style load averages, balanced memory components.
 - Journal: shared live repository entries, unit/host/severity/text filters, UTC ISO timestamp range fields, scrollable selectable messages. Live switch pauses the journal snapshot; resuming receives current entries and follows newest at the top. Empty results are explicit. Invalid ranges show a validation message.
 - Apps: container search, image/ports/resources/restart detail, only applicable start/stop/restart/pause/resume actions. Stop requires confirmation. All operations publish shared state and journal events.
-- Terminal: a closed `DemoVerb` Kotlin sealed interface. Supported input: `help`, `status`, `services`, `processes`, `containers`, `journal`, `files`, `cat <demo-path>`, `tick <1–3600 seconds>`. `parseDemoVerb` rejects shell syntax and unknown verbs; `runDemoVerb` reads only in-memory state except explicitly advancing simulation time. No shell/process/file/network APIs exist. The transcript is selectable, scrollable, bounded and clearable.
+- The authenticated Terminal destination opens the native SSH client. The closed DemoVerb parser remains an offline test fixture.
 - The old read-only `DemoFilesScreen` is retained only as an unmounted reference. The main Files destination now uses the [persistent workspace](../files/ui/INTEGRATION.md); it does not use the terminal’s fixed in-memory file fixture.
 - Power: modal sheet with only state-applicable wake/reboot/shutdown, followed by a second explicit simulation confirmation. Result is visible; cannot affect the real host/device.
 

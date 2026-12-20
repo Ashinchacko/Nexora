@@ -45,6 +45,7 @@ import kotlinx.coroutines.delay
 import io.nexora.mock.notifications.data.PersistentNotificationsRepository
 import io.nexora.mock.monitoring.stampLabel
 import io.nexora.mock.settings.Appearance
+import io.nexora.mock.terminal.SshTerminalModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -57,6 +58,7 @@ internal fun AuthenticatedApp(
     development: Boolean,
     playStartup: Boolean,
     links: StateFlow<NexoraLink?>,
+    terminal: SshTerminalModel,
     onLinkHandled: (NexoraLink) -> Unit,
     updateSystemBars: (dark: Boolean) -> Unit,
 ) {
@@ -275,6 +277,9 @@ internal fun AuthenticatedApp(
                             CompositionLocalProvider(LocalDashboardMotionReady provides !startup) {
                                 NexoraApp(
                                     dashboard, notifications, development, signedIn, paired,
+                                    terminal = terminal,
+                                    allowTerminal = { auth.hasCurrentAccess() && auth.cachedSessionId() == signedIn.session.id },
+                                    saveSshTarget = { auth.saveSshTarget(signedIn.session.id, it) },
                                     onReconnect = ::reconnect,
                                     onSignOut = { endSession(signedIn.session.id) },
                                     onChangeServer = ::changeServer,

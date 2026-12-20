@@ -15,6 +15,7 @@ work_dir=''
 nb_status=''
 management_result='Skipped'
 expiration_result='Not read'
+pairing_ssh=''
 
 heading() {
     printf '\n%s\n' "$1"
@@ -736,6 +737,11 @@ show_pairing() {
     address="https://$ip:8443"
     printf 'Server HTTPS address: %s\nCA fingerprint: SHA256:%s\n' "$address" "$fingerprint"
     printf -v payload '{"version":1,"address":"%s","ca_fingerprint":"SHA256:%s"}' "$address" "$fingerprint"
+    if [[ -n $pairing_ssh ]]; then
+        payload=$(jq -ce --argjson ssh "$pairing_ssh" '. + {ssh: $ssh}' <<< "$payload") || return 1
+        jq -r '"SSH login: \(.username) on TCP \(.port)\nSSH host fingerprint: \(.host_key_fingerprint)"' \
+            <<< "$pairing_ssh" || return 1
+    fi
     format=ANSIUTF8
     if [[ ${NEXORA_QR_FORMAT:-} == UTF8 || ${TERM:-} == dumb || -n ${NO_COLOR:-} ]]; then
         format=UTF8
@@ -904,6 +910,51 @@ configure_storage() {
     as_root /usr/bin/python3 -I -B "$source_dir/deploy/storage/stage.py" <&3 || return 1
 }
 
+configure_ssh_terminal() {
+    local source_dir server choice
+    local -a ssh_options=()
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    [[ -f $source_dir/deploy/ssh/nexora-setup ]] || { error 'Run from a complete Nexora checkout.'; return 1; }
+    as_root install -o root -g root -m 0755 -T -- \
+        "$source_dir/deploy/ssh/nexora-setup" /usr/local/bin/nexora-setup || return 1
+    printf '\n========================================\n      NEXORA SSH TERMINAL SETUP\n========================================\n\n'
+    printf '%s\n' 'Nexora includes a secure SSH terminal for managing your Arch Linux server.' \
+        'SSH authentication uses device-generated public and private keys.' \
+        'Password authentication is not required.'
+    if ! confirm 'Would you like to configure SSH terminal access now?'; then
+        printf '%s\n' 'SSH setup skipped. Configure OpenSSH and use sudo nexora-setup ssh-add-key later.'
+        return 0
+    fi
+    if ! command -v sshd >/dev/null; then ssh_options+=(--fresh-openssh); fi
+    if ! ensure_arch_packages python3 python sshd openssh ssh-keygen openssh ssh-keyscan openssh; then
+        printf '%s\n' 'SSH dependencies could not be installed. Continuing with HTTPS pairing.' >&2
+        return 0
+    fi
+    printf '%s\n' '1. Download Nexora for Android or install the APK built from this checkout.'
+    if [[ -n ${NEXORA_ANDROID_DOWNLOAD_URL:-} ]]; then
+        printf '   %s\n' "$NEXORA_ANDROID_DOWNLOAD_URL"
+    else
+        printf '%s\n' '   See android/README.md for instructions to build a local APK.'
+    fi
+    printf '%s\n' '2. Connect your Android phone to NetBird.' \
+        '3. Open Nexora.' '4. Select SSH key setup.' '5. Press Generate SSH key.' \
+        '6. Copy or share the generated public key.' '7. Paste the public key into this terminal.' \
+        'Check that NetBird allows only the intended administrator peers to reach the SSH port.' \
+        'Review overlapping NetBird policies and preserve existing PC access. This stage leaves those policies unchanged.'
+    if ! confirm 'Have you verified the private NetBird SSH access policy?'; then
+        return 0
+    fi
+    server=$(jq -er '.ip' <<< "$nb_status") || return 1
+    if ! choice=$(as_root /usr/local/bin/nexora-setup ssh-add-key --netbird-address "$server" --pairing-json "${ssh_options[@]}" <&3); then
+        printf '%s\n' 'SSH setup did not complete. Continue with HTTPS pairing and use sudo nexora-setup ssh-add-key after reviewing OpenSSH.' >&2
+        return 0
+    fi
+    pairing_ssh=$choice
+    if [[ -n $pairing_ssh ]]; then
+        printf '%s\n' 'SSH terminal setup completed.'
+    fi
+}
+
 main() {
     local result=0
     case "${1:-}" in
@@ -952,6 +1003,7 @@ main() {
     fi
     show_summary
     configure_storage || return 1
+    configure_ssh_terminal || return 1
     setup_tls defer-qr || return 1
     deploy_backend || return 1
     return "$result"

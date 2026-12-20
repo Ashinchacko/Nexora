@@ -1,0 +1,240 @@
+package io.nexora.mock.ssh
+
+import android.content.Context
+import android.net.ConnectivityManager
+import com.jcraft.jsch.ChannelShell
+import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.HostKeyRepository
+import com.jcraft.jsch.Identity
+import com.jcraft.jsch.JSch
+import com.jcraft.jsch.JSchAlgoNegoFailException
+import com.jcraft.jsch.Logger
+import com.jcraft.jsch.Session
+import com.jcraft.jsch.SocketFactory
+import com.jcraft.jsch.UserInfo
+import io.nexora.mock.auth.Pairing
+import io.nexora.mock.auth.SshTarget
+import io.nexora.mock.auth.overlayNetwork
+import java.io.Closeable
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.crypto.signers.Ed25519Signer
+
+internal enum class SshStage { VERIFYING_HOST, AUTHENTICATING }
+
+internal class SshFailure(val kind: Kind) : IOException() {
+    enum class Kind { NO_VPN, HOST_KEY, KEY_MISSING, AUTHENTICATION, CONNECTION }
+}
+
+/**
+ * Cancel from another thread, including while the SSH library is blocked on a socket.
+ * An attempt belongs to exactly one connection and must never be reused.
+ */
+internal class SshConnectAttempt : Closeable {
+    private val lock = Any()
+    private var stopped = false
+    private var socket: Socket? = null
+
+    fun attach(opened: Socket) = synchronized(lock) {
+        if (stopped) {
+            closeQuietly(opened)
+            throw IOException("SSH connection canceled")
+        }
+        check(socket == null)
+        socket = opened
+    }
+
+    override fun close() {
+        val opened = synchronized(lock) {
+            stopped = true
+            socket.also { socket = null }
+        }
+        closeQuietly(opened)
+    }
+
+    private fun closeQuietly(socket: Socket?) {
+        try {
+            socket?.close()
+        } catch (_: IOException) {
+            // The socket is already closed or unusable.
+        }
+    }
+}
+
+internal class SshConnection(
+    private val session: Session,
+    private val channel: ChannelShell,
+    private val attempt: SshConnectAttempt,
+    val input: InputStream,
+    val errorInput: InputStream,
+    val output: OutputStream,
+) : Closeable {
+    fun resize(columns: Int, rows: Int) {
+        channel.setPtySize(columns.coerceIn(2, 500), rows.coerceIn(2, 500), 0, 0)
+    }
+
+    override fun close() {
+        attempt.close()
+        channel.disconnect()
+        session.disconnect()
+    }
+}
+
+/** Blocking API. Call connect, resize, stream operations and close off the UI thread. */
+internal class SshTransport(context: Context) {
+    private val manager = context.getSystemService(ConnectivityManager::class.java)
+    private val keys = SshKeyStore(context)
+
+    fun connect(
+        pairing: Pairing,
+        target: SshTarget,
+        columns: Int,
+        rows: Int,
+        onStage: (SshStage) -> Unit,
+        attempt: SshConnectAttempt = SshConnectAttempt(),
+    ): SshConnection {
+        require(target.hostKeyAlgorithm == SSH_ED25519)
+        val network = manager.overlayNetwork(pairing) ?: throw SshFailure(SshFailure.Kind.NO_VPN)
+        val pin = HostPin(target.hostKeyFingerprint, onStage)
+        val jsch = JSch().apply { setInstanceLogger(silentLogger) }
+        val session = jsch.getSession(target.username, pairing.ip, target.port).apply {
+            setDaemonThread(true)
+            setHostKeyRepository(pin)
+            setConfig("StrictHostKeyChecking", "yes")
+            setConfig("server_host_key", SSH_ED25519)
+            setConfig("PreferredAuthentications", "publickey")
+            setConfig("PubkeyAcceptedAlgorithms", SSH_ED25519)
+            setConfig("ssh-ed25519", "com.jcraft.jsch.bc.SignatureEd25519")
+            setConfig("xdh", "com.jcraft.jsch.bc.XDH")
+            setServerAliveInterval(15_000)
+            setServerAliveCountMax(2)
+            setSocketFactory(object : SocketFactory {
+                override fun createSocket(host: String, port: Int): Socket {
+                    check(host == pairing.ip && port == target.port)
+                    if (manager.overlayNetwork(pairing) != network) throw SshFailure(SshFailure.Kind.NO_VPN)
+                    val address = InetAddress.getByAddress(host.split('.').map { it.toInt().toByte() }.toByteArray())
+                    return network.socketFactory.createSocket().also { socket ->
+                        attempt.attach(socket)
+                        socket.connect(InetSocketAddress(address, port), CONNECT_TIMEOUT_MS)
+                    }
+                }
+
+                override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
+                override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
+            })
+        }
+        var opened = false
+        val deadline = timer.schedule({ attempt.close() }, 20, TimeUnit.SECONDS)
+        try {
+            val authenticated = keys.withSeed { seed ->
+                val identity = DeviceIdentity(seed)
+                jsch.addIdentity(identity, null)
+                try {
+                    onStage(SshStage.VERIFYING_HOST)
+                    session.connect(CONNECT_TIMEOUT_MS)
+                    // SSH uses an initial "none" probe. Refuse a server that accepts it.
+                    if (!identity.signed) throw SshFailure(SshFailure.Kind.AUTHENTICATION)
+                } finally {
+                    jsch.removeIdentity(identity)
+                }
+                true
+            }
+            if (authenticated != true) throw SshFailure(SshFailure.Kind.KEY_MISSING)
+            val shell = session.openChannel("shell") as ChannelShell
+            shell.setPtyType("xterm-256color", columns.coerceIn(2, 500), rows.coerceIn(2, 500), 0, 0)
+            val input = shell.inputStream
+            val errorInput = shell.extInputStream
+            val output = shell.outputStream
+            shell.connect(CONNECT_TIMEOUT_MS)
+            opened = true
+            return SshConnection(session, shell, attempt, input, errorInput, output)
+        } catch (failure: Exception) {
+            if (failure is SshFailure) throw failure
+            throw SshFailure(when {
+                manager.overlayNetwork(pairing) != network -> SshFailure.Kind.NO_VPN
+                pin.rejected || (failure as? JSchAlgoNegoFailException)?.algorithmName == "server_host_key" ->
+                    SshFailure.Kind.HOST_KEY
+                failure.message?.startsWith("Auth fail") == true -> SshFailure.Kind.AUTHENTICATION
+                else -> SshFailure.Kind.CONNECTION
+            })
+        } finally {
+            deadline.cancel(false)
+            if (!opened) {
+                attempt.close()
+                session.disconnect()
+            }
+        }
+    }
+
+    private companion object {
+        const val CONNECT_TIMEOUT_MS = 7_000
+        val timer = Executors.newSingleThreadScheduledExecutor { task ->
+            Thread(task, "Nexora SSH deadline").apply { isDaemon = true }
+        }
+        val silentLogger = object : Logger {
+            override fun isEnabled(level: Int) = false
+            override fun log(level: Int, message: String) = Unit
+        }
+    }
+}
+
+internal class DeviceIdentity(private val seed: ByteArray) : Identity {
+    var signed = false
+        private set
+
+    override fun getPublicKeyBlob(): ByteArray = ed25519PublicBlob(seed)
+    override fun getSignature(data: ByteArray): ByteArray = Ed25519Signer().run {
+        init(true, Ed25519PrivateKeyParameters(seed, 0))
+        update(data, 0, data.size)
+        sshEd25519Blob(generateSignature()).also { signed = true }
+    }
+    override fun getSignature(data: ByteArray, alg: String): ByteArray {
+        require(alg == SSH_ED25519)
+        return getSignature(data)
+    }
+    override fun setPassphrase(passphrase: ByteArray?) = passphrase == null
+    override fun getName() = "nexora-android"
+    override fun getAlgName() = SSH_ED25519
+    override fun isEncrypted() = false
+    override fun clear() { seed.fill(0) }
+}
+
+internal class HostPin(fingerprint: String, private val onStage: (SshStage) -> Unit) : HostKeyRepository {
+    private val pin = Base64.getDecoder().decode(fingerprint.removePrefix("SHA256:")).also { require(it.size == 32) }
+    var rejected = false
+        private set
+    private var verified = false
+
+    override fun check(host: String, key: ByteArray): Int {
+        val digest = MessageDigest.getInstance("SHA-256").digest(key)
+        val publicKeyBytes = Ed25519PrivateKeyParameters.KEY_SIZE
+        val accepted = key.size >= publicKeyBytes &&
+            key.contentEquals(sshEd25519Blob(key.copyOfRange(key.size - publicKeyBytes, key.size))) &&
+            MessageDigest.isEqual(pin, digest)
+        if (!accepted) {
+            rejected = true
+            return HostKeyRepository.CHANGED
+        }
+        if (!verified) {
+            verified = true
+            onStage(SshStage.AUTHENTICATING)
+        }
+        return HostKeyRepository.OK
+    }
+
+    override fun add(hostkey: HostKey, userinfo: UserInfo?) = Unit
+    override fun remove(host: String?, type: String?) = Unit
+    override fun remove(host: String?, type: String?, key: ByteArray?) = Unit
+    override fun getKnownHostsRepositoryID() = "Nexora pairing"
+    override fun getHostKey(): Array<HostKey> = emptyArray()
+    override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
+}

@@ -24,6 +24,8 @@ A CLI client can use the CA certificate from the server owner's terminal with cu
 curl --cacert ca.crt https://100.79.120.231:8443/api/v1/health
 ```
 
+When SSH is configured, the installer QR can include an optional `ssh` object with `port`, `username`, `host_key_algorithm` and `host_key_fingerprint`. The Ed25519 host fingerprint is an OpenSSH SHA-256 fingerprint. This metadata has no effect on HTTPS trust or authorization. The Android terminal connects directly to OpenSSH at the paired NetBird address. See the [SSH setup guide](ssh-setup.md).
+
 ## Endpoints
 
 Successful responses use HTTP 200. JSON errors have an `error` field.

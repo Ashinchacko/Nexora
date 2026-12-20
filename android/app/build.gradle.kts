@@ -31,6 +31,9 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.11.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("com.google.zxing:core:3.5.4")
+    implementation("com.github.mwiede:jsch:2.28.9")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.85")
+    implementation("org.connectbot:termlib:0.2.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
 }

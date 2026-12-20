@@ -195,50 +195,6 @@ private fun applicable(container: DemoContainer): List<ContainerAction> = when (
     stopping?.let { container -> Confirm("Stop ${container.name}?", "This changes only its simulated runtime.", { stopping = null }) { message = repository.containerAction(container.id, ContainerAction.Stop).message; stopping = null } }
 }
 
-@Composable fun DemoTerminalScreen(repository: DemoRepository, modifier: Modifier = Modifier) {
-    var input by rememberSaveable { mutableStateOf("") }
-    var transcript by rememberSaveable { mutableStateOf("Nexora local demo terminal\nNo shell, process execution, SSH or network access. Type help.\n") }
-    val scroll = rememberScrollState()
-    var followOutput by remember { mutableStateOf(false) }
-    LaunchedEffect(transcript, followOutput) {
-        if (followOutput) {
-            withFrameNanos { }
-            scroll.animateScrollTo(scroll.maxValue)
-            followOutput = false
-        }
-    }
-    Column(modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Terminal", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            MotionOutlinedButton(onClick = { input = "help" }) { Text("Help") }
-            MotionOutlinedButton(onClick = { input = "status" }) { Text("Status") }
-            MotionTextButton(onClick = { transcript = "Demo transcript cleared.\n" }) { Text("Clear") }
-        }
-        ShadedCard(Modifier.weight(1f).fillMaxWidth()) {
-            SelectionContainer(Modifier.fillMaxSize().verticalScroll(scroll)) {
-                Text(transcript, Modifier.padding(12.dp), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-            }
-        }
-        OutlinedTextField(
-            input, { if (it.length <= 256) input = it },
-            label = { Text("Demo verb") },
-            leadingIcon = { DashIcon(DashGlyph.Terminal, MaterialTheme.colorScheme.onSurfaceVariant, Modifier.size(20.dp)) },
-            textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-            shape = RoundedCornerShape(12.dp), singleLine = true, modifier = Modifier.fillMaxWidth(),
-        )
-        PrimaryButton(
-            onClick = {
-                val verb = parseDemoVerb(input)
-                val response = verb?.let { runDemoVerb(repository, it) } ?: "Unsupported demo verb. Type help; shell syntax is never executed."
-                transcript = (transcript + "\n> $input\n$response\n").takeLast(24000)
-                input = ""
-                followOutput = true
-            },
-            enabled = input.isNotBlank(), modifier = Modifier.fillMaxWidth(),
-        ) { Text("Run locally in demo") }
-    }
-}
-
 @Composable fun DemoFilesScreen(repository: DemoRepository, modifier: Modifier = Modifier) {
     val state by repository.state.collectAsStateWithLifecycle()
     var path by rememberSaveable { mutableStateOf("/") }

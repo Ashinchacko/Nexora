@@ -37,6 +37,24 @@ class PairingTest {
         }
     }
 
+    @Test fun optionalSshTargetKeepsSshTrustIndependentAndRoundTrips() {
+        val hostPin = "SHA256:" + "A".repeat(43)
+        val fields = """"port":2222,"username":"operator","host_key_algorithm":"ssh-ed25519","host_key_fingerprint":"$hostPin""""
+        val payload = """{"version":1,"ssh":{$fields},"address":"$address","ca_fingerprint":"$fingerprint"}"""
+        val paired = Pairing.qr(payload)
+        assertEquals(SshTarget(2222, "operator", "ssh-ed25519", hostPin), paired.ssh)
+        assertEquals(fingerprint, paired.fingerprint)
+        assertEquals(paired, Pairing.stored(paired.json()))
+        assertEquals(null, Pairing.manual(address, fingerprint).ssh)
+        listOf(
+            payload.replace("operator", "root"),
+            payload.replace("2222", "65536"),
+            payload.replace("ssh-ed25519", "ssh-rsa"),
+            payload.replace(hostPin, "SHA256:" + "B".repeat(43)),
+            payload.replace("\"port\":2222", "\"username\":\"operator\""),
+        ).forEach { invalid -> assertThrows(IllegalArgumentException::class.java) { Pairing.qr(invalid) } }
+    }
+
     @Test fun refusesInvalidPinsAndPayloads() {
         assertThrows(IllegalArgumentException::class.java) { Pairing.manual(address, "SHA256:123") }
         listOf("2", "\"1\"", "null").forEach { version ->
