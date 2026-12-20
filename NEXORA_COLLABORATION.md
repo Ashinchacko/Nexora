@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship-raid-rollout | Record verified RAID helper rollout (2026-12-20 16:00:50 UTC) | NEXORA_CONTEXT.md (RAID decommissioning subsection only) | codex/raid-decommission | Home-server rollout verified. Updating handoff. | 2026-12-20 16:00:50 UTC |
 | Codex/ship-files-admin (storage, helper, UI, integration) | Scoped Files administration (2026-12-20 15:04 UTC) | deploy/files-sftp/ and tests/files-sftp/ descendants, tests/test_storage_stage.py (access fixtures only), deploy/storage-provision/ and tests/storage-provision/ descendants (access integration only), deploy/storage/storage_access.py, deploy/storage/pool.py and stage.py (access only), install.sh (access only), android/app/src/{main,test}/java/io/nexora/mock/files/ descendants, android/app/src/main/java/io/nexora/mock/ssh/SftpConnection.kt, docs/file-management.md, NEXORA_CONTEXT.md (Files only) | codex/files-admin and codex/files-provision-access (provisioning-only companion) | In progress | 2026-12-20 15:04 UTC |
 
 ## Handle conflicts
