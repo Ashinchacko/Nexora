@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-checker | Isolate Arch update discovery (2026-12-20 08:30 UTC) | server/internal/nexora/updates*.go, server/cmd/nexora/main.go (owner-cleared Updates mode only), deploy/updates/ and tests/updates/ (descendants), docs/system-updates.md, NEXORA_CONTEXT.md (owner-cleared System Updates section only) | codex/isolated-update-checker | Active | 2026-12-20 08:30 UTC |
 | Codex/ship-discover | Immich Discover and rootless Compose (2026-12-20 08:29 UTC) | Apps descendants, Android SSH deployment transport, NexoraApp.kt and shared Live Apps integration paths, Android Apps tests/resources, catalog/, deploy/apps/, install.sh, deploy/podman/, server Podman and API integration, tests/apps/, README.md, docs/podman.md, docs/backend-api.md, docs/immich.md, NEXORA_CONTEXT.md | codex/discover-immich | In progress | 2026-12-20 08:29 UTC |
 
 ## Handle conflicts
@@ -53,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 08:36 UTC Codex/ship-checker verified 9e3fe246a0030c8afae92f540430b6d4584ce49c on codex/isolated-update-checker. Go tests, vet, static build, Android assembly and 178 JVM tests passed. Temporary unprivileged Home-server checker verified cache, zero updates, advisory and news access. Staged for interactive activation. Installed service and phone refresh pending. Reservations released.
 - 2026-12-20 Codex/rinto published the read-only Processes cleanup on codex/read-only-processes at 4dec1ab59b37d86053ef30270fa617fb3e24ecb1. Android debug assembly, 178 JVM tests, Go tests and vet, and the authenticated Linux procfs fixture passed. No Android device was attached. Processes reservation released.
 - 2026-12-20 Codex/rinto published integrated Arch System Updates at 488a2cc17c8753e71327f673d9c010130def94ff on codex/system-updates. Android debug assembly, 177 JVM tests, Go tests and vet, static build, 20 installer and 9 TLS fixtures, 12 update runner fixtures and installer handoff checks passed. Real Arch upgrade, logind persistence and device recovery remain unverified. System Updates reservation released.
 - 2026-12-20 07:59 UTC Codex/ship-process published and verified 936bf8d07e425555c02d3c2468e2fc0ad45f49be on codex/secure-process-control. Read-only monitoring and opt-in unprivileged SSH controls. Android debug build, 181 JVM tests, Go tests, vet, static builds and disposable signal tests passed. No deployment, live SSH, syslog delivery or phone walkthrough. Reservations released.
