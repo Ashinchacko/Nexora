@@ -24,7 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-files-overhaul | Native Files overhaul (2026-12-20 14:07 UTC) | Android files/live/ and files/ui/ descendants, ssh/SftpConnection.kt, Android Files tests, deploy/files-sftp/ and tests/files-sftp/ descendants, docs/file-management.md, NEXORA_CONTEXT.md (owner-approved appended Files section only) | codex/files-overhaul | In progress | 2026-12-20 14:07 UTC |
+| Codex/ship-files-overhaul | Native Files overhaul (2026-12-20 14:07 UTC) | Android files/live/ and files/ui/ descendants, ssh/SftpConnection.kt, Android Files tests, deploy/files-sftp/ and tests/files-sftp/ descendants, docs/file-management.md, NexoraApp.kt (Files call site), NEXORA_CONTEXT.md (owner-approved appended Files section only) | codex/files-overhaul | In progress | 2026-12-20 14:07 UTC |
 
 ## Handle conflicts
 
