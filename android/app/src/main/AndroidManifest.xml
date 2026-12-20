@@ -6,7 +6,7 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <application android:allowBackup="false" android:usesCleartextTraffic="false" android:label="Nexora" android:icon="@drawable/nexora_icon" android:theme="@style/Theme.Nexora">
-        <activity android:name=".MainActivity" android:enableOnBackInvokedCallback="true" android:exported="true" android:theme="@style/Theme.Nexora.Starting">
+        <activity android:name=".MainActivity" android:enableOnBackInvokedCallback="true" android:exported="true" android:theme="@style/Theme.Nexora.Starting" android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

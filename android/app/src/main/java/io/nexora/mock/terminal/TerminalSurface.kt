@@ -1,12 +1,18 @@
 package io.nexora.mock.terminal
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -21,6 +27,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.connectbot.terminal.ModifierManager
@@ -115,6 +123,8 @@ private val afterModifiers = listOf(
 internal fun TerminalSurface(
     buffer: TerminalBuffer,
     enabled: Boolean,
+    keyboard: TerminalKeyboard,
+    keyboardVisible: Boolean,
     onPasteRequest: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -124,55 +134,74 @@ internal fun TerminalSurface(
         onDispose { buffer.selection = null }
     }
     Column(modifier.background(Color.Black)) {
-        Terminal(
-            terminalEmulator = emulator,
-            modifier = Modifier.weight(1f).fillMaxSize(),
-            initialFontSize = 12.sp,
-            backgroundColor = Color.Black,
-            foregroundColor = Color(0xFFF4F4F4),
-            selectionBackgroundColor = Color(0xFFBDBDBD),
-            selectionForegroundColor = Color.Black,
-            keyboardEnabled = enabled,
-            showSoftKeyboard = enabled,
-            modifierManager = modifiers,
-            onSelectionControllerAvailable = { buffer.selection = it },
-            onPasteRequest = { if (enabled) onPasteRequest() },
-        )
-        Row(Modifier.fillMaxWidth().background(Color(0xFF141414))) {
-            for (key in beforeModifiers) KeyButton(key, buffer, modifiers, enabled)
-            ModifierButton("CTRL", enabled, modifiers.ctrl) { modifiers.ctrl = it }
-            ModifierButton("ALT", enabled, modifiers.alt) { modifiers.alt = it }
-            for (key in afterModifiers) KeyButton(key, buffer, modifiers, enabled)
+        Box(Modifier.weight(1f).fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = 4.dp)) {
+            Terminal(
+                terminalEmulator = emulator,
+                modifier = Modifier.fillMaxSize(),
+                initialFontSize = 12.sp,
+                backgroundColor = Color.Black,
+                foregroundColor = Color(0xFFF4F4F4),
+                selectionBackgroundColor = Color(0xFFBDBDBD),
+                selectionForegroundColor = Color.Black,
+                keyboardEnabled = enabled,
+                showSoftKeyboard = false,
+                onTerminalTap = { if (enabled) keyboard.show() },
+                modifierManager = modifiers,
+                onSelectionControllerAvailable = { buffer.selection = it },
+                onPasteRequest = { if (enabled) onPasteRequest() },
+            )
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth().background(Color(0xFF101010))) {
+            val keyWidth = (maxWidth / 8).coerceAtLeast(48.dp)
+            val restoreInput = { if (keyboardVisible) keyboard.show() }
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                for (key in beforeModifiers) KeyButton(key, buffer, modifiers, enabled, keyWidth, restoreInput)
+                ModifierButton("CTRL", enabled, modifiers.ctrl, keyWidth) { modifiers.ctrl = it; restoreInput() }
+                ModifierButton("ALT", enabled, modifiers.alt, keyWidth) { modifiers.alt = it; restoreInput() }
+                for (key in afterModifiers) KeyButton(key, buffer, modifiers, enabled, keyWidth, restoreInput)
+            }
         }
     }
 }
 
 @Composable
-private fun RowScope.KeyButton(key: ExtraKey, buffer: TerminalBuffer, modifiers: ExtraModifiers, enabled: Boolean) {
+private fun KeyButton(key: ExtraKey, buffer: TerminalBuffer, modifiers: ExtraModifiers, enabled: Boolean,
+    width: Dp, restoreInput: () -> Unit) {
     TextButton(
-        onClick = { buffer.key(key.code, modifiers.consumeMask()) },
+        onClick = { buffer.key(key.code, modifiers.consumeMask()); restoreInput() },
         enabled = enabled,
-        modifier = Modifier.weight(1f).semantics { contentDescription = key.accessibilityLabel },
+        modifier = Modifier.width(width).semantics { contentDescription = key.accessibilityLabel },
         contentPadding = PaddingValues(0.dp),
-    ) { Text(key.symbol, style = MaterialTheme.typography.labelMedium) }
+    ) { KeyLabel(key.symbol) }
 }
 
 @Composable
-private fun RowScope.ModifierButton(label: String, enabled: Boolean, checked: Boolean, update: (Boolean) -> Unit) {
-    val colors = MaterialTheme.colorScheme
+private fun ModifierButton(label: String, enabled: Boolean, checked: Boolean, width: Dp, update: (Boolean) -> Unit) {
     TextButton(
         onClick = { update(!checked) },
         enabled = enabled,
-        modifier = Modifier.weight(1f).semantics {
+        modifier = Modifier.width(width).semantics {
             stateDescription = if (checked) "Active" else "Inactive"
         },
         contentPadding = PaddingValues(0.dp),
     ) {
-        Text(
-            label,
-            color = if (checked && enabled) colors.onPrimary else Color.Unspecified,
-            style = MaterialTheme.typography.labelMedium,
-            modifier = Modifier.background(if (checked && enabled) colors.primary else Color.Transparent),
-        )
+        KeyLabel(label, checked && enabled)
     }
+}
+
+@Composable
+private fun KeyLabel(label: String, active: Boolean = false) {
+    Text(
+        label,
+        style = MaterialTheme.typography.labelMedium,
+        color = if (active) MaterialTheme.colorScheme.onPrimary else Color.Unspecified,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth()
+            .padding(horizontal = 3.dp)
+            .background(
+                if (active) MaterialTheme.colorScheme.primary else Color(0xff242424),
+                RoundedCornerShape(5.dp),
+            )
+            .padding(vertical = 3.dp),
+    )
 }
