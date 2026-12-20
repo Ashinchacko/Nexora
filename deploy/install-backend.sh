@@ -30,6 +30,7 @@ chmod 0711 "$stage"
 declare -a targets=() backups=()
 changed=no
 enabled_by_us=no
+health_enabled_by_us=no
 previously_active=no
 existing_firewall=no
 firewall_applied=no
@@ -42,6 +43,10 @@ finish() {
         printf 'Deployment failed. Restoring the previous service and files.\n' >&2
         systemctl stop nexora.service nexora-firewall.service
         if [[ $enabled_by_us == yes ]]; then systemctl disable nexora.service; fi
+        if [[ $health_enabled_by_us == yes ]]; then
+            systemctl disable --now nexora-storage-health.timer
+            systemctl stop nexora-storage-health.service
+        fi
         for ((index = ${#targets[@]} - 1; index >= 0; index--)); do
             target=${targets[index]}
             backup=${backups[index]}
@@ -145,14 +150,18 @@ nft -c -f "$stage/firewall.nft" || fail 'Could not validate the Nexora firewall 
 
 cp "$bundle/nexora.service" "$stage/nexora.service"
 cp "$bundle/nexora-firewall.service" "$stage/nexora-firewall.service"
+cp "$bundle/nexora-storage-health.timer" "$stage/nexora-storage-health.timer"
 printf '[Unit]\nWants=%s\nAfter=%s\n\n[Service]\nRestrictNetworkInterfaces=lo %s\n' \
     "$netbird_unit" "$netbird_unit" "$interface" > "$stage/netbird.conf"
 stage_exec=$(sed "s|^ExecStart=/usr/local/bin/nexora-server |ExecStart=$stage/candidate |" "$stage/nexora.service")
 printf '%s\n' "$stage_exec" > "$stage/nexora.service"
+sed "s|^ExecStart=/usr/local/bin/nexora-server |ExecStart=$stage/candidate |" \
+    "$bundle/nexora-storage-health.service" > "$stage/nexora-storage-health.service"
 # Preflight systemd syntax with the actual executable and the NetBird unit.
 mkdir "$stage/nexora.service.d"
 cp "$stage/netbird.conf" "$stage/nexora.service.d/"
-systemd-analyze verify "$stage/nexora.service" "$stage/nexora-firewall.service" "$netbird_unit"
+systemd-analyze verify "$stage/nexora.service" "$stage/nexora-firewall.service" \
+    "$stage/nexora-storage-health.service" "$stage/nexora-storage-health.timer" "$netbird_unit"
 
 publish() {
     local source=$1 target=$2 mode=$3 relative replacement backup
@@ -196,6 +205,8 @@ install -d -m 0755 "$units/nexora.service.d"
 publish "$stage/config.json" "$configuration/config.json" 0600
 publish "$stage/firewall.nft" "$configuration/firewall.nft" 0600
 publish "$stage/nexora-firewall.service" "$units/nexora-firewall.service" 0644
+publish "$bundle/nexora-storage-health.service" "$units/nexora-storage-health.service" 0644
+publish "$bundle/nexora-storage-health.timer" "$units/nexora-storage-health.timer" 0644
 publish "$stage/netbird.conf" "$units/nexora.service.d/10-netbird.conf" 0644
 publish "$stage/nexora.service" "$units/nexora.service" 0644
 
@@ -222,4 +233,6 @@ if ! systemctl is-enabled --quiet nexora.service; then
     systemctl enable nexora.service
 fi
 systemctl is-enabled --quiet nexora.service
+if ! systemctl is-enabled --quiet nexora-storage-health.timer; then health_enabled_by_us=yes; fi
+systemctl enable --now nexora-storage-health.timer
 printf 'Nexora service: active and enabled\nHTTPS certificate: verified\nAdministrator: %s\n' "$admin_state"

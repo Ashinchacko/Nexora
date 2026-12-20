@@ -152,7 +152,6 @@ internal fun NexoraApp(
         loaded
     }
     val files = storage?.files
-    val raid = storage?.raid?.state?.collectAsStateWithLifecycle()?.value
     val appState = storage?.apps?.state?.collectAsStateWithLifecycle()?.value
     val scope = rememberCoroutineScope()
     val projection = remember(storage, model.demo) { storage?.let { AppsDemoProjection(model.demo, it.apps, scope) } }
@@ -180,17 +179,35 @@ internal fun NexoraApp(
     var appMessage by remember { mutableStateOf("") }
     val appSnackbar = remember(profile?.id) { SnackbarHostState() }
     var pendingInstalls by rememberSaveable(profile?.id) { mutableStateOf(arrayListOf<String>()) }
-    val restored = remember(stack, raid?.drives, raid?.arrays) { if (raid == null) stack else restoreRoutes(stack,
-        raid.drives.mapTo(mutableSetOf()) { it.id }, raid.arrays.mapTo(mutableSetOf()) { it.id }, raid.drives.associate { it.deviceName to it.id }) }
+    val metrics = model.metrics
+    val liveStorage by metrics.storage.collectAsStateWithLifecycle()
+    val storageSnapshot = (liveStorage as? StorageUiState.Ready)?.snapshot
+    val restored = remember(stack, storageSnapshot) {
+        if (storageSnapshot == null) stack else restoreRoutes(
+            stack,
+            storageSnapshot.devices.mapTo(mutableSetOf()) { it.id },
+            storageSnapshot.arrays.mapTo(mutableSetOf()) { it.id },
+            storageSnapshot.devices.associate { it.device to it.id },
+        )
+    }
     LaunchedEffect(restored) { if (stack != restored) stack = restored }
     val route = restored.last()
+    val inspected = route.substringAfter(':')
+    val arrayDetail = route.startsWith("array:")
+    val driveDetail = route.startsWith("drive:")
+    val storageRoute = route == "Storage" || arrayDetail || driveDetail
+    var performanceDevice by rememberSaveable(route) { mutableStateOf<String?>(inspected.takeIf { driveDetail }) }
+    val storageRequest = StorageDetailRequest(inspected, arrayDetail, performanceDevice, prefs.range)
+    val storageDetail by metrics.storageDetail.collectAsStateWithLifecycle()
+    val visibleStorageDetail = storageDetail.takeIf {
+        storageSnapshot?.device(inspected) != null && it.request == storageRequest
+    }
     val cpuDetail = route == "metric:Cpu" || route == "metric:Temperature"
     val cpuRange = when {
         cpuDetail -> prefs.range
         route == "Home" -> MonitorRange.FifteenMinutes
         else -> null
     }
-    val metrics = model.metrics
     val cpu by metrics.cpu.collectAsStateWithLifecycle()
     val memory by metrics.memory.collectAsStateWithLifecycle()
     val memoryDetail = route == "metric:Ram" || route == "metric:Swap"
@@ -200,6 +217,14 @@ internal fun NexoraApp(
         else -> null
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    if (arrayDetail || driveDetail) {
+        val request by rememberUpdatedState(storageRequest)
+        LaunchedEffect(metrics, lifecycle, auth.session.id, route) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                metrics.observeStorageDetail(auth.session.id, snapshotFlow { request })
+            }
+        }
+    }
     val network by metrics.network.collectAsStateWithLifecycle()
     val networkDetail = route == "Network" || route == "metric:Network"
     if (route == "Home" || networkDetail) {
@@ -248,7 +273,13 @@ internal fun NexoraApp(
             stack = ArrayList(stack.dropLast(1))
         }
     }
-    fun inspectStorage(id: String) { val latest = storage?.raid?.state?.value; when { latest?.drive(id) != null -> open("drive:$id"); latest?.array(id) != null -> open("array:$id") } }
+    fun inspectStorage(id: String) {
+        val latest = (metrics.storage.value as? StorageUiState.Ready)?.snapshot ?: return
+        when {
+            latest.devices.any { it.id == id } -> open("drive:$id")
+            latest.arrays.any { it.id == id } -> open("array:$id")
+        }
+    }
     fun switchRoot(dest: Destination) {
         routeDirection = dest.ordinal.compareTo(rootFor(route).ordinal)
         linkedNic = null
@@ -361,10 +392,9 @@ internal fun NexoraApp(
     PredictiveBackHandler(enabled = appsNested) { events -> previewBack(events, ::backInApps) }
     val isSection = route in sections || route == FAILED
     val isRoot = route in listOf("Home", "Apps", "Files", "Terminal") || isSection
-    val inspected = route.substringAfter(':')
     val title = when {
-        route.startsWith("drive:") -> raid?.drive(inspected)?.model ?: "Drive"
-        route.startsWith("array:") -> raid?.array(inspected)?.name ?: "RAID array"
+        driveDetail -> storageSnapshot?.device(inspected)?.name ?: "Drive"
+        arrayDetail -> storageSnapshot?.device(inspected)?.name ?: "RAID array"
         route.startsWith("unit:") -> inspected
         route.startsWith("metric:") -> MonitorResource.valueOf(inspected).title
         else -> route
@@ -459,8 +489,10 @@ internal fun NexoraApp(
                     Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
                 }
             }
-            if (!cpuDetail && !memoryDetail && !networkDetail) Text(
-                if (route == "Home" || route == "Hardware") "CPU, memory and network live · Other data in preview" else "Preview data",
+            if (!cpuDetail && !memoryDetail && !networkDetail && !storageRoute) Text(
+                if (route == "Home") "Monitoring live · Host actions in preview"
+                else if (route == "Hardware") "CPU, memory and network live · Other data in preview"
+                else "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
@@ -511,7 +543,7 @@ internal fun NexoraApp(
                 val content = Modifier.fillMaxSize()
                 when {
                     route == "Home" -> HomeScreen(projected, connection, network, prefs.storageId,
-                        { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, raid, ::inspectStorage, cpu = cpu, memory = memory)
+                        { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, liveStorage, ::inspectStorage, cpu = cpu, memory = memory)
                     route == "Apps" -> if (storage != null && appState != null) {
                         val actions: AppsStoreActions = storage.apps as AppsStoreActions
                         val rows = remember(appState) { StoreProjection.list(appState) }
@@ -786,8 +818,11 @@ internal fun NexoraApp(
                     )
                     route == "Services" || route == FAILED || route.startsWith("unit:") -> DemoServicesScreen(projection ?: model.demo, content,
                         selected = inspected.takeIf { route.startsWith("unit:") }, initialStatus = ServiceStatus.Failed.takeIf { route == FAILED }) { open("unit:$it") }
-                    route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> if (storage != null) RaidStorageScreen(storage.raid, demo, content,
-                        inspected.takeIf { route != "Storage" }, ::inspectStorage, ::back) else LinearProgressIndicator(Modifier.fillMaxWidth())
+                    storageRoute -> RaidStorageScreen(
+                        storage = liveStorage, modifier = content, selectedId = inspected.takeIf { arrayDetail || driveDetail },
+                        onInspect = ::inspectStorage, onBack = ::back, history = visibleStorageDetail?.history,
+                        events = visibleStorageDetail?.activity, onPerformanceDevice = { performanceDevice = it }, range = prefs.range,
+                    )
                     route == "Network" || route.startsWith("metric:") -> ResourceScreen(demo, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
                         prefs.range, network, { range -> model.display { it.copy(range = range) } },
                         { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory)

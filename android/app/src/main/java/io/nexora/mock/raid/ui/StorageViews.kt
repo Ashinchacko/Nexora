@@ -1,9 +1,9 @@
 package io.nexora.mock.raid.ui
 
-import android.content.pm.ApplicationInfo
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -11,44 +11,186 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import io.nexora.mock.demo.DemoState
+import io.nexora.mock.R
+import io.nexora.mock.StorageActivity
+import io.nexora.mock.StorageDevice
+import io.nexora.mock.StorageFilesystem
+import io.nexora.mock.StorageHistory
+import io.nexora.mock.StorageMember
+import io.nexora.mock.StorageSnapshot
+import io.nexora.mock.StorageUiState
 import io.nexora.mock.design.*
-import io.nexora.mock.home.*
-import io.nexora.mock.raid.data.*
+import io.nexora.mock.home.DashGlyph
+import io.nexora.mock.home.DashIcon
+import io.nexora.mock.monitoring.MonitorRange
 import java.time.Instant
-import java.time.ZoneOffset
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 
-@Composable internal fun StorageCard(onClick: (() -> Unit)? = null, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+@Composable
+internal fun StorageCard(onClick: (() -> Unit)? = null, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     val body: @Composable ColumnScope.() -> Unit = {
         Column(Modifier.padding(horizontal = 13.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp), content = content)
     }
     if (onClick == null) ShadedCard(modifier.fillMaxWidth(), content = body)
     else ShadedCard(onClick = onClick, modifier = modifier.fillMaxWidth(), content = body)
 }
-@Composable internal fun Badge(label: String, color: Color = MaterialTheme.colorScheme.primary) {
-    Surface(shape = RoundedCornerShape(8.dp), color = color.copy(alpha = .12f)) { Text(label, Modifier.padding(horizontal = 7.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = color) }
+
+@Composable
+internal fun Badge(label: String, color: Color = MaterialTheme.colorScheme.primary) {
+    Surface(shape = RoundedCornerShape(8.dp), color = color.copy(alpha = .12f)) {
+        Text(label, Modifier.padding(horizontal = 7.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = color)
+    }
 }
-@Composable private fun statusTint(label: String) = when (label) { "Healthy", "Active", "Completed" -> MaterialTheme.colorScheme.primary; "Failed", "Missing" -> MaterialTheme.colorScheme.error; "Degraded", "Rebuilding", "Resyncing", "Checking", "Unknown" -> attentionColor(); else -> MaterialTheme.colorScheme.onSurfaceVariant }
-@Composable internal fun Field(label: String, value: String) { Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) { Text(label, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall); Text(value, style = MaterialTheme.typography.bodySmall) } }
-@Composable private fun StorageIcon() {
+
+@Composable
+internal fun Field(label: String, value: String) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(label, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        Text(value, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, textAlign = androidx.compose.ui.text.style.TextAlign.End)
+    }
+}
+
+internal fun storageBytes(value: Long?): String = formatBytes(value)
+
+internal fun storageTypeLabel(device: StorageDevice): String = when (device.kind) {
+    "nvme" -> "NVMe SSD"
+    "ssd" -> "SSD"
+    "hdd" -> "HDD"
+    "usb" -> "USB storage"
+    "volume" -> "Logical volume"
+    "md" -> if (device.level.startsWith("raid")) "RAID ${device.level.removePrefix("raid")}"
+        else device.level.ifBlank { "Linux software RAID" }
+    else -> "Storage device"
+}
+
+internal fun storageStateLabel(value: String): String = value.ifBlank { "Unavailable" }
+    .replace('_', ' ').replace('-', ' ').replaceFirstChar { it.titlecase(Locale.ROOT) }
+
+internal fun storageHealthLabel(value: String): String = storageStateLabel(value)
+
+private fun rateLabel(value: Double?): String {
+    if (value == null || !value.isFinite() || value < 0) return "Unavailable"
+    val units = listOf("B/s", "KiB/s", "MiB/s", "GiB/s")
+    var amount = value
+    var unit = 0
+    while (amount >= 1024 && unit < units.lastIndex) {
+        amount /= 1024
+        unit++
+    }
+    return "${formatNumber(amount)} ${units[unit]}"
+}
+
+@Composable
+private fun statusTint(status: String) = when (status) {
+    "healthy", "active" -> MaterialTheme.colorScheme.primary
+    "failing", "faulty", "missing", "failed" -> MaterialTheme.colorScheme.error
+    "warning", "degraded", "rebuilding", "resyncing", "checking" -> attentionColor()
+    else -> MaterialTheme.colorScheme.onSurfaceVariant
+}
+
+@Composable
+private fun StorageIcon() {
     Box(Modifier.size(36.dp).shadedSurface(RoundedCornerShape(10.dp), elevated = true), contentAlignment = Alignment.Center) {
         DashIcon(DashGlyph.Storage, MaterialTheme.colorScheme.onSurface, Modifier.size(21.dp))
     }
 }
-@Composable private fun JobCard(job: RaidJob) = StorageCard {
-    Row { Text(job.kind.name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall); Badge("${job.progressPercent}%") }
-    UsageBar(job.progressPercent / 100f); Field("Processed", "${bytes(job.completedBytes)} / ${bytes(job.totalBytes)}")
-    if (job.status == RaidJobStatus.Running) Field("Speed · remaining", "${bytes(job.rateBytesPerSecond)}/s · ${job.etaSeconds?.let { "${it}s" } ?: "Unavailable"}") else Field("Result", job.status.name)
+
+@Composable
+internal fun RaidStorageScreen(
+    storage: StorageUiState,
+    modifier: Modifier = Modifier,
+    selectedId: String? = null,
+    onInspect: (String) -> Unit,
+    onBack: () -> Unit,
+    history: StorageHistory?,
+    events: StorageActivity?,
+    onPerformanceDevice: (String?) -> Unit,
+    range: MonitorRange = MonitorRange.FifteenMinutes,
+) {
+    val snapshot = (storage as? StorageUiState.Ready)?.snapshot
+    val selected = selectedId?.let { snapshot?.device(it) }
+    val array = selected?.takeIf { it.kind == "md" }
+    val latestPerformanceCallback by rememberUpdatedState(onPerformanceDevice)
+    LaunchedEffect(selected?.id, array?.id) {
+        if (array == null) latestPerformanceCallback(selected?.id)
+    }
+
+    Column(modifier.fillMaxSize()) {
+        when {
+            storage == StorageUiState.Loading -> {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text("Loading storage…", Modifier.padding(16.dp))
+            }
+            storage is StorageUiState.Unavailable -> {
+                Text(storage.message, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
+            }
+            snapshot == null -> Text("Storage is unavailable", Modifier.padding(16.dp))
+            array != null -> ArrayDetail(snapshot, array, history, events, range, onInspect, onPerformanceDevice)
+            selected != null -> DriveDetail(selected, snapshot, history, events, range)
+            selectedId != null -> StorageCard(modifier = Modifier.padding(12.dp)) {
+                Text("Storage item is no longer connected.")
+                MotionTextButton(onClick = onBack) { Text("Back to storage") }
+            }
+            else -> StorageOverview(snapshot, onInspect)
+        }
+    }
 }
-@Composable private fun Stats(state: RaidState) {
-    val statuses = state.arrays.map { state.status(it) }
-    val counts = listOf("Arrays" to statuses.size, "Healthy" to statuses.count { it == RaidArrayStatus.Healthy }, "Degraded" to statuses.count { it == RaidArrayStatus.Degraded }, "Available" to state.drives.count { !it.system && it.connected && it.health == RaidDriveHealth.Healthy && it.filesystem == RaidFilesystem.Unformatted && state.owner(it.id) == null && state.activeJob(it.id) == null && RaidRules.blockers(state, setOf(it.id)).isEmpty() })
+
+@Composable
+private fun StorageOverview(snapshot: StorageSnapshot, inspect: (String) -> Unit) {
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    val physical = snapshot.devices.filter { it.kind != "volume" }
+    val logical = snapshot.devices.filter { it.kind == "volume" }
+    Column(Modifier.fillMaxSize()) {
+        NexoraSegments(listOf("Physical Drives", "RAID Arrays"), tab, { tab = it },
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+        MotionDestination(tab, direction = if (tab == 0) -1 else 1, modifier = Modifier.weight(1f)) {
+            LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (tab == 0) {
+                    if (physical.isEmpty()) item { MetricLabel("No physical drives found") }
+                    items(physical, key = { it.id }) { drive ->
+                        DeviceCard(drive, Modifier.animateItem(placementSpec = NexoraMotion.placement)) { inspect(drive.id) }
+                    }
+                    if (logical.isNotEmpty()) item { SectionTitle("Logical volumes") }
+                    items(logical, key = { it.id }) { volume ->
+                        DeviceCard(volume, Modifier.animateItem(placementSpec = NexoraMotion.placement)) { inspect(volume.id) }
+                    }
+                } else {
+                    item { ArrayStats(snapshot.arrays) }
+                    item {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("RAID Arrays", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                            PrimaryButton(onClick = {}, enabled = false) { Text("+ Create RAID") }
+                        }
+                        MetricLabel("Read-only monitoring. RAID creation is unavailable.")
+                    }
+                    items(snapshot.arrays, key = { it.id }) { array ->
+                        DeviceCard(array, Modifier.animateItem(placementSpec = NexoraMotion.placement)) { inspect(array.id) }
+                    }
+                    if (snapshot.arrays.isEmpty()) item { MetricLabel("No RAID arrays") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArrayStats(arrays: List<StorageDevice>) {
+    val counts = listOf(
+        "Arrays" to arrays.size,
+        "Healthy" to arrays.count { it.health == "healthy" },
+        "Degraded" to arrays.count {
+            it.state == "degraded" || (it.failedMembers ?: 0) > 0 ||
+                (it.health == "warning" && it.activeMembers != null && it.configuredMembers != null &&
+                    it.activeMembers < it.configuredMembers)
+        },
+        "Syncing" to arrays.count { it.syncAction in setOf("recover", "rebuild", "resync", "reshape") },
+    )
     Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         counts.forEach { (label, count) ->
             ShadedCard(Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) {
@@ -60,129 +202,138 @@ import java.time.format.DateTimeFormatter
         }
     }
 }
-@Composable private fun Capacity(space: Space, detail: Boolean = false) {
-    if (space.used != null) { Field(if (space.usedComplete) "Used" else "Known used", "${bytes(space.used)} / ${bytes(space.total)}"); UsageBar((space.used.toDouble() / space.total).toFloat()) }
-    else if (!detail) { Field("Allocated", "${bytes(space.total - space.unallocated)} / ${bytes(space.total)}"); UsageBar(((space.total - space.unallocated).toDouble() / space.total).toFloat()) }
-    if (detail) {
-        if (space.used == null) Field("Used", "Not measured")
-        Field(if (space.availableComplete) "Filesystem available" else "Known available", bytes(space.available)); Field("Unallocated", bytes(space.unallocated)); Field("Unmeasured / reserved", bytes(space.unmeasured))
+
+@Composable
+private fun DeviceCard(device: StorageDevice, modifier: Modifier = Modifier, inspect: (() -> Unit)? = null) = StorageCard(inspect, modifier) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        StorageIcon()
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(device.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            MetricLabel(listOf(device.path.ifBlank { device.device }, storageTypeLabel(device)).joinToString(" · "))
+        }
+        ReadOnlyActions(device, inspect)
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (device.system) Badge("System")
+        Badge(storageHealthLabel(device.health), statusTint(device.health))
+        Spacer(Modifier.weight(1f))
+        if (device.kind != "md") MetricLabel(device.temperatureC?.let { "${formatNumber(it)} °C" } ?: "Unavailable")
+    }
+    Capacity(device)
+}
+
+@Composable
+private fun ReadOnlyActions(device: StorageDevice, details: (() -> Unit)? = null) {
+    var opened by remember(device.id) { mutableStateOf(false) }
+    val actions = when (device.kind) {
+        "md" -> listOf("Assemble", "Stop", "Rebuild", "Resync", "Check", "Replace member", "Delete", "Mount", "Unmount")
+        "volume" -> listOf("Mount", "Unmount", "Format")
+        else -> listOf("Prepare", "Reset metadata", "Format", "Secure erase", "SMART short test", "SMART long test")
+    }
+    Box {
+        MotionIconButton(onClick = { opened = true }) {
+            Icon(painterResource(R.drawable.ic_more), "Actions for ${device.name}", Modifier.size(20.dp))
+        }
+        DropdownMenu(opened, { opened = false }, Modifier.heightIn(max = 420.dp)) {
+            if (details != null) DropdownMenuItem(text = { Text("Details") }, onClick = { opened = false; details() })
+            DropdownMenuItem(text = { Text("Monitoring only") }, onClick = {}, enabled = false)
+            actions.forEach { label -> DropdownMenuItem(text = { Text(label) }, onClick = {}, enabled = false) }
+        }
     }
 }
 
-/** The shell owns profile persistence, ticks, and stable-ID drilldown routes. */
-@Composable internal fun RaidStorageScreen(repo: RaidRepository, host: DemoState, modifier: Modifier = Modifier, selectedId: String? = null,
-    onInspect: (String) -> Unit, onDeleted: () -> Unit) {
-    val s by repo.state.collectAsStateWithLifecycle(); val dev = LocalContext.current.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
-    var tab by rememberSaveable { mutableIntStateOf(0) }; var creating by rememberSaveable { mutableStateOf(false) }
-    var review by remember(repo, selectedId) { mutableStateOf<OperationReview?>(null) }; var result by remember(selectedId) { mutableStateOf("") }
-    val online = host.powerState == "Running"
-    val haptic = rememberNexoraHaptics()
-    val enteringWizard = creating && selectedId == null
-    MotionDestination(enteringWizard, direction = if (enteringWizard) 1 else -1, modifier = modifier) {
-        val offer: (RaidOperation) -> Unit = { op -> val p = repo.preview(op); if (!p.allowed) result = p.blockers.joinToString("; ") else review = OperationReview(op, p, s) }
-        val drive = selectedId?.let(s::drive); val array = selectedId?.let(s::array)
-        if (enteringWizard) {
-            CreateRaidWizard(repo, s, online, Modifier.fillMaxSize(), onCancel = { creating = false }, onCreated = { id -> creating = false; tab = 1; onInspect(id) })
-        } else Column(Modifier.fillMaxSize()) {
-            if (result.isNotEmpty()) ShadedCard(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) { Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) { Text(result, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall); MotionTextButton(onClick = { result = "" }) { Text("Dismiss") } } }
-            if (!online) Text("Host offline", Modifier.padding(horizontal = 16.dp), color = attentionColor())
-            if (s.persistenceWarning != null) Text(s.persistenceWarning.orEmpty(), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
-            when {
-                drive != null -> DriveDetail(s, host, drive, repo, dev, online, offer)
-                array != null -> ArrayDetail(s, host, array, repo, online, onInspect, offer)
-                selectedId != null -> Text("Storage item no longer exists", Modifier.padding(16.dp))
-                else -> {
-                    NexoraSegments(
-                        listOf("Physical Drives", "RAID Arrays"), tab, { tab = it },
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    )
-                    MotionDestination(tab, direction = if (tab == 0) -1 else 1, modifier = Modifier.weight(1f)) {
-                        LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (tab == 0) {
-                                items(s.drives, key = { "drive-${it.id}" }) { d ->
-                                    DriveCard(s, host, d, { onInspect(d.id) }, Modifier.animateItem(placementSpec = NexoraMotion.placement)) {
-                                        ActionMenu(d.model, online, details = { onInspect(d.id) }, choices = { driveChoices(repo, d, dev) }, choose = offer)
-                                    }
-                                }
-                            } else {
-                                item { Stats(s) }
-                                item {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text("RAID Arrays", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                                        PrimaryButton(onClick = { creating = true }, enabled = online && s.persistenceWarning == null) {
-                                            Text("+ Create RAID")
-                                        }
-                                    }
-                                }
-                                items(s.arrays, key = { "array-${it.id}" }) { a ->
-                                    StorageCard(onClick = { onInspect(a.id) }, modifier = Modifier.animateItem(placementSpec = NexoraMotion.placement)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            StorageIcon()
-                                            Spacer(Modifier.width(10.dp))
-                                            Column(Modifier.weight(1f)) {
-                                                Text(a.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                                MetricLabel("${a.discoveredLevel ?: a.level.label()} · ${a.members.size} drives")
-                                            }
-                                            val status = s.status(a).name
-                                            Badge(status, statusTint(status))
-                                            ActionMenu(a.name, online, details = { onInspect(a.id) }, choices = { arrayChoices(repo, s, a) }, choose = offer)
-                                        }
-                                        val space = raidArraySpace(a)
-                                        if (space?.used != null) Capacity(space) else Field("Usable", bytes(a.usable()))
-                                        s.activeJob(a.id)?.let { job ->
-                                            key(job.id) {
-                                                Field(job.kind.name, "${job.progressPercent}%")
-                                                UsageBar(job.progressPercent / 100f)
-                                            }
-                                        }
-                                    }
-                                }
-                                if (s.arrays.isEmpty()) item { MetricLabel("No RAID arrays") }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+@Composable
+private fun Capacity(device: StorageDevice) {
+    val total = device.filesystemTotalBytes?.takeIf { it > 0 }
+    val used = device.usedBytes
+    Field(if (device.kind == "md") "Usable RAID capacity" else "Device capacity", storageBytes(device.capacityBytes))
+    Field("Filesystem used", if (used != null && total != null) "${storageBytes(used)} / ${storageBytes(total)}" else "Unavailable")
+    if (used != null && total != null) UsageBar((used.toDouble() / total).toFloat())
+    Field("Filesystem available", storageBytes(device.availableBytes))
+}
+
+@Composable
+private fun Filesystems(device: StorageDevice) {
+    if (device.filesystems.isEmpty()) {
+        MetricLabel("No measured filesystems")
+        return
     }
-    review?.let { frozen ->
-        ReviewDialog(frozen, online, dismiss = { review = null }) { entered ->
-            val outcome = repo.dispatch(RaidRequest(frozen.op, entered, frozen.plan.identityToken))
-            review = null
-            result = outcome.message
-            if (outcome.success) {
-                haptic(HapticFeedbackType.Confirm)
-                if ((frozen.op as? RaidOperation.ArrayAction)?.action == RaidArrayAction.Delete && selectedId != null) onDeleted()
-            }
-        }
+    device.filesystems.forEachIndexed { index, filesystem ->
+        if (index != 0) HorizontalDivider()
+        FilesystemFields(filesystem)
     }
 }
-@Composable private fun DriveCard(s: RaidState, host: DemoState, d: RaidDrive, click: (() -> Unit)?, modifier: Modifier = Modifier, menu: @Composable () -> Unit) = StorageCard(click, modifier) {
-    Row(verticalAlignment = Alignment.CenterVertically) { StorageIcon(); Spacer(Modifier.width(10.dp)); Column(Modifier.weight(1f)) { Text(d.model, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold); MetricLabel("/dev/${d.deviceName} · ${bytes(d.capacityBytes)}") }; menu() }
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) { Badge(s.role(d)); Badge(d.health.name, statusTint(d.health.name)); Spacer(Modifier.weight(1f)); MetricLabel(d.temperatureC?.let { "$it °C" } ?: "— °C") }
-    Capacity(raidDriveSpace(host, s, d))
+
+@Composable
+private fun FilesystemFields(filesystem: StorageFilesystem) {
+    Field("Filesystem", filesystem.type.ifBlank { "Unavailable" })
+    Field("Mounts", filesystem.mountPoints.takeIf { it.isNotEmpty() }?.joinToString("\n") ?: "Unmounted")
+    if (filesystem.profiles.isNotEmpty()) Field("Btrfs profiles", filesystem.profiles.joinToString("\n"))
+    Field("Filesystem capacity", storageBytes(filesystem.totalBytes))
+    Field("Used", storageBytes(filesystem.usedBytes))
+    Field("Available", storageBytes(filesystem.availableBytes))
 }
-@Composable private fun DriveDetail(s: RaidState, host: DemoState, d: RaidDrive, repo: RaidRepository, dev: Boolean, online: Boolean, offer: (RaidOperation) -> Unit) {
+
+@Composable
+private fun DriveDetail(
+    device: StorageDevice, snapshot: StorageSnapshot, history: StorageHistory?,
+    events: StorageActivity?, range: MonitorRange,
+) {
     LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-        item { DriveCard(s, host, d, null) { ActionMenu(d.model, online, choices = { driveChoices(repo, d, dev) }, choose = offer) } }
-        s.activeJob(d.id)?.let { item(key = it.id) { JobCard(it) } }
-        item { StorageCard { SectionTitle("Drive information"); Field("Serial", d.serial); Field("Type", d.kind.name); Field("Filesystem", d.filesystem.name); Field("Membership", s.role(d)); Field("SMART", d.smartSummary); val blockers = RaidRules.blockers(s, setOf(d.id)); if (blockers.isNotEmpty()) { HorizontalDivider(); MetricLabel(blockers.joinToString("\n")) } } }
-        item { StorageCard { SectionTitle("Capacity"); Capacity(raidDriveSpace(host, s, d), true) } }
-        item { IoHistory(host, listOf(d.deviceName)) }; item { Logs(s, d.id) }
+        item { DeviceCard(device) }
+        item {
+            StorageCard {
+                SectionTitle("Drive information")
+                Field("Identifier", device.identifier.ifBlank { "Unavailable" })
+                if (device.vendor.isNotBlank()) Field("Manufacturer", device.vendor)
+                if (device.model.isNotBlank()) Field("Model", device.model)
+                Field("Type", storageTypeLabel(device))
+                Field("Transport", device.transport.ifBlank { "Unavailable" })
+                if (device.removable) Field("Removable", "Yes")
+                Field("RAID membership", device.raidIds.map { snapshot.device(it)?.name ?: it }.joinToString().ifBlank { "None" })
+                Field("Health", storageHealthLabel(device.health))
+                device.powerOnHours?.let { Field("Power-on hours", it.toString()) }
+                device.wearPercent?.let { Field("Wear used", "${formatNumber(it)}%") }
+                device.criticalWarning?.let { Field("Critical warning", if (it == 0) "None reported" else "0x${it.toString(16)}") }
+            }
+        }
+        item {
+            StorageCard {
+                SectionTitle("Capacity")
+                Field("Unallocated", storageBytes(device.unallocatedBytes))
+                Filesystems(device)
+            }
+        }
+        item { LiveIoCard(device, history, range, label = "Disk I/O") }
+        item { ActivityCard(events) }
     }
 }
-@Composable private fun ArrayDetail(s: RaidState, host: DemoState, a: RaidArray, repo: RaidRepository, online: Boolean, inspect: (String) -> Unit, offer: (RaidOperation) -> Unit) {
-    var section by rememberSaveable(a.id) { mutableIntStateOf(0) }
-    var direction by remember(a.id) { mutableIntStateOf(1) }
-    Column(Modifier.padding(horizontal = 12.dp)) {
+
+@Composable
+private fun ArrayDetail(
+    snapshot: StorageSnapshot, array: StorageDevice, history: StorageHistory?, events: StorageActivity?,
+    range: MonitorRange, inspect: (String) -> Unit, onPerformanceDevice: (String?) -> Unit,
+) {
+    var section by rememberSaveable(array.id) { mutableIntStateOf(0) }
+    var direction by remember(array.id) { mutableIntStateOf(1) }
+    val members = array.members.asSequence().filter { it.state !in setOf("missing", "faulty") }
+        .mapNotNull { it.deviceId?.let(snapshot::device) }.distinctBy { it.id }.toList()
+    val options = members + array
+    var preferred by rememberSaveable(array.id) { mutableStateOf<String?>(null) }
+    val performanceDevice = options.find { it.id == preferred } ?: options.first()
+    val latestPerformanceCallback by rememberUpdatedState(onPerformanceDevice)
+    LaunchedEffect(section, performanceDevice.id) {
+        latestPerformanceCallback(performanceDevice.id.takeIf { section == 2 })
+    }
+    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         Row(Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                SectionTitle(a.name)
-                MetricLabel("${a.discoveredLevel ?: a.level.label()} · ${a.id}")
+                SectionTitle(array.name)
+                MetricLabel(listOf(storageTypeLabel(array), array.path, array.identifier).filter(String::isNotBlank).joinToString(" · "))
             }
-            val status = s.status(a).name
-            Badge(status, statusTint(status))
-            ActionMenu(a.name, online, choices = { arrayChoices(repo, s, a) }, choose = offer)
+            Badge(storageHealthLabel(array.health), statusTint(array.health))
+            ReadOnlyActions(array)
         }
         NexoraSegments(listOf("Overview", "Drives", "Performance", "Logs"), section, {
             direction = it.compareTo(section)
@@ -192,22 +343,123 @@ import java.time.format.DateTimeFormatter
             LazyColumn(contentPadding = PaddingValues(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
                 when (section) {
                     0 -> {
-                        s.activeJob(a.id)?.let { item(key = it.id) { JobCard(it) } }
-                        item { StorageCard { SectionTitle("Capacity"); val space = raidArraySpace(a); Field("Usable", bytes(a.usable())); if (space?.used != null) { Capacity(space); Field("Filesystem available", bytes(space.available)) } else MetricLabel("Filesystem usage not measured") } }
-                        item { StorageCard { Field("Members", "${a.members.count { it.status == RaidMemberStatus.Active }} / ${a.members.size} active"); Field("Spares", "${a.spares.size}"); Field("Filesystem", a.filesystem.name); Field("Mount", a.mountPath ?: "Unmounted"); if (a.mountPath != null && !s.mountedAvailable(a)) Badge("Volume unavailable", MaterialTheme.colorScheme.error); if (a.level == RaidLevel.RAID0) MetricLabel("No redundancy · no rebuild") } }
+                        item {
+                            StorageCard {
+                                SectionTitle("Capacity")
+                                Capacity(array)
+                            }
+                        }
+                        item {
+                            StorageCard {
+                                Field("Array state", storageStateLabel(array.state))
+                                val active = array.activeMembers
+                                val configured = array.configuredMembers
+                                Field("Members", if (active == null || configured == null) "Unavailable" else "$active / $configured active")
+                                Field("Failed members", array.failedMembers?.toString() ?: "Unavailable")
+                                Field("Spares", array.spareMembers?.toString() ?: "Unavailable")
+                                if (array.syncAction.isNotBlank() && array.syncAction != "idle") {
+                                    Field("Operation", storageStateLabel(array.syncAction))
+                                }
+                                array.syncProgressPercent?.let {
+                                    Field("Progress", "${formatNumber(it)}%")
+                                    UsageBar((it / 100).toFloat())
+                                }
+                                HorizontalDivider()
+                                Filesystems(array)
+                            }
+                        }
                     }
                     1 -> {
-                        items(a.members.sortedBy { it.slot }, key = { "member-${it.slot}-${it.driveId}" }) { m -> val d = s.drive(m.driveId); StorageCard(onClick = d?.let { { inspect(it.id) } }, modifier = Modifier.animateItem(placementSpec = NexoraMotion.placement)) { Field("${if (a.level == RaidLevel.RAID10) "Pair ${m.slot / 2 + 1} · " else ""}Slot ${m.slot + 1}", d?.model ?: m.driveId); MetricLabel(d?.let { "/dev/${it.deviceName} · ${it.serial} · ${bytes(it.capacityBytes)}" } ?: m.driveId); Badge(m.status.name, statusTint(m.status.name)) } }
-                        items(a.spares, key = { "spare-$it" }) { id -> val d = s.drive(id); StorageCard(onClick = { inspect(id) }, modifier = Modifier.animateItem(placementSpec = NexoraMotion.placement)) { Field("Spare", d?.model ?: id); MetricLabel(d?.serial ?: id) } }
+                        if (array.members.isEmpty()) item { MetricLabel("No member details available") }
+                        itemsIndexed(array.members.sortedBy { it.slot ?: Int.MAX_VALUE },
+                            key = { index, member -> "${member.slot}:${member.path}:$index" }) { _, member ->
+                            val drive = member.deviceId?.let(snapshot::device)
+                            MemberCard(member, drive, Modifier.animateItem(placementSpec = NexoraMotion.placement),
+                                drive?.let { { inspect(it.id) } })
+                        }
                     }
-                    2 -> { item { IoHistory(host, a.members.filter { it.status != RaidMemberStatus.Missing }.mapNotNull { s.drive(it.driveId)?.deviceName }, true) }; s.jobs.lastOrNull { it.targetId == a.id }?.let { item { JobCard(it) } } }
-                    3 -> item { Logs(s, a.id) }
+                    2 -> item {
+                        val isArray = performanceDevice.id == array.id
+                        LiveIoCard(performanceDevice, history, range, label = "Member I/O") {
+                            var menu by remember { mutableStateOf(false) }
+                            Box {
+                                MotionTextButton(onClick = { menu = true }) {
+                                    Text("${performanceDevice.name} ▾")
+                                }
+                                DropdownMenu(menu, { menu = false }) {
+                                    options.forEach { device ->
+                                        DropdownMenuItem(
+                                            text = { Text(if (device.id == array.id) "${array.name} · array I/O" else "${device.name} · ${device.path}") },
+                                            onClick = { preferred = device.id; menu = false },
+                                        )
+                                    }
+                                }
+                            }
+                            MetricLabel(if (isArray) "Array I/O" else "Whole-drive I/O · ${performanceDevice.path}")
+                        }
+                    }
+                    3 -> item { ActivityCard(events) }
                 }
             }
         }
     }
 }
-@Composable private fun Logs(s: RaidState, id: String) = StorageCard {
-    SectionTitle("Activity"); val related = s.array(id)?.members?.map { it.driveId }.orEmpty() + id; val logs = s.logs.asReversed().filter { it.targetId in related }
-    if (logs.isEmpty()) MetricLabel("No activity yet") else logs.forEach { val time = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneOffset.UTC).format(Instant.ofEpochMilli(it.at)); MetricLabel("$time  ${it.message}") }
+
+@Composable
+private fun MemberCard(member: StorageMember, drive: StorageDevice?, modifier: Modifier, inspect: (() -> Unit)?) =
+    StorageCard(inspect, modifier) {
+        val slot = member.slot?.let { "Slot $it" } ?: if (member.state == "spare") "Spare" else "Slot unavailable"
+        Field(slot, member.model.ifBlank { drive?.model?.takeIf(String::isNotBlank) ?: member.device.ifBlank { "Unavailable" } })
+        val description = listOfNotNull(
+            member.path.ifBlank { member.device }.takeIf(String::isNotBlank),
+            drive?.identifier?.takeIf(String::isNotBlank),
+            storageBytes(member.capacityBytes ?: drive?.capacityBytes),
+        )
+        MetricLabel(description.joinToString(" · "))
+        Badge(storageStateLabel(member.state), statusTint(member.state))
+    }
+
+@Composable
+private fun LiveIoCard(
+    device: StorageDevice, history: StorageHistory?, range: MonitorRange, label: String,
+    selector: @Composable () -> Unit = {},
+) = StorageCard {
+    SectionTitle(label)
+    selector()
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Read ${rateLabel(device.readBytesPerSecond)}", Modifier.weight(1f),
+            color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
+        Text("Write ${rateLabel(device.writeBytesPerSecond)}", Modifier.weight(1f),
+            color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelMedium)
+    }
+    val series = history?.takeIf { it.id == device.id }
+    val samples = series?.samples.orEmpty()
+    val read = remember(samples) { samples.map { TelemetryPoint(Instant.ofEpochMilli(it.timestampMs), it.readBytesPerSecond) } }
+    val write = remember(samples) { samples.map { TelemetryPoint(Instant.ofEpochMilli(it.timestampMs), it.writeBytesPerSecond) } }
+    val maximum = (read + write).mapNotNull { it.value }.maxOrNull()
+    if (maximum == null || series == null) MetricLabel("No I/O samples available") else {
+        val end = Instant.ofEpochMilli(series.timestampMs)
+        TelemetryChart(listOf(
+            TelemetryLine("Read", MaterialTheme.colorScheme.primary, read),
+            TelemetryLine("Write", MaterialTheme.colorScheme.tertiary, write),
+        ), 0.0, maximum.coerceAtLeast(1.0), "Read and write rates for ${device.name}, ${range.label}",
+            Modifier.fillMaxWidth().height(112.dp), grid = true, windowKey = device.id to range,
+            timeWindow = end.minusSeconds(range.seconds)..end)
+    }
+}
+
+@Composable
+private fun ActivityCard(activity: StorageActivity?) = StorageCard {
+    SectionTitle("Activity")
+    if (activity == null) MetricLabel("Activity unavailable") else {
+        val time = DateTimeFormatter.ofPattern("MMM d, HH:mm:ss").withZone(ZoneId.systemDefault())
+        if (activity.monitoringSinceMs > 0) {
+            MetricLabel("Monitoring began ${time.format(Instant.ofEpochMilli(activity.monitoringSinceMs))}")
+        }
+        if (activity.events.isEmpty()) MetricLabel("No activity yet") else {
+            activity.events.sortedByDescending { it.timestampMs }.forEach { event ->
+                Field(time.format(Instant.ofEpochMilli(event.timestampMs)), event.message)
+            }
+        }
+    }
 }

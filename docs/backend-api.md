@@ -41,6 +41,13 @@ Successful responses use HTTP 200. JSON errors have an `error` field.
 | GET | `/api/v1/metrics/memory/history?range=5m` | Bearer | Recorded RAM and swap usage |
 | GET | `/api/v1/metrics/network` | Bearer | Current inventory, counters and rates |
 | GET | `/api/v1/metrics/network/history?interface=2&range=5m` | Bearer | Recorded rates for a current Linux interface index |
+| GET | `/api/v1/storage` | Bearer | Shared inventory with physical drives, logical volumes and MD arrays |
+| GET | `/api/v1/storage/devices` and `/api/v1/storage/raid` | Bearer | Timestamped device and array lists |
+| GET | `/api/v1/storage/{devices or raid}/{id}` | Bearer | Current device or array |
+| GET | `/api/v1/storage/{devices or raid}/{id}/performance` | Bearer | Current read and write rates |
+| GET | `/api/v1/storage/{devices or raid}/{id}/history?range=5m` | Bearer | Recorded read and write rates |
+| GET | `/api/v1/storage/{devices or raid}/{id}/activity` | Bearer | Timestamped events observed by Nexora |
+| GET | `/api/v1/storage/raid/{id}/members` | Bearer | Timestamped MD members and slots |
 | GET | `/api/v1/server` | Bearer | Configured `name`, `platform`, API `version`, Linux `hostname` and nullable integer `uptime_seconds` |
 
 Login accepts `application/json` with `username` and `password`, within a 4 KiB request limit. Usernames are case-insensitive and contain 3–32 ASCII letters, digits, underscores, dots, or dashes, beginning with a letter or digit. Protected requests pass `Authorization: Bearer <token>`. Tokens expire after 24 hours and SQLite retains only their SHA-256 digests.
@@ -49,13 +56,13 @@ Login accepts `application/json` with `username` and `password`, within a 4 KiB 
 | --- | --- |
 | 400 | `invalid_request`, `invalid_range`, `invalid_query`, `invalid_interface_or_range` |
 | 401 | `invalid_credentials`, `invalid_session` |
-| 404 | `not_found` |
+| 404 | `not_found`, `unknown_storage_device` |
 | 405 | `method_not_allowed` |
 | 413 | `request_too_large` |
 | 415 | `expected_json` |
 | 429 | `login_rate_limited` |
 | 500 | `server_error` |
-| 503 | `cpu_unavailable`, `memory_unavailable` or `network_unavailable` |
+| 503 | `cpu_unavailable`, `memory_unavailable`, `network_unavailable` or `storage_unavailable` |
 
 The process accepts at most six login attempts per source IP per minute, forty across the service per minute, and two simultaneous Argon2id operations. Clients should honor `Retry-After` on HTTP 429. Login limits use the direct socket address.
 
@@ -87,3 +94,16 @@ Both reads require the existing administrator bearer over the paired HTTPS conne
 
 - The current response carries `timestamp_ms`, `utilization_percent`, `package_temperature_celsius`, `processor`, `load_average` and `threads`. Processor fields are `model`, `physical_cores`, `logical_threads`, `base_frequency_mhz` and `current_frequency_mhz`. The load keys `1m`, `5m` and `15m` describe task counts. Each thread has its Linux `id` and nullable `utilization_percent`. IDs need not be contiguous.
 - History accepts one `range` parameter with value `1m`, `5m`, `15m`, `1h` or `24h`. The response has `timestamp_ms` for the window end and a chronological `samples` array. Each sample has `timestamp_ms`, `utilization_percent` and `package_temperature_celsius`. Use the timestamps to position points and break lines at null values. No simulated backfill.
+
+## Storage and RAID
+
+The combined response contains `timestamp_ms`, `devices` and `arrays`. Use each object's opaque `id` in resource URLs. A current inventory entry must exist in the requested collection. Device paths and identifiers are display metadata. Empty inventory and member lists are JSON arrays.
+
+- `capacity_bytes` is the raw block size for physical drives and the exported logical size for MD or device-mapper volumes. `unallocated_bytes` represents known space outside the partition table. Unmounted drives may have known block capacity with null filesystem readings.
+- `filesystem_total_bytes`, `used_bytes` and `available_bytes` aggregate unique attributable filesystems. Filesystem counts use the kernel fragment size. Used is total minus free, available is the unprivileged available count, and reserved space is the difference between total and the sum of used and available. Filesystem entries include type, mount points and optional Btrfs allocation profiles. Bind mounts and Btrfs subvolumes count once. Multi-device Btrfs usage belongs to a separate logical volume. Filesystem usage on an array belongs to that array.
+- Devices expose type, transport, model, vendor, identifier, system/removable flags and MD membership IDs as observed. Health is `healthy`, `warning`, `failing`, `unavailable` or `unknown`. Temperature, power-on hours, wear and critical warnings are nullable. Supported SMART readings may include `smart_observed_at_ms`.
+- MD arrays expose level, state, member counts, current sync action and nullable progress. Members include the kernel slot when known, device ID when present and observed state. Missing configured slots may appear without device identity or capacity.
+- Rates are obtained from consecutive `/proc/diskstats` counters in 512-byte sectors using actual elapsed time. History uses the CPU range names and returns `id`, `timestamp_ms` and up to 300 chronological `samples`. Rate fields are `read_bytes_per_second` and `write_bytes_per_second`. Null marks unavailable readings or a break. An observed idle rate is zero. MD rates and member rates are separate measurements.
+- The server samples I/O every three seconds and refreshes mount, inventory and MD state about every 15 seconds. The shared process retains up to 24 hours of sampled history in memory. Activity returns `monitoring_since_ms` and `events` with `timestamp_ms` and `message`. It retains up to 100 recent events per tracked resource. A restart clears history and activity. Activity comes from observed storage transitions during monitoring.
+
+All operations in this section are read-only. The optional SMART collector runs on its own ten-minute timer. See the server setup guide for availability.

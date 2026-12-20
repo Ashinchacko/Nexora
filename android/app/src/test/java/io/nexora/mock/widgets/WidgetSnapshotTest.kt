@@ -4,38 +4,43 @@ import androidx.compose.ui.unit.dp
 import io.nexora.mock.apps.data.AppsSeed
 import io.nexora.mock.demo.InMemoryDemoRepository
 import io.nexora.mock.demo.PowerAction
-import io.nexora.mock.raid.data.RaidJob
-import io.nexora.mock.raid.data.RaidJobKind
-import io.nexora.mock.raid.data.RaidSeed
+import io.nexora.mock.decodeStorage
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class WidgetSnapshotTest {
     private val demo = InMemoryDemoRepository()
-    private val raid = RaidSeed.state()
     private val apps = AppsSeed.state()
+    private val live = decodeStorage(JSONObject("""
+        {"timestamp_ms":1750000000100, "devices":[
+          {"id":"member_a","device":"sda","name":"Member A","raid_ids":["array_a"],"health":"healthy","capacity_bytes":9000},
+          {"id":"system","device":"nvme0n1","name":"System NVMe","health":"healthy","capacity_bytes":7500}
+         ], "arrays":[{"id":"array_a","device":"md127","name":"Data","kind":"md","health":"warning",
+          "capacity_bytes":8700,"filesystem_total_bytes":8200,"used_bytes":2000,"available_bytes":5900,
+          "sync_action":"recover","sync_progress_percent":25}]}
+    """))
 
     @Test
     fun projectsExistingTelemetryAndDoesNotCountMirrorMembers() {
         val host = demo.state.value
-        val snapshot = projectWidgetSnapshot(host, raid, apps, null, 100)
+        val snapshot = projectWidgetSnapshot(host, apps, null, 100, live)
         assertEquals(host.host.name, snapshot.hostname)
         assertEquals(host.current.cpuPercent, snapshot.cpuPercent)
         assertEquals(host.current.at.toEpochMilli(), snapshot.samples.last().atMillis)
         assertTrue(snapshot.interfaces.isEmpty())
         assertEquals(7, snapshot.runningContainers)
         assertEquals(100L, snapshot.updatedAtMillis)
-        val members = raid.arrays.flatMap { it.members }.map { it.driveId }.toSet()
-        assertTrue(snapshot.storage.none { it.id in members })
-        assertTrue(snapshot.storage.any { it.id == RaidSeed.SYSTEM })
-        assertEquals(4 * RaidSeed.TB, snapshot.storage.single { it.id == RaidSeed.DATA }.totalBytes)
+        assertTrue(snapshot.storage.none { it.id == "member_a" })
+        assertTrue(snapshot.storage.any { it.id == "system" })
+        assertEquals(8200L, snapshot.storage.single { it.id == "array_a" }.totalBytes)
         assertEquals(snapshot, WidgetSnapshotCodec.decode(WidgetSnapshotCodec.encode(snapshot)))
     }
 
     @Test
     fun shutdownHidesCurrentSamplesButPreservesHistoryAndUnknownData() {
         demo.power(PowerAction.Shutdown, confirmed = true)
-        val snapshot = projectWidgetSnapshot(demo.state.value, raid, apps, "missing", 200)
+        val snapshot = projectWidgetSnapshot(demo.state.value, apps, "missing", 200)
         assertEquals(WidgetServerStatus.Shutdown, snapshot.status)
         assertNull(snapshot.cpuPercent)
         assertNull(snapshot.ramPercent)
@@ -48,10 +53,19 @@ class WidgetSnapshotTest {
     }
 
     @Test
-    fun rebuildUsesSharedJobProgress() {
-        val rebuilding = raid.copy(jobs = listOf(RaidJob("rebuild", RaidSeed.DATA, RaidJobKind.Rebuild, 1000, 250)))
-        val snapshot = projectWidgetSnapshot(demo.state.value, rebuilding, apps, null, 300)
-        assertEquals(25, snapshot.storage.single { it.id == RaidSeed.DATA }.rebuildPercent)
+    fun rebuildUsesMeasuredMdProgress() {
+        val snapshot = projectWidgetSnapshot(demo.state.value, apps, null, 300, live)
+        assertEquals(25, snapshot.storage.single { it.id == "array_a" }.rebuildPercent)
+    }
+
+    @Test
+    fun oldPreviewCacheAndMissingLiveInventoryDoNotShowStorage() {
+        val snapshot = projectWidgetSnapshot(demo.state.value, apps, null, 300, live)
+        val legacy = JSONObject(WidgetSnapshotCodec.encode(snapshot)).apply { remove("liveStorage") }
+        assertTrue(WidgetSnapshotCodec.decode(legacy.toString()).storage.isEmpty())
+        val unavailable = projectWidgetSnapshot(demo.state.value, apps, null, 400)
+        assertTrue(unavailable.storage.isEmpty())
+        assertEquals(WidgetHealth.Unknown, unavailable.storageHealth)
     }
 
     @Test

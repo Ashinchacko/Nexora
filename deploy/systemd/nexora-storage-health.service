@@ -1,0 +1,32 @@
+[Unit]
+Description=Nexora read-only SMART collection
+ConditionFileIsExecutable=/usr/bin/smartctl
+
+[Service]
+Type=oneshot
+User=root
+Group=nexora
+ExecStart=/usr/local/bin/nexora-server --mode=storage-health
+RuntimeDirectory=nexora-storage-health
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0027
+TimeoutStartSec=30s
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_RAWIO
+DevicePolicy=closed
+DeviceAllow=block-sd r
+DeviceAllow=block-blkext r
+DeviceAllow=char-nvme r
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+InaccessiblePaths=-/etc/nexora -/var/lib/nexora -/var/lib/nexora-data

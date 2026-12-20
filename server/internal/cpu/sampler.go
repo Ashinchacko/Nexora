@@ -72,6 +72,7 @@ type observation struct {
 	utilization, temperature *float64
 	used, swapUsed           *int64
 	network                  []networkObservation
+	storage                  []storageObservation
 }
 
 type telemetryReader interface {
@@ -94,6 +95,7 @@ type Sampler struct {
 	currentMemory     Memory
 	currentNetwork    NetworkSnapshot
 	networkInterfaces map[int]networkInterfaceState
+	storage           storageState
 	sampledAt         time.Time
 	lastMS            int64
 	history           []observation
@@ -119,10 +121,19 @@ func (s *Sampler) Run(ctx context.Context) {
 	}
 	defer s.runMu.Unlock()
 
+	var collectors *storageCollectors
+	var root string
+	if reader, ok := s.reader.(*Reader); ok && reader.root == "/" {
+		root = reader.root
+		collectors = &storageCollectors{
+			inventory: startStorageCollection(ctx, storageInventoryInterval, false),
+			health:    startStorageCollection(ctx, storageHealthInterval, true),
+		}
+	}
 	ticker := time.NewTicker(sampleInterval)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		s.sample()
+		s.sampleWithStorage(collectors.read(root))
 		select {
 		case <-ctx.Done():
 			return
@@ -132,6 +143,10 @@ func (s *Sampler) Run(ctx context.Context) {
 }
 
 func (s *Sampler) sample() {
+	s.sampleWithStorage(nil)
+}
+
+func (s *Sampler) sampleWithStorage(input *storageInput) {
 	reading, err := s.reader.Read()
 	memory := s.reader.ReadMemory()
 	var interfaces []NetworkInterface
@@ -157,6 +172,7 @@ func (s *Sampler) sample() {
 		s.count = 0
 		s.previous = Reading{}
 		s.networkInterfaces = nil
+		s.storage = storageState{}
 	} else if s.lastMS != 0 && nowMS-s.lastMS > maxSampleDelay.Milliseconds() {
 		// Unix timestamps expose sleep even when the monotonic clock stops.
 		s.append(observation{timestampMS: s.lastMS + sampleInterval.Milliseconds()})
@@ -173,6 +189,8 @@ func (s *Sampler) sample() {
 	if s.networkReader != nil {
 		point.network = s.sampleNetwork(interfaces, primary, networkErr, nowMS, elapsedMS, elapsed)
 	}
+	contiguous := elapsed > 0 && elapsed <= maxSampleDelay && elapsedMS > 0 && elapsedMS <= maxSampleDelay.Milliseconds()
+	point.storage = s.storage.sample(input, now, contiguous)
 	if err != nil {
 		s.previous = Reading{}
 		s.current = Snapshot{}

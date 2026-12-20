@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Nexora SMART health without polling sleeping drives
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=10min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

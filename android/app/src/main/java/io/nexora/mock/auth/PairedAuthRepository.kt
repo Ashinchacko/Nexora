@@ -2,6 +2,7 @@ package io.nexora.mock.auth
 
 import android.content.Context
 import io.nexora.mock.monitoring.MonitorRange
+import io.nexora.mock.storageIdPattern
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -247,17 +248,35 @@ internal class PairedAuthRepository(
     }
 
     /** Keep the bearer private. The caller can only select a predefined metric. */
-    suspend fun metricRequest(sessionId: String, endpoint: MetricEndpoint, range: MonitorRange? = null, interfaceIndex: Int? = null): JSONObject = serialized {
-        val epoch = currentGeneration()
-        check(hasCurrentAccess() && session?.id == sessionId)
-        val paired = checkNotNull(connection.value)
-        val bearer = checkNotNull(token)
+    suspend fun metricRequest(sessionId: String, endpoint: MetricEndpoint, range: MonitorRange? = null, interfaceIndex: Int? = null): JSONObject {
         require((endpoint == MetricEndpoint.Network && range != null) == (interfaceIndex != null))
         require(interfaceIndex == null || interfaceIndex > 0)
         val path = if (range == null) endpoint.path else buildString {
             append("${endpoint.path}/history?range=${range.label}")
             if (interfaceIndex != null) append("&interface=$interfaceIndex")
         }
+        return authenticatedRead(sessionId, path)
+    }
+
+    suspend fun storageInventory(sessionId: String): JSONObject = authenticatedRead(sessionId, "storage")
+
+    suspend fun storageHistory(sessionId: String, id: String, array: Boolean, range: MonitorRange): JSONObject {
+        require(id.matches(storageIdPattern))
+        val collection = if (array) "raid" else "devices"
+        return authenticatedRead(sessionId, "storage/$collection/$id/history?range=${range.label}")
+    }
+
+    suspend fun storageActivity(sessionId: String, id: String, array: Boolean): JSONObject {
+        require(id.matches(storageIdPattern))
+        val collection = if (array) "raid" else "devices"
+        return authenticatedRead(sessionId, "storage/$collection/$id/activity")
+    }
+
+    private suspend fun authenticatedRead(sessionId: String, path: String): JSONObject = serialized {
+        val epoch = currentGeneration()
+        check(hasCurrentAccess() && session?.id == sessionId)
+        val paired = checkNotNull(connection.value)
+        val bearer = checkNotNull(token)
         try {
             val response = api.request(paired, path, bearer)
             requireCurrent(epoch)

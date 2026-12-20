@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOf
 import org.json.JSONObject
 
 /** One lifecycle collector per visible metric, independent of how many cards consume it. */
@@ -24,6 +25,56 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
 
     private val networkState = MutableStateFlow(NetworkUiState())
     val network = networkState.asStateFlow()
+    private val storageState = MutableStateFlow<StorageUiState>(StorageUiState.Loading)
+    val storage = storageState.asStateFlow()
+    private val storageDetailState = MutableStateFlow(StorageDetailUiState())
+    val storageDetail = storageDetailState.asStateFlow()
+
+    suspend fun observeStorage(sessionId: String) {
+        var lastTimestamp = 0L
+        var lastChange = System.nanoTime()
+        poll(flowOf(Unit), storageState, StorageUiState.Loading, "Storage",
+            { _, _ -> StorageUiState.Loading }, { StorageUiState.Unavailable(it) }, intervalMs = 5_000,
+        ) {
+            val snapshot = decodeStorage(auth.storageInventory(sessionId))
+            val now = System.nanoTime()
+            if (snapshot.timestampMs != lastTimestamp) {
+                lastTimestamp = snapshot.timestampMs
+                lastChange = now
+            } else if (now - lastChange > 15_000_000_000L) {
+                throw ApiFailure(503, "Storage samples are stale.")
+            }
+            StorageUiState.Ready(snapshot)
+        }
+    }
+
+    suspend fun observeStorageDetail(sessionId: String, requests: Flow<StorageDetailRequest>) = poll(
+        requests, storageDetailState, StorageDetailUiState(), "Storage",
+        { _, request -> StorageDetailUiState(request) },
+        { StorageDetailUiState() }, intervalMs = 5_000,
+    ) { request ->
+        val snapshot = (storage.value as? StorageUiState.Ready)?.snapshot ?: return@poll StorageDetailUiState(request)
+        val detail = snapshot.device(request.id) ?: return@poll StorageDetailUiState(request)
+        val performance = request.performanceId?.let(snapshot::device)
+        val history = performance?.let { drive ->
+            detailIfAvailable {
+                decodeStorageHistory(auth.storageHistory(sessionId, drive.id, drive.kind == "md", request.range),
+                    drive.id, request.range).takeIf { it.timestampMs in (snapshot.timestampMs - 15_000)..(snapshot.timestampMs + 15_000) }
+            }
+        }
+        val activity = detailIfAvailable {
+            decodeStorageActivity(auth.storageActivity(sessionId, detail.id, request.array))
+        }
+        StorageDetailUiState(request, history, activity)
+    }
+
+    private suspend fun <T> detailIfAvailable(fetch: suspend () -> T): T? = try {
+        fetch()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
 
     suspend fun observeNetwork(sessionId: String, requests: Flow<Pair<MonitorRange, String>>) = poll(
         requests, networkState, NetworkUiState(), "Network",
@@ -75,7 +126,7 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
 
     private suspend fun <Request, State> poll(
         requests: Flow<Request>, state: MutableStateFlow<State>, empty: State, label: String,
-        loading: (State, Request) -> State, failed: (String) -> State, fetch: suspend (Request) -> State,
+        loading: (State, Request) -> State, failed: (String) -> State, intervalMs: Long = 3_000, fetch: suspend (Request) -> State,
     ) {
         try {
             requests.collectLatest { request ->
@@ -95,7 +146,7 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
                             else -> "$label readings unavailable · Retrying"
                         })
                     }
-                    delay(3_000)
+                    delay(intervalMs)
                 }
             }
         } finally {

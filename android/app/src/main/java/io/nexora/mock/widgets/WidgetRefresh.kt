@@ -16,6 +16,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import io.nexora.mock.DashboardViewModel
 import io.nexora.mock.ProfileStorage
+import io.nexora.mock.StorageUiState
 import io.nexora.mock.R
 import io.nexora.mock.apps.data.PreferencesAppsStore
 import io.nexora.mock.auth.AuthState
@@ -52,7 +53,7 @@ internal object WidgetRefresh {
             val storage = ProfileStorage(id, PreferencesRaidStore(context), PreferencesFilesStore(context),
                 development = false, appsStore = PreferencesAppsStore(context))
             val snapshot = projectWidgetSnapshot(InMemoryDemoRepository().state.value,
-                storage.raid.state.value, storage.apps.state.value, nic, System.currentTimeMillis())
+                storage.apps.state.value, nic, System.currentTimeMillis())
             if (auth.hasCurrentAccess()) store.saveInitialSnapshot(snapshot) else null
         }
     }
@@ -174,8 +175,8 @@ internal suspend fun observeWidgetSnapshots(context: Context, model: DashboardVi
         val storage = model.storageFor(profileId)
         var lastPublished: WidgetSnapshot? = null
         var lastUpdate = 0L
-        combine(model.demo.state, storage.raid.state, storage.apps.state) { demo, raid, apps ->
-            projectWidgetSnapshot(demo, raid, apps, nic, System.currentTimeMillis())
+        combine(model.demo.state, model.metrics.storage, storage.apps.state) { demo, live, apps ->
+            projectWidgetSnapshot(demo, apps, nic, System.currentTimeMillis(), (live as? StorageUiState.Ready)?.snapshot)
         }.conflate().collect { snapshot ->
             val now = SystemClock.elapsedRealtime()
             val previous = lastPublished

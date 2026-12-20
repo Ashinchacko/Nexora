@@ -51,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- Codex/rinto integrated live read-only disk, filesystem, MD RAID, SMART and per-device I/O monitoring on `codex/storage-monitoring`. See [the handoff](NEXORA_CONTEXT.md#storage-monitoring) for verification and the published `coordination` branch for the commit and reservation record.
 - 2026-12-19 Codex/ship integrated network monitoring. Arch HTTPS, Go checks, Android build and 133 JVM tests passed. No phone run.
 - 2026-12-19 Codex/ship integrated verified Home identity and system uptime. Go, 125 JVM tests, temporary server restart and A015 Home verified.
 - 2026-12-19 Codex/ship memory team integrated RAM, swap and phone-local monitoring times. Go checks, Android build, 124 JVM tests, Arch HTTPS and A015 Home verified. See NEXORA_CONTEXT.md.

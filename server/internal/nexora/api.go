@@ -12,18 +12,21 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"nexora/server/internal/cpu"
+	"nexora/server/internal/storage"
 )
 
 const Version = "0.1.0"
 
 type api struct {
 	cpu      *cpu.Sampler
+	storage  storageSampler
 	store    *Store
 	ca       []byte
 	name     string
@@ -37,6 +40,9 @@ type api struct {
 
 func Handler(store *Store, ca []byte, name string, sampler *cpu.Sampler) http.Handler {
 	a := &api{cpu: sampler, store: store, ca: ca, name: name, now: time.Now, hashing: make(chan struct{}, 2)}
+	if sampler != nil {
+		a.storage = sampler
+	}
 	return a.routes()
 }
 
@@ -94,6 +100,7 @@ func (a *api) routes() http.Handler {
 	}))
 	mux.HandleFunc("GET /api/v1/metrics/cpu/history", historyHandler(a, a.cpu.History))
 	mux.HandleFunc("GET /api/v1/metrics/memory/history", historyHandler(a, a.cpu.MemoryHistory))
+	a.storageRoutes(mux)
 	mux.HandleFunc("GET /api/v1/auth/me", a.authenticated(func(w http.ResponseWriter, _ *http.Request, account administrator, _ []byte) {
 		reply(w, http.StatusOK, account)
 	}))
@@ -117,7 +124,7 @@ func (a *api) routes() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		handler, pattern := mux.Handler(r)
+		_, pattern := mux.Handler(r)
 		if pattern == "" {
 			for _, method := range []string{"GET", "POST"} {
 				probe := r.Clone(r.Context())
@@ -131,8 +138,110 @@ func (a *api) routes() http.Handler {
 			apiError(w, http.StatusNotFound, "not_found")
 			return
 		}
-		handler.ServeHTTP(w, r)
+		mux.ServeHTTP(w, r)
 	})
+}
+
+var storageID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,96}$`)
+
+type storageSampler interface {
+	CurrentStorage() storage.Inventory
+	StorageHistory(id, rangeName string) (cpu.StorageHistory, bool)
+	StorageActivity(id string) cpu.StorageActivity
+}
+
+func (a *api) storageRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/storage", a.storageEndpoint("", ""))
+	for _, resource := range []string{"devices", "raid"} {
+		path := "/api/v1/storage/" + resource
+		mux.HandleFunc("GET "+path, a.storageEndpoint(resource, ""))
+		path += "/{id}"
+		mux.HandleFunc("GET "+path, a.storageEndpoint(resource, "detail"))
+		mux.HandleFunc("GET "+path+"/performance", a.storageEndpoint(resource, "performance"))
+		mux.HandleFunc("GET "+path+"/history", a.storageEndpoint(resource, "history"))
+		mux.HandleFunc("GET "+path+"/activity", a.storageEndpoint(resource, "activity"))
+		if resource == "raid" {
+			mux.HandleFunc("GET "+path+"/members", a.storageEndpoint(resource, "members"))
+		}
+	}
+}
+
+func (a *api) storageEndpoint(resource, operation string) http.HandlerFunc {
+	return a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+		var rangeName string
+		if operation == "history" {
+			query, err := url.ParseQuery(r.URL.RawQuery)
+			rangeName = query.Get("range")
+			if err != nil || len(query) != 1 || len(query["range"]) != 1 ||
+				(rangeName != "1m" && rangeName != "5m" && rangeName != "15m" && rangeName != "1h" && rangeName != "24h") {
+				apiError(w, http.StatusBadRequest, "invalid_query")
+				return
+			}
+		} else if r.URL.RawQuery != "" {
+			apiError(w, http.StatusBadRequest, "invalid_query")
+			return
+		}
+		if a.storage == nil {
+			apiError(w, http.StatusServiceUnavailable, "storage_unavailable")
+			return
+		}
+		current := a.storage.CurrentStorage()
+		if current.TimestampMS == 0 || time.Since(time.UnixMilli(current.TimestampMS)) > 10*time.Second {
+			apiError(w, http.StatusServiceUnavailable, "storage_unavailable")
+			return
+		}
+		if resource == "" {
+			reply(w, http.StatusOK, current)
+			return
+		}
+		key, devices := "devices", current.Devices
+		if resource == "raid" {
+			key, devices = "arrays", current.Arrays
+		}
+		if operation == "" {
+			reply(w, http.StatusOK, map[string]any{"timestamp_ms": current.TimestampMS, key: devices})
+			return
+		}
+		id := r.PathValue("id")
+		if !storageID.MatchString(id) {
+			apiError(w, http.StatusNotFound, "unknown_storage_device")
+			return
+		}
+		device, found := findStorageDevice(devices, id)
+		if !found {
+			apiError(w, http.StatusNotFound, "unknown_storage_device")
+			return
+		}
+		switch operation {
+		case "detail":
+			reply(w, http.StatusOK, device)
+		case "performance":
+			reply(w, http.StatusOK, map[string]any{
+				"id": id, "timestamp_ms": current.TimestampMS,
+				"read_bytes_per_second": device.ReadBytesPerSecond, "write_bytes_per_second": device.WriteBytesPerSecond,
+			})
+		case "history":
+			history, ok := a.storage.StorageHistory(id, rangeName)
+			if !ok {
+				apiError(w, http.StatusNotFound, "unknown_storage_device")
+				return
+			}
+			reply(w, http.StatusOK, history)
+		case "members":
+			reply(w, http.StatusOK, map[string]any{"timestamp_ms": current.TimestampMS, "members": append([]storage.Member{}, device.Members...)})
+		case "activity":
+			reply(w, http.StatusOK, a.storage.StorageActivity(id))
+		}
+	})
+}
+
+func findStorageDevice(devices []storage.Device, id string) (storage.Device, bool) {
+	for _, device := range devices {
+		if device.ID == id {
+			return device, true
+		}
+	}
+	return storage.Device{}, false
 }
 
 func reply(w http.ResponseWriter, status int, value any) {

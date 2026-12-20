@@ -17,6 +17,7 @@ import (
 
 	"nexora/server/internal/cpu"
 	"nexora/server/internal/nexora"
+	"nexora/server/internal/storage"
 )
 
 func main() {
@@ -26,12 +27,16 @@ func main() {
 }
 
 func run() error {
-	mode := flag.String("mode", "serve", "serve, check, admin-status or provision-admin")
+	mode := flag.String("mode", "serve", "serve, check, admin-status, provision-admin or storage-health")
 	configPath := flag.String("config", "/etc/nexora/config.json", "server configuration path")
 	dbPath := flag.String("db", "/var/lib/nexora-data/nexora.db", "administrator and session database")
 	tlsDir := flag.String("tls-dir", os.Getenv("CREDENTIALS_DIRECTORY"), "directory with HTTPS credentials")
 	flag.Parse()
 	switch *mode {
+	case "storage-health":
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		return storage.WriteHealthCache(ctx, "/run/nexora-storage-health/snapshot.json")
 	case "check", "serve":
 		config, err := nexora.ReadConfig(*configPath)
 		if err != nil {

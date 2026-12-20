@@ -23,7 +23,22 @@ import (
 	"time"
 
 	"nexora/server/internal/cpu"
+	"nexora/server/internal/storage"
 )
+
+type storageFixture struct {
+	inventory storage.Inventory
+}
+
+func (f storageFixture) CurrentStorage() storage.Inventory { return f.inventory }
+func (f storageFixture) StorageHistory(id, period string) (cpu.StorageHistory, bool) {
+	return cpu.StorageHistory{ID: id, TimestampMS: f.inventory.TimestampMS,
+		Samples: []cpu.StorageSample{{TimestampMS: f.inventory.TimestampMS}}}, period == "1m"
+}
+func (f storageFixture) StorageActivity(id string) cpu.StorageActivity {
+	return cpu.StorageActivity{MonitoringSinceMS: f.inventory.TimestampMS,
+		Events: []cpu.StorageEvent{{TimestampMS: f.inventory.TimestampMS, Message: "Array detected"}}}
+}
 
 func TestAdministratorSessionLifecycle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nexora.db")
@@ -83,7 +98,37 @@ func TestAdministratorSessionLifecycle(t *testing.T) {
 	const network = "/api/v1/metrics/network"
 	request("GET", network, "", "", 401)
 	request("GET", network+"/history?interface=2&range=1m", "", "", 401)
+	const storageRoot = "/api/v1/storage"
+	for _, endpoint := range []string{"", "/devices", "/devices/disk", "/devices/disk/performance",
+		"/devices/disk/history?range=1m", "/devices/disk/activity", "/raid", "/raid/array", "/raid/array/members", "/raid/array/activity"} {
+		request("GET", storageRoot+endpoint, "", "", 401)
+	}
 	first := login()
+	request("GET", storageRoot, "", first, 503)
+	arrays := []storage.Device{}
+	inventory := storage.Inventory{TimestampMS: time.Now().UnixMilli(), Devices: []storage.Device{{ID: "disk", Name: "System SSD"}}, Arrays: arrays}
+	a.storage = storageFixture{inventory}
+	empty := request("GET", storageRoot+"/raid", "", first, 200)
+	if !strings.Contains(empty.Body.String(), `"arrays":[]`) {
+		t.Fatalf("empty RAID list: %s", empty.Body)
+	}
+	inventory.Arrays = []storage.Device{{ID: "array", Members: []storage.Member{{DeviceID: "disk", State: "active"}}}}
+	a.storage = storageFixture{inventory}
+	for _, endpoint := range []string{"", "/devices", "/devices/disk", "/devices/disk/performance",
+		"/devices/disk/history?range=1m", "/devices/disk/activity", "/raid", "/raid/array", "/raid/array/performance",
+		"/raid/array/history?range=1m", "/raid/array/members", "/raid/array/activity"} {
+		request("GET", storageRoot+endpoint, "", first, 200)
+	}
+	request("GET", storageRoot+"/devices/missing", "", first, 404)
+	request("GET", storageRoot+"/devices/array", "", first, 404)
+	request("GET", storageRoot+"/devices/%2Fetc%2Fpasswd", "", first, 404)
+	request("GET", storageRoot+"/raid/array/history?range=1m&range=5m", "", first, 400)
+	request("GET", storageRoot+"/raid/array/activity?extra=ignored", "", first, 400)
+	request("POST", storageRoot+"/raid/array", "", first, 405)
+	stale := inventory
+	stale.TimestampMS = now.Add(-11 * time.Second).UnixMilli()
+	a.storage = storageFixture{stale}
+	request("GET", storageRoot, "", first, 503)
 	request("GET", network, "", first, 503)
 	for _, query := range []string{"", "?interface=2&range=1m", "?interface=-1&range=1m", "?interface=../../etc&range=5m", "?interface=1&range=1h&interface=2", "?interface=1&range=invalid", "?interface=1&range=1m&bad=%GG"} {
 		request("GET", network+"/history"+query, "", first, 400)
@@ -105,6 +150,7 @@ func TestAdministratorSessionLifecycle(t *testing.T) {
 	request("GET", "/api/v1/metrics/cpu", "", first, 401)
 	request("GET", "/api/v1/metrics/memory", "", first, 401)
 	request("GET", network, "", first, 401)
+	request("GET", storageRoot, "", first, 401)
 	second := login()
 	if first == second {
 		t.Fatal("session tokens are repeated")

@@ -102,6 +102,7 @@ class MainActivity : ComponentActivity() {
                                 if (model.demo.state.value.powerState == "Running") model.storageFor(profile.id).apps.advance(5)
                             }
                         }
+                        launch { model.metrics.observeStorage(session) }
                         launch { observeWidgetSnapshots(applicationContext, model) }
                     }
                 }

@@ -88,6 +88,7 @@ internal object WidgetSnapshotCodec {
         .put("updated", snapshot.updatedAtMillis)
         .put("cpu", snapshot.cpuPercent)
         .put("ram", snapshot.ramPercent)
+        .put("liveStorage", true)
         .put("interfaces", JSONArray(snapshot.interfaces.map { nic ->
             JSONObject().put("id", nic.id).put("name", nic.name)
                 .put("down", nic.downBytesPerSecond).put("up", nic.upBytesPerSecond)
@@ -113,19 +114,20 @@ internal object WidgetSnapshotCodec {
         .toString()
 
     fun decode(value: String): WidgetSnapshot = JSONObject(value).run {
+        val liveStorage = optBoolean("liveStorage")
         WidgetSnapshot(
             getString("host"), WidgetServerStatus.valueOf(getString("status")), nullableLong("uptime"),
             getLong("updated"), nullableDouble("cpu"), nullableDouble("ram"),
             objects("interfaces").map { nic ->
                 WidgetInterface(nic.getString("id"), nic.getString("name"), nic.nullableLong("down"), nic.nullableLong("up"))
             },
-            objects("storage").map { disk ->
+            if (!liveStorage) emptyList() else objects("storage").map { disk ->
                 WidgetStorage(disk.getString("id"), disk.getString("name"), disk.nullableLong("used"),
                     disk.nullableLong("total"), WidgetHealth.valueOf(disk.getString("health")), disk.getString("label"),
                     disk.nullableLong("rebuild")?.toInt())
             },
             getInt("runningServices"), getInt("failedServices"), getInt("runningContainers"), getInt("failedContainers"),
-            WidgetHealth.valueOf(getString("storageHealth")),
+            if (liveStorage) WidgetHealth.valueOf(getString("storageHealth")) else WidgetHealth.Unknown,
             objects("samples").map { sample ->
                 val network = sample.getJSONObject("network")
                 WidgetSample(sample.getLong("at"), sample.nullableDouble("cpu"), sample.nullableDouble("ram"),

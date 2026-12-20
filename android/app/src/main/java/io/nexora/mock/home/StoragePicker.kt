@@ -14,8 +14,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.nexora.mock.StorageDevice
 import io.nexora.mock.demo.*
 import io.nexora.mock.design.*
+import io.nexora.mock.raid.ui.storageBytes
+import io.nexora.mock.raid.ui.storageHealthLabel
+import io.nexora.mock.raid.ui.storageTypeLabel
 
 /** Known filesystem bytes are separate from capacity outside partitions. */
 internal data class Space(val id: String, val name: String, val detail: String, val total: Long,
@@ -32,6 +36,19 @@ internal fun storageSpaces(state: DemoState): List<Space> = state.drives.map { d
         systems.mapNotNull { it.availableBytes }.takeIf { it.isNotEmpty() }?.sum(),
         (drive.capacityBytes - partitions.sumOf { it.sizeBytes }).coerceAtLeast(0L),
         coverage && systems.all { it.usedBytes != null }, coverage && systems.all { it.availableBytes != null })
+}
+internal fun liveStorageSpace(device: StorageDevice): Space {
+    val filesystemCapacity = device.filesystemTotalBytes?.takeIf { it > 0 }
+    val used = device.usedBytes?.takeIf { filesystemCapacity != null }
+    val available = device.availableBytes?.takeIf { filesystemCapacity != null }
+    val detail = listOf(
+        device.path.ifBlank { device.device },
+        storageTypeLabel(device),
+        storageHealthLabel(device.health),
+        storageBytes(device.capacityBytes),
+    ).filter(String::isNotBlank).joinToString(" · ")
+    return Space(device.id, device.name, detail, filesystemCapacity ?: 0L, used, available,
+        0L, used != null, available != null)
 }
 /** Resolve old persisted filesystem selections to their physical drive, or a safe first drive. */
 internal fun selectedStorageSpace(state: DemoState, spaces: List<Space>, id: String): Space? {
@@ -53,7 +70,7 @@ private data class StorageFractions(val used: Float, val available: Float, val u
     val available by transition.animateFloat({ NexoraMotion.spec(400) }, label = "Available") { it.available }
     val unallocated by transition.animateFloat({ NexoraMotion.spec(400) }, label = "Unallocated") { it.unallocated }
     val scheme = MaterialTheme.colorScheme
-    val description = "${space.name}: ${if (space.usedComplete) "Used" else "Known used"} ${formatBytes(space.used)}, ${if (space.availableComplete) "available" else "known available"} ${formatBytes(space.available)}, unallocated ${formatBytes(space.unallocated)}"
+    val description = if (space.total == 0L) "${space.name}: utilization unavailable" else "${space.name}: ${if (space.usedComplete) "Used" else "Known used"} ${formatBytes(space.used)}, ${if (space.availableComplete) "available" else "known available"} ${formatBytes(space.available)}, unallocated ${formatBytes(space.unallocated)}"
     Canvas(modifier.semantics { contentDescription = description }) {
         val width = size.minDimension * .145f
         val stroke = Stroke(width)

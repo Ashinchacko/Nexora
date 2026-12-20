@@ -1,16 +1,11 @@
 package io.nexora.mock.widgets
 
 import io.nexora.mock.apps.data.AppsState
+import io.nexora.mock.StorageSnapshot
 import io.nexora.mock.demo.DemoState
 import io.nexora.mock.demo.ServiceStatus
-import io.nexora.mock.home.dashboardSpaces
 import io.nexora.mock.monitoring.window
 import io.nexora.mock.projectApps
-import io.nexora.mock.raid.data.RaidArrayStatus
-import io.nexora.mock.raid.data.RaidDriveHealth
-import io.nexora.mock.raid.data.RaidJobKind
-import io.nexora.mock.raid.data.RaidState
-import io.nexora.mock.raid.ui.owner
 import java.time.Duration
 
 internal enum class WidgetKind { ServerStatus, ResourceUsage, StorageRaid, SystemHealth, NetworkUsage }
@@ -71,7 +66,7 @@ internal data class WidgetSample(
 internal data class WidgetRate(val downBytesPerSecond: Long?, val upBytesPerSecond: Long?)
 
 internal fun projectWidgetSnapshot(
-    demo: DemoState, raid: RaidState, apps: AppsState, selectedInterface: String?, capturedAt: Long
+    demo: DemoState, apps: AppsState, selectedInterface: String?, capturedAt: Long, liveStorage: StorageSnapshot? = null,
 ): WidgetSnapshot {
     val projected = projectApps(demo, apps)
     val status = when (demo.powerState) {
@@ -82,40 +77,19 @@ internal fun projectWidgetSnapshot(
         else -> WidgetServerStatus.Unknown
     }
     val online = status == WidgetServerStatus.Online
-    val spaces = dashboardSpaces(demo, raid)
-    val storage = spaces.map { space ->
-        val array = raid.array(space.id)
-        if (array != null) {
-            val state = raid.status(array)
-            val health = when (state) {
-                RaidArrayStatus.Healthy -> WidgetHealth.Healthy
-                RaidArrayStatus.Failed -> WidgetHealth.Critical
-                RaidArrayStatus.Unsupported -> WidgetHealth.Unknown
-                else -> WidgetHealth.Warning
-            }
-            val rebuild = raid.activeJob(array.id)?.takeIf { it.kind == RaidJobKind.Rebuild }?.progressPercent
-            WidgetStorage(array.id, space.name, space.used.takeIf { raid.mountedAvailable(array) },
-                space.total.takeIf { it > 0 }, health, state.name, rebuild)
-        } else {
-            val drive = checkNotNull(raid.drive(space.id))
-            val health = when (drive.health) {
-                RaidDriveHealth.Healthy -> WidgetHealth.Healthy
-                RaidDriveHealth.Failed -> WidgetHealth.Critical
-                RaidDriveHealth.Unknown -> WidgetHealth.Unknown
-            }
-            WidgetStorage(drive.id, if (drive.system) "System SSD" else space.name,
-                space.used.takeIf { space.usedComplete && health != WidgetHealth.Critical },
-                space.total.takeIf { it > 0 }, health, drive.health.name, null)
+    val storage = liveStorage?.let { snapshot ->
+        (snapshot.arrays + snapshot.devices.filter { it.raidIds.isEmpty() }).map { device ->
+            WidgetStorage(device.id, device.name, device.usedBytes,
+                device.filesystemTotalBytes ?: device.capacityBytes,
+                storageWidgetHealth(device.health), device.health.ifBlank { "unavailable" }.replaceFirstChar(Char::uppercaseChar),
+                device.syncProgressPercent?.toInt().takeIf { device.syncAction in setOf("recover", "resync", "reshape") })
         }
-    } + raid.drives.filter { !it.connected && raid.owner(it.id) == null }.map { drive ->
-        WidgetStorage(drive.id, drive.model, null, drive.capacityBytes.takeIf { it > 0 },
-            WidgetHealth.Critical, "Disconnected", null)
-    }
+    }.orEmpty()
+    val healths = liveStorage?.let { (it.devices + it.arrays).map { device -> storageWidgetHealth(device.health) } }.orEmpty()
     val overallStorage = when {
-        raid.persistenceWarning != null -> WidgetHealth.Unknown
-        raid.drives.any { it.health == RaidDriveHealth.Failed } || storage.any { it.health == WidgetHealth.Critical } -> WidgetHealth.Critical
-        storage.any { it.health == WidgetHealth.Warning } -> WidgetHealth.Warning
-        storage.isEmpty() || storage.any { it.health == WidgetHealth.Unknown } -> WidgetHealth.Unknown
+        WidgetHealth.Critical in healths -> WidgetHealth.Critical
+        WidgetHealth.Warning in healths -> WidgetHealth.Warning
+        healths.isEmpty() || WidgetHealth.Unknown in healths -> WidgetHealth.Unknown
         else -> WidgetHealth.Healthy
     }
     val samples = demo.history.window(demo.current.at, 900)
@@ -141,4 +115,11 @@ internal fun projectWidgetSnapshot(
         },
         selectedInterface?.takeIf { id -> demo.interfaces.any { it.id == id } } ?: demo.interfaces.firstOrNull()?.id
     )
+}
+
+private fun storageWidgetHealth(health: String): WidgetHealth = when (health) {
+    "healthy" -> WidgetHealth.Healthy
+    "warning", "degraded", "rebuilding", "resyncing" -> WidgetHealth.Warning
+    "failing", "failed" -> WidgetHealth.Critical
+    else -> WidgetHealth.Unknown
 }

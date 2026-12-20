@@ -832,7 +832,8 @@ deploy_backend() {
         error 'Go compilation failed. Existing service files have been preserved.'
         return 1
     fi
-    cp "$source_dir/deploy/systemd/"nexora{,-firewall}.service "$bundle/" || return 1
+    cp "$source_dir/deploy/systemd/"nexora{,-firewall,-storage-health}.service \
+        "$source_dir/deploy/systemd/nexora-storage-health.timer" "$bundle/" || return 1
 
     rules=$(as_root nft -j list ruleset) || { error 'Could not inspect the existing nftables firewall.'; return 1; }
     if command -v iptables-save >/dev/null; then
