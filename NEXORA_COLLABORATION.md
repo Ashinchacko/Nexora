@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship-files-lockout | Distinguish Files sudo account lockout from incorrect passwords (2026-12-20 20:32 UTC) | Android Files SFTP client, Files SSH sudo transport, related JVM tests, NEXORA_CONTEXT.md and docs/file-management.md (Files sections only) | codex/admin-files-system-backup | In progress | 2026-12-20 20:32 UTC |
 | Codex/standalone-remove | Standalone Btrfs storage removal, started 2026-12-20 20:29 UTC | deploy/storage-provision/{engine,decommission,decommission_inventory}.py; tests/storage-provision/{decommission,decommission-inventory,engine}-test.py; android/app/src/main/java/io/nexora/mock/raid/{provision/StorageProvisioning.kt,ui/StorageViews.kt,ui/RaidDeletionDialog.kt,ui/LiveStorageProvision.kt}; android/app/src/test/java/io/nexora/mock/raid/provision/StorageProvisioningTest.kt; docs/storage-provisioning.md (standalone removal); NEXORA_CONTEXT.md (Storage handoff only) | codex/raid-decommission | Active | 2026-12-20 20:29 UTC |
 
 ## Handle conflicts
