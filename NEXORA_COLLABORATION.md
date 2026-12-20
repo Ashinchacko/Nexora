@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-process-fix | Process CPU and RSS availability (2026-12-20 06:57:54 UTC) | server/internal/nexora/{processes.go,processes_test.go}, NEXORA_CONTEXT.md | codex/process-metrics-availability | Live verified. Updating handoff after SSH release. | 2026-12-20 06:57:54 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/ship-process-fix published a0eb16d18f798d8ca4b4a644250cdc645e9d636d and deployed the read-only process metrics correction. Verified CPU and RSS for all 198 sampled rows. Reservation released.
 - 2026-12-20 Codex/rinto published native Android SSH and Arch key setup on master at fbaa4fca43038df3fae60db34223380a4e0f5811. Android debug build, Linux Go checks and disposable installer fixtures passed. Live phone-to-Arch SSH and service activation remain unverified. SSH reservation released.
 - 2026-12-20 Codex/ship-services-processes integrated live System Services and Processes into master at 5a7848bb6c3c5613e22de42550e80f33c71f2807. Go tests, vet, backend build, Android debug assembly and 166 JVM tests passed, with no rollout. Integration reservations released.
 - 2026-12-20 Codex/ship-files-master integrated the verified live Files backend and Android Files, System and Home views into master at 44d576da31d9ed70392ea69301b4013ebfe66f30. Full Go suite, vet, backend build, Bash preflight and 161 Android JVM tests passed. No rollout. Files reservations released.
