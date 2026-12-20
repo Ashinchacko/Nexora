@@ -1,0 +1,38 @@
+[Unit]
+Description=Nexora read-only Arch package and advisory checker
+Requires=nexora-update-checker.socket
+After=nexora-update-checker.socket network-online.target
+PartOf=nexora.service
+ConditionFileIsExecutable=/usr/local/bin/nexora-server
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/nexora-server -mode update-checker
+DynamicUser=yes
+User=nexora-update-checker
+StateDirectory=nexora-update-checker
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SocketBindDeny=any
+RestrictNamespaces=yes
+RestrictRealtime=yes
+InaccessiblePaths=-/etc/nexora -/var/lib/nexora-data -/var/lib/nexora -/run/credentials/nexora.service
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=10s
+
+[Install]
+WantedBy=nexora.service

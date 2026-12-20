@@ -28,13 +28,17 @@ func main() {
 }
 
 func run() error {
-	mode := flag.String("mode", "serve", "serve, check, admin-status or provision-admin")
+	mode := flag.String("mode", "serve", "serve, check, update-checker, admin-status or provision-admin")
 	configPath := flag.String("config", "/etc/nexora/config.json", "server configuration path")
 	dbPath := flag.String("db", "/var/lib/nexora-data/nexora.db", "administrator and session database")
 	tlsDir := flag.String("tls-dir", os.Getenv("CREDENTIALS_DIRECTORY"), "directory with HTTPS credentials")
 	fileRootsPath := flag.String("file-roots", "", "authorized Files roots JSON (defaults to an optional files.json credential)")
 	flag.Parse()
 	switch *mode {
+	case "update-checker":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return nexora.RunUpdateChecker(ctx)
 	case "check", "serve":
 		config, err := nexora.ReadConfig(*configPath)
 		if err != nil {
@@ -81,7 +85,6 @@ func run() error {
 		}
 		defer listener.Close()
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		nexora.StartUpdateChecks(ctx)
 		sampled := make(chan struct{})
 		go func() {
 			defer close(sampled)

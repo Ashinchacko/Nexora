@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -75,8 +76,8 @@ var systemUpdateMonitor = archUpdateMonitor{
 	now:  time.Now,
 }
 
-// StartUpdateChecks starts the process-owned read-only check loop.
-func StartUpdateChecks(ctx context.Context) {
+// startUpdateChecks starts the process-owned read-only check loop.
+func startUpdateChecks(ctx context.Context) {
 	go func() {
 		systemUpdateMonitor.read(ctx, false)
 		ticker := time.NewTicker(time.Minute)
@@ -99,8 +100,12 @@ func (a *api) updateRoutes(mux *http.ServeMux) {
 				apiError(w, http.StatusBadRequest, "invalid_update_request")
 				return
 			}
-			// Checks are shared by all clients and must survive a client disconnect.
-			reply(w, http.StatusOK, systemUpdateMonitor.read(context.Background(), r.Method == http.MethodPost))
+			snapshot, err := checkerSnapshot(r.Context(), checkerSocket, r.Method == http.MethodPost)
+			if err != nil {
+				apiError(w, http.StatusServiceUnavailable, "update_checker_unavailable")
+				return
+			}
+			reply(w, http.StatusOK, snapshot)
 		}))
 	}
 }
@@ -308,6 +313,11 @@ func (b *archOutput) Write(p []byte) (int, error) {
 func runArchCommand(ctx context.Context, env []string, path string, args ...string) ([]byte, []byte, int) {
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = append([]string{"PATH=/usr/bin", "LC_ALL=C", "HOME=/nonexistent"}, env...)
+	// A timed-out checkupdates shell can leave fakeroot and pacman behind.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	cmd.WaitDelay = 2 * time.Second
 	out, diagnostic := &archOutput{limit: updateResultLimit}, &archOutput{limit: 64 << 10}
 	cmd.Stdout, cmd.Stderr = out, diagnostic
