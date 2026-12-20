@@ -1,12 +1,15 @@
 package io.nexora.mock.ssh
 
+import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.SftpATTRS
 import com.jcraft.jsch.SftpException
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
@@ -90,6 +93,49 @@ internal class SftpConnection(
             throw SftpFailure(SftpFailure.Kind.EXISTS)
         }
     }
+
+    /** One fixed, unprivileged helper on the already pinned SSH session. Never interpolates shell text. */
+    fun filesRequest(header: ByteArray, timeoutSeconds: Long, body: ((OutputStream) -> Unit)? = null): String =
+        request(timeoutSeconds = timeoutSeconds) {
+            require(header.size in 1..16_384)
+            val exec = session.openChannel("exec") as ChannelExec
+            try {
+                exec.setCommand("/usr/local/bin/nexora-files request")
+                exec.setErrStream(object : OutputStream() { override fun write(value: Int) = Unit })
+                val response = exec.inputStream
+                val output = exec.outputStream
+                exec.connect(7_000)
+                var writeError: IOException? = null
+                try {
+                    output.use {
+                        it.write(header)
+                        it.write('\n'.code)
+                        body?.invoke(it)
+                    }
+                } catch (failure: IOException) {
+                    writeError = failure
+                }
+                val result = ByteArrayOutputStream()
+                val buffer = ByteArray(4096)
+                while (true) {
+                    val count = response.read(buffer)
+                    if (count < 0) break
+                    if (result.size() + count > 512 * 1024) throw SftpFailure(SftpFailure.Kind.TOO_MANY)
+                    result.write(buffer, 0, count)
+                }
+                if (result.size() == 0) {
+                    val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+                    while (!exec.isClosed && exec.exitStatus == -1 && System.nanoTime() < until) Thread.sleep(15)
+                    if (exec.exitStatus == 127) throw SftpFailure(SftpFailure.Kind.UNSUPPORTED)
+                    throw writeError ?: SftpFailure(SftpFailure.Kind.FAILED)
+                }
+                result.toString(Charsets.UTF_8.name())
+            } catch (failure: com.jcraft.jsch.JSchException) {
+                throw SftpFailure(if (isConnected) SftpFailure.Kind.FAILED else SftpFailure.Kind.CONNECTION)
+            } finally {
+                exec.disconnect()
+            }
+        }
 
     // OpenSSH's SFTP v3 rename can overwrite a concurrently created directory.
     // JSch's POSIX rename extension also replaces destination entries by design.

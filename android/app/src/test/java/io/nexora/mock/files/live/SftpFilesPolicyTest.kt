@@ -25,7 +25,10 @@ class SftpFilesPolicyTest {
             "/home/owner/.ssh/authorized_keys", "/srv/data/../etc", "/srv//data", "/many\nlines").forEach {
             assertFalse(it, SftpPathPolicy.allowed(it))
         }
-        assertTrue(SftpPathPolicy.allowed("/etc/ssh/ssh_host_ed25519_key.pub"))
+        assertFalse(SftpPathPolicy.allowed("/etc/ssh/ssh_host_ed25519_key.pub"))
+        assertFalse(SftpPathPolicy.allowed("/home/owner/Project/.ENV.production"))
+        assertFalse(SftpPathPolicy.allowed("/home/owner/.local/state/nexora-apps/immich/project/.db-password"))
+        assertTrue(SftpPathPolicy.allowed("/etc/os-release"))
         assertThrows(LiveFilesFailure::class.java) { SftpPathPolicy.resolve("/home/owner", "../guest") }
     }
 
@@ -38,6 +41,8 @@ class SftpFilesPolicyTest {
         assertEquals(FileTarget("mount", "O'Brien 世界"), SftpPathPolicy.targetFor("/home/owner/Volume/O'Brien 世界/", locations))
         assertEquals(FileTarget("home", "Volume 2"), SftpPathPolicy.targetFor("/home/owner/Volume 2", locations))
         assertEquals(FileTarget("root"), SftpPathPolicy.targetFor("/", locations))
+        assertEquals(FileTarget("home", " existing \\name "),
+            SftpPathPolicy.targetFor("/home/owner/ existing \\name ", locations))
         assertThrows(LiveFilesFailure::class.java) { SftpPathPolicy.targetFor("/home/owner/../guest", locations) }
         assertThrows(LiveFilesFailure::class.java) { SftpPathPolicy.targetFor("/home/owner/.ssh", locations) }
     }

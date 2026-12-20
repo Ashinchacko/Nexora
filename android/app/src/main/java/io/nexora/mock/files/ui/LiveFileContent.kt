@@ -31,6 +31,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.Channels
 import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -43,6 +44,7 @@ private val textExtensions = setOf("txt", "log", "json", "yaml", "yml", "toml", 
 private val imageExtensions = setOf("png", "jpg", "jpeg", "webp", "bmp", "gif")
 
 private fun extension(name: String) = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+internal fun supportedTextPreview(name: String) = extension(name) in textExtensions
 internal fun supportedPreview(name: String) = extension(name) in textExtensions || extension(name) in imageExtensions
 
 @Composable
@@ -103,7 +105,9 @@ internal fun LivePreview(client: FilesDataSource, target: FileTarget, entry: Liv
         }, confirmButton = { MotionTextButton(onClick = dismiss) { Text("Close") } })
 }
 
-internal data class LiveDownload(val target: FileTarget, val entry: LiveEntry)
+internal data class LiveDownload(val target: FileTarget, val entry: LiveEntry) {
+    val outputName: String get() = if (entry.directory) entry.name + ".zip" else entry.name
+}
 private data class DownloadProgress(val name: String, val index: Int, val count: Int,
     val transferred: Long = 0, val total: Long = 0, val rate: Long = 0, val saving: Boolean = false)
 
@@ -128,9 +132,13 @@ internal fun rememberLiveDownload(
         queued = emptyList()
         val allowed = endPicker()
         if (destination == null || items.isEmpty() || !allowed) return
+        val id = UUID.randomUUID().toString()
+        val transferName = if (items.size == 1) items.single().entry.name else "${items.size} items"
+        client.recordTransfer(LiveFileJob(id, "queued", "download", null, 0, name = transferName))
         job = scope.launch {
             val errors = mutableListOf<String>()
             val failed = mutableListOf<LiveDownload>()
+            var interrupted = false
             try {
                 for ((index, item) in items.withIndex()) {
                     ensureActive()
@@ -147,6 +155,7 @@ internal fun rememberLiveDownload(
                             if (transferred == 0L || transferred == total || now - lastShown > 150_000_000L) {
                                 progress.value = base.copy(transferred = transferred, total = total,
                                     rate = (transferred / elapsed).toLong())
+                                client.recordTransfer(LiveFileJob(id, "running", "download", null, transferred, total, item.entry.name))
                                 lastShown = now
                             }
                         }
@@ -158,6 +167,7 @@ internal fun rememberLiveDownload(
                         errors += "${item.entry.name} · $message"
                         failed += item
                         if (failure is LiveFilesFailure && failure.code == "disconnected") {
+                            interrupted = true
                             val pending = items.drop(index + 1)
                             failed += pending
                             errors += pending.map { "${it.entry.name} · Download did not start." }
@@ -167,7 +177,17 @@ internal fun rememberLiveDownload(
                 }
                 failures = errors
                 retryItems = failed
+                val state = when {
+                    errors.isEmpty() -> "succeeded"
+                    interrupted -> "paused"
+                    else -> "failed"
+                }
+                client.recordTransfer(LiveFileJob(id, state, "download", "${items.size - failed.size} of ${items.size} saved.",
+                    0, name = transferName))
                 if (errors.isEmpty()) notify(if (items.size == 1) "Download saved." else "${items.size} downloads saved.")
+            } catch (cancelled: CancellationException) {
+                client.recordTransfer(LiveFileJob(id, "paused", "download", "Download interrupted.", 0, name = transferName))
+                throw cancelled
             } finally {
                 progress.value = null
                 job = null
@@ -190,7 +210,7 @@ internal fun rememberLiveDownload(
         if (!beginPicker()) return
         queued = items
         try {
-            if (items.size == 1) one.launch(items.single().entry.name) else many.launch(null)
+            if (items.size == 1) one.launch(items.single().outputName) else many.launch(null)
         } catch (_: android.content.ActivityNotFoundException) {
             queued = emptyList()
             endPicker()
@@ -252,12 +272,15 @@ private suspend fun saveDownload(
             if (!temporary.delete()) throw IOException("Could not make the staging file anonymous")
             staging = null
             val channel = file.channel
-            client.copyTo(item.target, item.entry, Channels.newOutputStream(channel), DOWNLOAD_LIMIT, progress)
+            val staged = Channels.newOutputStream(channel)
+            if (item.entry.directory) client.exportTo(item.target, item.entry, staged, DOWNLOAD_LIMIT, progress)
+            else client.copyTo(item.target, item.entry, staged, DOWNLOAD_LIMIT, progress)
             ensureActive()
             saving()
             if (folder) {
                 val parent = DocumentsContract.buildDocumentUriUsingTree(destination, DocumentsContract.getTreeDocumentId(destination))
-                document = DocumentsContract.createDocument(resolver, parent, "application/octet-stream", item.entry.name)
+                document = DocumentsContract.createDocument(resolver, parent,
+                    if (item.entry.directory) "application/zip" else "application/octet-stream", item.outputName)
                     ?: throw IOException("Document provider did not create a file")
             }
             val output = resolver.openOutputStream(checkNotNull(document), "w")
@@ -282,5 +305,43 @@ private suspend fun saveDownload(
     } finally {
         staging?.delete()
         if (!complete) document?.let { runCatching { DocumentsContract.deleteDocument(resolver, it) } }
+    }
+}
+
+internal class LiveThumbnails {
+    private val cache = object : android.util.LruCache<String, Bitmap>(3 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+    }
+
+    suspend fun get(client: FilesDataSource, target: FileTarget, entry: LiveEntry): Bitmap? {
+        val limit = 160L * 1024
+        if (entry.kind != RemoteEntryKind.File || !entry.sizeKnown || entry.sizeBytes !in 1..limit ||
+            extension(entry.name) !in setOf("jpg", "jpeg", "png", "webp")) return null
+        val key = "${target.locationId}/${target.path}|${entry.sizeBytes}|${entry.modifiedMs}"
+        cache.get(key)?.let { return it }
+        // Let transient grid items leave composition before acquiring the shared SSH connection.
+        delay(120)
+        val output = ByteArrayOutputStream(entry.sizeBytes.toInt())
+        return try {
+            client.copyTo(target, entry, output, limit) { _, _ -> }
+            val bytes = output.toByteArray()
+            try {
+                withContext(Dispatchers.Default) {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
+                        bounds.outWidth.toLong() * bounds.outHeight > 16_000_000L) return@withContext null
+                    var sample = 1
+                    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 192) sample *= 2
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                    })?.also { cache.put(key, it) }
+                }
+            } finally {
+                bytes.fill(0)
+            }
+        } catch (_: IOException) {
+            null
+        }
     }
 }

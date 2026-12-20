@@ -5,6 +5,8 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URLEncoder
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 internal data class FileTarget(val locationId: String, val path: String = "")
 
@@ -20,6 +22,7 @@ internal data class LiveLocation(
     val system: Boolean,
     val isHome: Boolean = false,
     val filesystemReadOnly: Boolean? = null,
+    val mountId: Long? = null,
 )
 
 internal data class LiveShortcut(val label: String, val target: FileTarget)
@@ -67,17 +70,73 @@ internal data class LivePage(
 internal class LiveFilesFailure(val code: String, message: String) : IOException(message)
 internal data class LiveScan(val matches: List<LiveEntry>, val bytes: Long, val partial: Boolean)
 
+internal data class LiveFileAccess(
+    val username: String? = null,
+    val uid: Long? = null,
+    val gid: Long? = null,
+    val owner: String? = null,
+    val group: String? = null,
+    val mode: Int? = null,
+    val readOnly: Boolean? = null,
+    val protected: Boolean = false,
+    val canWrite: Boolean = false,
+    val canChmod: Boolean = false,
+    val acl: String? = null,
+    val message: String? = null,
+    val canRename: Boolean = false,
+    val canDelete: Boolean = false,
+    val canChown: Boolean = false,
+    val ownerUid: Long? = null,
+    val groupGid: Long? = null,
+    val userGroup: String? = null,
+    val mountPath: String? = null,
+    val filesystem: String? = null,
+    val identity: String? = null,
+    val mountId: Long? = null,
+    val groups: List<Long> = emptyList(),
+    val groupNames: Map<Long, String> = emptyMap(),
+)
+
+internal enum class FileConflict(val value: String) { Ask("fail"), Replace("replace"), KeepBoth("keepBoth"), Skip("skip") }
+internal data class LivePasteResult(val jobId: String? = null, val skipped: Boolean = false)
+internal data class LiveFileJob(
+    val id: String, val state: String, val operation: String, val message: String?,
+    val bytes: Long, val total: Long? = null, val name: String? = null,
+)
+
+private fun managementUnavailable(): Nothing =
+    throw LiveFilesFailure("helper_required", "Enable the Nexora Files helper on this server for safe file changes.")
+
+private val noLocalTransfers = MutableStateFlow<List<LiveFileJob>>(emptyList())
+
 internal interface FilesDataSource {
+    val localTransfers: StateFlow<List<LiveFileJob>> get() = noLocalTransfers
+    fun recordTransfer(transfer: LiveFileJob) = Unit
     suspend fun locations(): LiveCatalog
     suspend fun list(target: FileTarget, order: FileOrder, descending: Boolean, hidden: Boolean, cursor: String? = null): LivePage
     suspend fun stat(target: FileTarget): LiveEntry
     suspend fun mkdir(parent: FileTarget, name: String): LiveEntry
     suspend fun rename(target: FileTarget, name: String): LiveEntry
     val supportsContent: Boolean get() = false
+    val supportsManagement: Boolean get() = false
+    suspend fun diagnostics(target: FileTarget): LiveFileAccess = managementUnavailable()
+    suspend fun createFile(parent: FileTarget, name: String): Unit = managementUnavailable()
+    suspend fun chmod(target: FileTarget, mode: Int): Unit = managementUnavailable()
+    suspend fun changeGroup(target: FileTarget, gid: Long): Unit = managementUnavailable()
+    suspend fun delete(target: FileTarget): Unit = managementUnavailable()
+    suspend fun paste(source: FileTarget, targetDir: FileTarget, move: Boolean,
+        conflict: FileConflict = FileConflict.Ask): LivePasteResult = managementUnavailable()
+    suspend fun upload(parent: FileTarget, name: String, input: java.io.InputStream, size: Long,
+        progress: (Long, Long) -> Unit): Unit = managementUnavailable()
+    suspend fun saveText(target: FileTarget, expected: LiveEntry, bytes: ByteArray,
+        originalSha256: String? = null): Unit = managementUnavailable()
+    suspend fun jobs(): List<LiveFileJob> = emptyList()
     suspend fun copyTo(target: FileTarget, expected: LiveEntry, output: java.io.OutputStream,
         limit: Long, progress: (Long, Long) -> Unit) {
         throw LiveFilesFailure("unsupported", "This connection does not support file contents.")
     }
+    suspend fun exportTo(target: FileTarget, expected: LiveEntry, output: java.io.OutputStream, limit: Long,
+        progress: (Long, Long) -> Unit): Unit = managementUnavailable()
     suspend fun scan(target: FileTarget, query: String?, hidden: Boolean): LiveScan {
         throw LiveFilesFailure("unsupported", "This connection does not support subfolder scans.")
     }

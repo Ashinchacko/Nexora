@@ -2,26 +2,36 @@ package io.nexora.mock.files.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraBottomSheet
 import io.nexora.mock.design.NexoraDialog
+import io.nexora.mock.design.NexoraSegments
 import io.nexora.mock.design.PrimaryButton
 import io.nexora.mock.design.formatBytes
 import io.nexora.mock.files.live.FileTarget
+import io.nexora.mock.files.live.LiveFileAccess
 import io.nexora.mock.files.live.LiveEntry
 import io.nexora.mock.files.live.FilesDataSource
 import io.nexora.mock.files.live.LiveFilesFailure
@@ -30,6 +40,7 @@ import io.nexora.mock.files.live.RemoteEntryKind
 import io.nexora.mock.files.live.validLiveFileName
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun LiveNameDialog(
@@ -39,9 +50,12 @@ internal fun LiveNameDialog(
     error: String?,
     onEdit: () -> Unit,
     dismiss: () -> Unit,
+    createFile: Boolean = false,
     submit: (String) -> Unit
 ) {
     var name by rememberSaveable(originalName) { mutableStateOf(originalName.orEmpty()) }
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
     val valid = validLiveFileName(name)
     val changed = name != originalName
     val message = error ?: when {
@@ -52,14 +66,21 @@ internal fun LiveNameDialog(
     }
     NexoraDialog(
         onDismissRequest = { if (!busy) dismiss() },
-        title = { Text(if (originalName == null) "Create folder" else "Rename") },
+        title = { Text(if (originalName != null) "Rename" else if (createFile) "New file" else "New folder") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                LaunchedEffect(writable) {
+                    if (writable) {
+                        withFrameNanos { }
+                        focus.requestFocus()
+                        keyboard?.show()
+                    }
+                }
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it; onEdit() },
-                    label = { Text(if (originalName == null) "Folder name" else "Name") },
-                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Name") },
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
                     enabled = !busy && writable,
                     singleLine = true,
                     isError = error != null || (name.isNotEmpty() && !valid),
@@ -86,16 +107,32 @@ internal fun LiveInfoDialog(
     ready: Boolean,
     dismiss: () -> Unit,
     onFailure: (LiveFilesFailure) -> Unit,
-    onLoaded: (LiveEntry) -> Unit
+    onLoaded: (LiveEntry) -> Unit,
+    permissions: Boolean = false,
+    measureOnOpen: Boolean = false,
+    onChanged: () -> Unit = {},
+    copyToClipboard: (String) -> Unit = {},
+    openTerminal: () -> Unit = {},
 ) {
     val reportFailure by rememberUpdatedState(onFailure)
     val reportLoaded by rememberUpdatedState(onLoaded)
+    val scope = rememberCoroutineScope()
     val readable = ready && location != null
     var details by remember(client, target, readable) { mutableStateOf<LiveEntry?>(null) }
+    var info by remember(client, target, readable) { mutableStateOf<LiveFileAccess?>(null) }
     var issue by remember(client, target, readable) { mutableStateOf<LiveFilesFailure?>(null) }
+    var accessIssue by remember(client, target, readable) { mutableStateOf<String?>(null) }
     var recorded by remember(target) { mutableStateOf(false) }
-    var measure by remember(target, readable) { mutableStateOf(false) }
+    var measure by remember(target) { mutableStateOf(measureOnOpen) }
     var measured by remember(target, readable) { mutableStateOf<String?>(null) }
+    var tab by rememberSaveable(target.locationId, target.path) { mutableIntStateOf(if (permissions) 1 else 0) }
+    var mode by remember(target) { mutableStateOf("") }
+    var backupMode by remember(target) { mutableStateOf("") }
+    var applying by remember(target) { mutableStateOf(false) }
+    var configure by remember(target) { mutableStateOf(false) }
+    var groupChange by remember(target) { mutableStateOf(false) }
+    var group by remember(target) { mutableStateOf<Long?>(null) }
+    val absolute = location?.absolutePath(target)
 
     LaunchedEffect(client, target, readable) {
         if (!readable) return@LaunchedEffect
@@ -103,6 +140,8 @@ internal fun LiveInfoDialog(
             val result = client.stat(target)
             currentCoroutineContext().ensureActive()
             details = result
+            mode = result.permissions
+            backupMode = mode
             if (!recorded) {
                 recorded = true
                 reportLoaded(result)
@@ -110,6 +149,18 @@ internal fun LiveInfoDialog(
         } catch (failure: LiveFilesFailure) {
             currentCoroutineContext().ensureActive()
             issue = failure
+            reportFailure(failure)
+            return@LaunchedEffect
+        }
+        try {
+            info = client.diagnostics(target)
+            info?.mode?.let {
+                mode = it.toString(8).padStart(4, '0')
+                backupMode = mode
+            }
+        } catch (failure: LiveFilesFailure) {
+            currentCoroutineContext().ensureActive()
+            accessIssue = fileMessage(failure)
             reportFailure(failure)
         }
     }
@@ -127,64 +178,203 @@ internal fun LiveInfoDialog(
         }
     }
 
-    NexoraBottomSheet(onDismissRequest = dismiss) {
+    fun apply(action: suspend () -> Unit) {
+        applying = true
+        accessIssue = null
+        scope.launch {
+            try {
+                action()
+                val result = client.stat(target)
+                details = result
+                mode = result.permissions
+                backupMode = mode
+                info = client.diagnostics(target)
+                groupChange = false
+                onChanged()
+            } catch (failure: LiveFilesFailure) {
+                accessIssue = fileMessage(failure)
+                reportFailure(failure)
+            } finally {
+                applying = false
+            }
+        }
+    }
+
+    NexoraBottomSheet(onDismissRequest = { if (!applying) dismiss() }) {
         Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
+            Modifier.fillMaxWidth().heightIn(max = 560.dp).verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("Properties & permissions", style = MaterialTheme.typography.titleLarge)
+            Text(details?.name ?: "Properties", style = MaterialTheme.typography.titleLarge)
+            NexoraSegments(listOf("Details", "Permissions"), tab, { tab = it })
             val entry = details
             val failure = issue
+            val access = info
             when {
                 !ready -> Text("Waiting for the server connection…")
                 location == null -> Text("This storage location is unavailable.")
                 failure != null -> Text(fileMessage(failure))
                 entry == null -> Text("Loading properties…")
-                else -> {
+                tab == 0 -> {
                     SelectionContainer {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Property("Name", entry.name)
-                            Property("Absolute path", location.absolutePath(target))
+                        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Property("Path", absolute.orEmpty(), monospace = true)
                             Property("Type", entry.kind.label)
-                            if (!entry.directory) {
-                                Property("Size", if (entry.sizeKnown) formatBytes(entry.sizeBytes) else "Unavailable")
-                            }
+                            Property("Size", if (entry.directory) measured ?: "Not calculated"
+                                else if (entry.sizeKnown) formatBytes(entry.sizeBytes) else "Unavailable")
                             Property("Modified", entry.modifiedMs.takeIf { it > 0 }?.let(::dateLabel) ?: "Unavailable")
-                            Property("Owner UID", entry.ownerUid?.toString() ?: "Unavailable")
-                            Property("Group GID", entry.groupGid?.toString() ?: "Unavailable")
-                            val symbolic = symbolicLinuxMode(entry.permissions)
-                            Property("Octal mode", if (symbolic != null) entry.permissions else "Unavailable", monospace = true)
-                            Property("Symbolic mode", symbolic ?: "Unavailable", monospace = true)
-                            if (entry.kind == RemoteEntryKind.Link) {
-                                Property("Symbolic link destination", entry.linkTarget ?: "Unavailable")
+                            Property("Owner", access?.owner ?: entry.ownerUid?.toString() ?: "Unavailable")
+                            Property("Group", access?.group ?: entry.groupGid?.toString() ?: "Unavailable")
+                            if (entry.kind == RemoteEntryKind.Link) Property("Link target", entry.linkTarget ?: "Unavailable")
+                        }
+                    }
+                    if (entry.directory && client.supportsContent) {
+                        MotionTextButton(enabled = !measure, onClick = { measure = true }) {
+                            Text(if (measure) "Calculating…" else "Calculate size")
+                        }
+                    }
+                }
+                else -> {
+                    val canEdit = access?.canChmod == true && !applying
+                    val number = validMode(mode)
+                    Property("Account", access?.username?.let { "$it (${access.uid ?: "?"}:${access.gid ?: "?"})" } ?: "Unavailable")
+                    Property("Owner", listOfNotNull(access?.owner, entry.ownerUid?.toString()).joinToString(" · ").ifEmpty { "Unavailable" })
+                    Property("Group", listOfNotNull(access?.group, entry.groupGid?.toString()).joinToString(" · ").ifEmpty { "Unavailable" })
+                    Property("Mount", when (access?.readOnly ?: location.filesystemReadOnly) {
+                        true -> "Read-only filesystem"
+                        false -> "Read-write filesystem"
+                        null -> "Unavailable"
+                    })
+                    access?.acl?.takeIf { it.isNotBlank() }?.let { Property("ACL", it, monospace = true) }
+                    access?.message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    if (accessIssue != null) Text(accessIssue.orEmpty(), color = MaterialTheme.colorScheme.error)
+                    if (number != null) {
+                        listOf("Owner", "Group", "Others").forEachIndexed { index, name ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                val shift = (2 - index) * 3
+                                listOf("Read" to 4, "Write" to 2, "Execute" to 1).forEach { (label, mask) ->
+                                    val bit = mask shl shift
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Checkbox(checked = number and bit != 0, enabled = canEdit, onCheckedChange = { checked ->
+                                            val result = if (checked) number or bit else number and bit.inv()
+                                            mode = result.toString(8).padStart(4, '0')
+                                        })
+                                        Text(label, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
                             }
                         }
                     }
-                    if (entry.directory && client.supportsContent && (location.isHome || !location.system)) {
-                        measured?.let { Property("Folder contents", it) }
-                        MotionTextButton(enabled = !measure, onClick = { measure = true }) {
-                            Text(if (measure) "Calculating…" else "Calculate folder size")
-                        }
+                    OutlinedTextField(mode, { if (it.length <= 4) mode = it }, enabled = canEdit,
+                        singleLine = true, label = { Text("Octal mode") },
+                        isError = number == null && mode.isNotEmpty(),
+                        supportingText = { Text(symbolicLinuxMode(mode) ?: "Use three or four digits from 0 to 7.") },
+                        modifier = Modifier.fillMaxWidth())
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MotionTextButton(enabled = canEdit && mode != backupMode, onClick = { mode = backupMode }) { Text("Reset") }
+                        PrimaryButton(enabled = canEdit && number != null && mode != backupMode,
+                            onClick = {
+                                val requested = requireNotNull(number)
+                                val original = validMode(backupMode) ?: 0
+                                val preserveSpecial = if (mode.length == 3) requested or (original and 0xE00) else requested
+                                apply { client.chmod(target, preserveSpecial) }
+                            }) { Text(if (applying) "Applying…" else "Apply changes") }
                     }
-                    if (location.filesystemReadOnly == true || location.readOnly) {
-                        Text(if (location.filesystemReadOnly == true) "Read-only filesystem" else "Read-only in Nexora",
+                    if (access?.canChmod == true && client.supportsManagement) {
+                        MotionTextButton(enabled = !applying, onClick = { groupChange = true }) { Text("Change group") }
+                    }
+                    if (access?.protected == true || access?.canChmod == false) {
+                        MotionTextButton(onClick = { absolute?.let(copyToClipboard); dismiss(); openTerminal() }) {
+                            Text("Open in Terminal")
+                        }
+                        Text("Authenticate with sudo in Terminal for administrator changes.",
                             style = MaterialTheme.typography.bodySmall)
                     }
-                    Text("Access control lists can affect effective permissions.", style = MaterialTheme.typography.bodySmall)
+                    if (target.path.isEmpty() && location.mountPath != "/" && !location.isHome &&
+                        access != null && !access.canWrite && access.readOnly == false && access.username != null && access.gid != null) {
+                        MotionTextButton(onClick = { configure = true }) { Text("Configure storage access") }
+                    }
                 }
             }
-            MotionTextButton(onClick = dismiss) { Text("Close") }
+            MotionTextButton(enabled = !applying, onClick = dismiss) { Text("Close") }
         }
+    }
+
+    if (configure && absolute != null && info?.uid != null && info?.gid != null && info?.mountId != null) {
+        LiveStorageAccessDialog(absolute, requireNotNull(info?.uid), requireNotNull(info?.gid), requireNotNull(info?.mountId),
+            dismiss = { configure = false }, copy = { command ->
+                copyToClipboard(command)
+                dismiss()
+                openTerminal()
+            })
+    }
+    if (groupChange) {
+        val eligible = info?.let { (it.groups + listOfNotNull(it.gid)).distinct().sorted() }.orEmpty()
+        NexoraDialog(onDismissRequest = { if (!applying) groupChange = false }, title = { Text("Change group") },
+            text = {
+                Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
+                    if (eligible.isEmpty()) Text("Linux did not report any groups for this account.")
+                    eligible.forEach { id ->
+                        val name = when (id) {
+                            info?.groupGid -> info?.group
+                            info?.gid -> info?.userGroup
+                            else -> info?.groupNames?.get(id)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            androidx.compose.material3.RadioButton(selected = group == id, onClick = { group = id })
+                            Text(listOfNotNull(name, "GID $id").joinToString(" · "))
+                        }
+                    }
+                }
+            },
+            dismissButton = { MotionTextButton(enabled = !applying, onClick = { groupChange = false }) { Text("Cancel") } },
+            confirmButton = { PrimaryButton(enabled = !applying && group != null && group != info?.groupGid,
+                onClick = { val selected = requireNotNull(group); apply { client.changeGroup(target, selected) } }) { Text("Apply") } })
     }
 }
 
 @Composable
+private fun LiveStorageAccessDialog(path: String, uid: Long, gid: Long, mountId: Long, dismiss: () -> Unit, copy: (String) -> Unit) {
+    var folder by rememberSaveable { mutableStateOf("") }
+    var reviewed by rememberSaveable { mutableStateOf(false) }
+    val valid = validLiveFileName(folder) && !folder.startsWith(".")
+    val target = path.trimEnd('/') + "/" + folder
+    fun quote(value: String) = "'" + value.replace("'", "'\"'\"'") + "'"
+    val guard = "findmnt -n -o ID --target ${quote(path)} | grep -Fx -- '$mountId'"
+    val create = "sudo mkdir -m 0750 -- ${quote(target)} && sudo chown -h -- $uid:$gid ${quote(target)}"
+    val command = "$guard && $create"
+    NexoraDialog(onDismissRequest = dismiss, title = { Text("Configure storage access") }, text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Create a new dedicated directory. The command stops if the folder already exists.")
+            OutlinedTextField(folder, { folder = it; reviewed = false }, label = { Text("New folder name") }, singleLine = true)
+            if (valid) {
+                Property("Target", target, monospace = true)
+                Property("Ownership", "$uid:$gid")
+                Property("Mode", "0750")
+                Text("The command checks the current mount ID first. Review and paste it into Terminal, then authenticate with sudo.")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(reviewed, { reviewed = it })
+                    Text("I reviewed the target and permissions")
+                }
+            }
+        }
+    }, dismissButton = { MotionTextButton(onClick = dismiss) { Text("Cancel") } },
+        confirmButton = { PrimaryButton(enabled = valid && reviewed, onClick = { copy(command); dismiss() }) { Text("Copy and open Terminal") } })
+}
+
+@Composable
 private fun Property(label: String, value: String, monospace: Boolean = false) {
-    Column {
-        Text(label, style = MaterialTheme.typography.labelMedium)
-        Text(value, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace.takeIf { monospace })
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(label, style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(0.3f))
+        Text(value, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(0.7f),
+            fontFamily = FontFamily.Monospace.takeIf { monospace })
     }
 }
+
+private fun validMode(value: String): Int? =
+    value.takeIf { it.length in 3..4 && it.all { digit -> digit in '0'..'7' } }?.toInt(8)
 
 internal fun symbolicLinuxMode(value: String): String? {
     if (value.length !in 1..4 || value.any { it !in '0'..'7' }) return null
@@ -204,4 +394,18 @@ internal fun symbolicLinuxMode(value: String): String? {
             })
         }
     }
+}
+
+@Composable
+internal fun LiveBatchModeDialog(count: Int, busy: Boolean, dismiss: () -> Unit, submit: (Int) -> Unit) {
+    var mode by rememberSaveable { mutableStateOf("") }
+    val value = mode.takeIf { it.length == 3 && it.all { digit -> digit in '0'..'7' } }?.toInt(8)
+    NexoraDialog(onDismissRequest = { if (!busy) dismiss() }, title = { Text("Change permissions for $count items") },
+        text = {
+            OutlinedTextField(mode, { if (it.length <= 3) mode = it }, enabled = !busy,
+                label = { Text("Octal mode") }, singleLine = true,
+                supportingText = { Text("Each selected item is checked separately. Special bits and folder contents are preserved.") })
+        }, dismissButton = { MotionTextButton(enabled = !busy, onClick = dismiss) { Text("Cancel") } },
+        confirmButton = { PrimaryButton(enabled = !busy && value != null,
+            onClick = { submit(requireNotNull(value)) }) { Text(if (busy) "Applying…" else "Apply") } })
 }

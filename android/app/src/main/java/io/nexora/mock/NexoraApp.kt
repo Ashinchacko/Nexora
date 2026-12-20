@@ -912,7 +912,8 @@ internal fun NexoraApp(
                         if (active != null) {
                             FilesScreen(active, history, profile.name, content,
                                 beginDocumentPicker = { sftp.beginDocumentPicker(active) },
-                                endDocumentPicker = { sftp.endDocumentPicker(active) })
+                                endDocumentPicker = { sftp.endDocumentPicker(active) },
+                                openTerminal = { switchRoot(Destination.Terminal) })
                         } else {
                             Column(content.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 SectionTitle("Files")

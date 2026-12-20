@@ -76,15 +76,47 @@ internal fun LiveSelectionToolbar(
     selectAll: () -> Unit,
     deselectAll: () -> Unit,
     download: () -> Unit,
+    copy: (() -> Unit)? = null,
+    cut: (() -> Unit)? = null,
+    delete: (() -> Unit)? = null,
+    permissions: (() -> Unit)? = null,
 ) {
     Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text("$count selected", style = MaterialTheme.typography.labelLarge)
         MotionTextButton(onClick = selectAll) { Text("Select all") }
         MotionTextButton(onClick = deselectAll) { Text("Deselect all") }
+        if (copy != null) MotionTextButton(onClick = copy) { Text("Copy") }
+        if (cut != null) MotionTextButton(onClick = cut) { Text("Cut") }
         if (canDownload) MotionTextButton(onClick = download) { Text("Download") }
+        if (permissions != null) MotionTextButton(onClick = permissions) { Text("Permissions") }
+        if (delete != null) MotionTextButton(onClick = delete) { Text("Delete", color = MaterialTheme.colorScheme.error) }
     }
+}
+
+@Composable
+internal fun LiveConflictDialog(name: String, dismiss: () -> Unit, resolve: (io.nexora.mock.files.live.FileConflict) -> Unit) {
+    NexoraDialog(onDismissRequest = dismiss, title = { Text("File name conflict") }, text = {
+        Text("The destination already contains $name. Choose what to do with this item.")
+    }, dismissButton = { MotionTextButton(onClick = dismiss) { Text("Cancel") } }, confirmButton = {
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            MotionTextButton(onClick = { resolve(io.nexora.mock.files.live.FileConflict.Replace) }) { Text("Replace") }
+            MotionTextButton(onClick = { resolve(io.nexora.mock.files.live.FileConflict.KeepBoth) }) { Text("Keep both") }
+            MotionTextButton(onClick = { resolve(io.nexora.mock.files.live.FileConflict.Skip) }) { Text("Skip") }
+        }
+    })
+}
+
+@Composable
+internal fun LiveDeleteDialog(names: List<String>, busy: Boolean, dismiss: () -> Unit, confirm: () -> Unit) {
+    NexoraDialog(onDismissRequest = { if (!busy) dismiss() }, title = { Text("Permanently delete ${names.size} item(s)?") },
+        text = {
+            Text(names.take(8).joinToString("\n") +
+                if (names.size > 8) "\n… and ${names.size - 8} more" else "")
+        }, dismissButton = { MotionTextButton(enabled = !busy, onClick = dismiss) { Text("Cancel") } },
+        confirmButton = { MotionTextButton(enabled = !busy, onClick = confirm) {
+            Text(if (busy) "Deleting…" else "Delete permanently", color = MaterialTheme.colorScheme.error)
+        } })
 }

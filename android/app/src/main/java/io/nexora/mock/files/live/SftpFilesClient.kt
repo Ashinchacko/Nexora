@@ -4,12 +4,20 @@ import io.nexora.mock.StorageUiState
 import io.nexora.mock.auth.Pairing
 import io.nexora.mock.ssh.*
 import java.io.Closeable
+import java.io.InputStream
 import java.io.OutputStream
 import java.util.Locale
+import java.util.UUID
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -23,6 +31,15 @@ internal class SftpFilesClient(
     private val storage: () -> StorageUiState,
 ) : FilesDataSource, Closeable {
     override val supportsContent = true
+    private val transfers = MutableStateFlow<List<LiveFileJob>>(emptyList())
+    override val localTransfers = transfers.asStateFlow()
+    override fun recordTransfer(transfer: LiveFileJob) {
+        if (!closed) transfers.update { current -> (listOf(transfer) + current.filterNot { it.id == transfer.id }).take(20) }
+    }
+    @Volatile override var supportsManagement = false
+        private set
+    private var liveMounts = emptyMap<String, SshMount>()
+    private val knownMountPaths = mutableSetOf<String>()
     private val lock = Mutex()
     private val connectionLock = Any()
     @Volatile private var closed = false
@@ -45,14 +62,35 @@ internal class SftpFilesClient(
     }
 
     override suspend fun locations(): LiveCatalog = remote { channel ->
-        val root = LiveLocation(ROOT, "Root filesystem", "/", "", null, null, null, true, true,
-            filesystemReadOnly = filesystem(channel, "/")?.readOnly)
+        val serverMounts = try {
+            channel.files("mounts").sshMounts().also { supportsManagement = it.any { mount -> mount.path == "/" } }
+        } catch (failure: SftpFailure) {
+            if (failure.kind != SftpFailure.Kind.UNSUPPORTED) throw failure
+            supportsManagement = false
+            emptyList()
+        }
+        liveMounts = serverMounts.associateBy(SshMount::path)
+        knownMountPaths += liveMounts.keys
+        val rootMount = liveMounts["/"]
+        val root = LiveLocation(ROOT, "Root filesystem", "/", rootMount?.filesystem.orEmpty(), null, null, null, true, true,
+            filesystemReadOnly = rootMount?.readOnly ?: filesystem(channel, "/")?.readOnly, mountId = rootMount?.id)
         val home = connectedHome
         val personal = home?.let {
-            LiveLocation(HOME, "Home", it, "", null, null, null, homeFilesystem == null, true, isHome = true,
-                filesystemReadOnly = filesystem(channel, it)?.readOnly)
+            val mount = liveMounts.values.filter { row -> SftpPathPolicy.beneath(it, row.path) }.maxByOrNull { row -> row.path.length }
+            LiveLocation(HOME, "Home", it, mount?.filesystem.orEmpty(), null, null, null, mount?.readOnly ?: (homeFilesystem == null),
+                true, isHome = true, filesystemReadOnly = mount?.readOnly ?: filesystem(channel, it)?.readOnly, mountId = mount?.id)
         }
-        val volumes = storage().mountedLocations()
+        val recorded = storage().mountedLocations()
+        knownMountPaths += recorded.map(LiveLocation::mountPath)
+        val volumes = if (!supportsManagement) recorded else serverMounts
+            .filter { !it.protected && it.path != "/" && it.path != home && !(home?.let { path -> SftpPathPolicy.beneath(path, it.path) } ?: false) }
+            .map { mount ->
+                val item = recorded.firstOrNull { it.mountPath == mount.path }
+                (item ?: LiveLocation(
+                    UUID.nameUUIDFromBytes(("mount|" + mount.path).toByteArray(Charsets.UTF_8)).toString(),
+                    mount.path.substringAfterLast('/'), mount.path, mount.filesystem, null, null, null, mount.readOnly, false,
+                )).copy(readOnly = mount.readOnly, filesystemReadOnly = mount.readOnly, mountId = mount.id)
+            }
         val quick = catalog?.quickAccess ?: if (home == null) emptyList() else quickNames.mapNotNull { name ->
             val path = absoluteChild(home, name)
             if (runCatching { channel.lstat(path).kind == SftpKind.Directory && channel.realpath(path) == path }.getOrDefault(false)) {
@@ -70,7 +108,7 @@ internal class SftpFilesClient(
             val directory = channel.lstat(path)
             if (directory.kind != SftpKind.Directory) throw LiveFilesFailure("not_directory", "This item is not a directory.")
             val entries = channel.list(path).mapNotNull { entry ->
-                if (!validLiveFileName(entry.name)) return@mapNotNull null
+                if (!visibleSftpName(entry.name)) return@mapNotNull null
                 val relative = child(target.path, entry.name)
                 val absolute = absoluteChild(path, entry.name)
                 if (!SftpPathPolicy.allowed(absolute) && absolute !in setOf("/dev", "/proc", "/sys")) return@mapNotNull null
@@ -79,9 +117,11 @@ internal class SftpFilesClient(
                 }
             }
             val fs = filesystem(channel, path)
-            val writable = location.isHome && isWritableHome(directory, fs)
+            val details = if (supportsManagement) inspect(channel, path) else null
+            val writable = details?.canWrite ?: (homePath(path) && isWritableHome(directory, fs))
             val page = LivePage(directory.asEntry(path.substringAfterLast('/').ifEmpty { location.name }, target.path), entries,
-                nextCursor = null, writable = writable, canRename = false, filesystemReadOnly = fs?.readOnly)
+                nextCursor = null, writable = writable, canRename = supportsManagement && writable,
+                filesystemReadOnly = details?.readOnly ?: fs?.readOnly)
             checkAccess()
             synchronized(directories) {
                 if (!closed) {
@@ -121,11 +161,8 @@ internal class SftpFilesClient(
         val caller = currentCoroutineContext()
         remote { channel ->
             val location = location(target)
-            // Content reads are scoped to the home and identified data mounts.
-            if (location.system && !location.isHome) {
-                throw LiveFilesFailure("read_only", "File contents are available from Home and mounted storage.")
-            }
             val path = checkedPath(channel, location, target)
+            if (supportsManagement) inspect(channel, path)
             val before = channel.lstat(path)
             val size = before.size
             if (size == null || size > limit || limit <= 0) {
@@ -156,14 +193,105 @@ internal class SftpFilesClient(
         }
     }
 
+    override suspend fun exportTo(target: FileTarget, expected: LiveEntry, output: OutputStream, limit: Long,
+        progress: (Long, Long) -> Unit) {
+        val caller = currentCoroutineContext()
+        remote { channel ->
+            val location = location(target)
+            val root = checkedPath(channel, location, target)
+            if (!expected.directory || target.path.isEmpty()) {
+                throw LiveFilesFailure("protected", "Choose a folder within the location to export.")
+            }
+            val rootAttrs = channel.lstat(root)
+            if (rootAttrs.kind != SftpKind.Directory || rootAttrs.modifiedSeconds?.times(1000) != expected.modifiedMs) changedFile()
+            val mount = if (supportsManagement) inspect(channel, root).mountId else null
+            val fsId = filesystem(channel, root)?.id?.takeIf { it != 0L }
+                ?: throw LiveFilesFailure("unsupported", "The server could not verify the export filesystem.")
+            data class Item(val relative: String, val absolute: String, val attributes: SftpAttributes)
+            val items = mutableListOf<Item>()
+            var total = 0L
+            fun discover(path: String, relative: String, depth: Int) {
+                caller.ensureActive()
+                checkAccess()
+                if (depth > 16 || items.size > 4096) throw LiveFilesFailure("size_limit", "This export has too many entries.")
+                if (channel.realpath(path) != path || filesystem(channel, path)?.id != fsId ||
+                    mount != null && mountFor(path).id != mount) {
+                    throw LiveFilesFailure("protected", "Export cannot cross a mount or follow a link.")
+                }
+                channel.list(path).forEach { row ->
+                    if (!visibleSftpName(row.name) || '\\' in row.name || path.length + row.name.length > 2048) {
+                        throw LiveFilesFailure("unsupported", "This folder contains a name that cannot be exported safely.")
+                    }
+                    val full = absoluteChild(path, row.name)
+                    val name = child(relative, row.name)
+                    if (!SftpPathPolicy.allowed(full) || row.attributes.kind !in setOf(SftpKind.File, SftpKind.Directory)) {
+                        throw LiveFilesFailure("protected", "The export contains a protected entry, link or special file.")
+                    }
+                    if (items.size >= 4096) throw LiveFilesFailure("size_limit", "This export has too many entries.")
+                    items += Item(name, full, row.attributes)
+                    if (row.attributes.kind == SftpKind.Directory) discover(full, name, depth + 1)
+                    else {
+                        val size = row.attributes.size ?: throw LiveFilesFailure("size_limit", "A file size is unavailable.")
+                        if (size > limit - total) throw LiveFilesFailure("size_limit", "This folder exceeds the download limit.")
+                        total += size
+                    }
+                }
+            }
+            discover(root, "", 0)
+            var downloaded = 0L
+            val buffer = ByteArray(64 * 1024)
+            val zipStream = object : java.io.FilterOutputStream(output) {
+                override fun close() = flush()
+                override fun write(bytes: ByteArray, start: Int, length: Int) = out.write(bytes, start, length)
+            }
+            try {
+                ZipOutputStream(zipStream).use { zip ->
+                    progress(0, total)
+                    for (item in items) {
+                        caller.ensureActive()
+                        checkAccess()
+                        val current = channel.lstat(item.absolute)
+                        if (current != item.attributes || channel.realpath(item.absolute) != item.absolute ||
+                            mount != null && mountFor(item.absolute).id != mount) changedFile()
+                        val directory = current.kind == SftpKind.Directory
+                        val entry = ZipEntry(item.relative + if (directory) "/" else "")
+                        current.modifiedSeconds?.let { entry.time = it * 1000 }
+                        zip.putNextEntry(entry)
+                        if (!directory) {
+                            val size = current.size ?: changedFile()
+                            var received = 0L
+                            channel.read(item.absolute) { input ->
+                                while (true) {
+                                    caller.ensureActive()
+                                    checkAccess()
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    if (count > size - received) changedFile()
+                                    zip.write(buffer, 0, count)
+                                    received += count
+                                    downloaded += count
+                                    progress(downloaded, total)
+                                }
+                            }
+                            if (received != size || channel.lstat(item.absolute) != current) changedFile()
+                        }
+                        zip.closeEntry()
+                    }
+                    if (channel.lstat(root) != rootAttrs) changedFile()
+                    if (supportsManagement) inspect(channel, root)
+                }
+            } finally {
+                buffer.fill(0)
+            }
+        }
+    }
+
     override suspend fun scan(target: FileTarget, query: String?, hidden: Boolean): LiveScan {
         val caller = currentCoroutineContext()
         return remote { channel ->
             val location = location(target)
-            if (location.system && !location.isHome) {
-                throw LiveFilesFailure("read_only", "Subfolder scans are available from Home and mounted storage.")
-            }
             val initial = checkedPath(channel, location, target)
+            val initialMount = if (supportsManagement) inspect(channel, initial).mountId else null
             val device = filesystem(channel, initial)?.id?.takeIf { it != 0L }
                 ?: throw LiveFilesFailure("unsupported", "The server could not identify this filesystem.")
             val pending = ArrayDeque<Pair<FileTarget, Int>>().apply { add(target to 0) }
@@ -192,7 +320,7 @@ internal class SftpFilesClient(
                     partial = true
                     continue
                 }
-                if (filesystem(channel, path)?.id != device) {
+                if (initialMount != null && mountFor(path).id != initialMount || filesystem(channel, path)?.id != device) {
                     partial = true
                     continue
                 }
@@ -209,7 +337,7 @@ internal class SftpFilesClient(
                         partial = true
                         break
                     }
-                    if (!validLiveFileName(entry.name) || !SftpPathPolicy.allowed(absoluteChild(path, entry.name))) {
+                    if (!visibleSftpName(entry.name) || !SftpPathPolicy.allowed(absoluteChild(path, entry.name))) {
                         partial = true
                         continue
                     }
@@ -235,48 +363,197 @@ internal class SftpFilesClient(
         }
     }
 
-    override suspend fun mkdir(parent: FileTarget, name: String): LiveEntry = remote { channel ->
-        if (!validLiveFileName(name)) throw LiveFilesFailure("invalid_name", "Enter a valid folder name.")
-        val location = location(parent)
-        val path = checkedPath(channel, location, parent)
-        if (!location.isHome || !isWritableHome(channel.lstat(path), filesystem(channel, path))) {
-            throw LiveFilesFailure("read_only", "This location is read-only in Nexora.")
+    override suspend fun diagnostics(target: FileTarget): LiveFileAccess = remote { channel ->
+        val path = absolute(target)
+        if (supportsManagement) inspect(channel, path) else {
+            val attrs = channel.lstat(path)
+            LiveFileAccess(username = pairing.ssh?.username, ownerUid = attrs.uid, groupGid = attrs.gid,
+                mode = attrs.permissions?.and(4095), readOnly = filesystem(channel, path)?.readOnly,
+                message = "Enable the Nexora Files helper for Linux access diagnostics.")
         }
-        val relative = child(parent.path, name)
-        val destination = SftpPathPolicy.resolve(location.mountPath, relative)
-        checkAccess()
-        channel.mkdir(destination)
-        synchronized(directories) { directories.remove(parent) }
-        channel.lstat(destination).asEntry(name, relative)
     }
 
-    // OpenSSH's v3 directory rename can race its existence check. JSch normally
-    // requests the POSIX extension, which may overwrite the destination.
-    override suspend fun rename(target: FileTarget, name: String): LiveEntry =
-        throw LiveFilesFailure("read_only", "Safe no-overwrite rename is unavailable over this SFTP connection.")
+    override suspend fun mkdir(parent: FileTarget, name: String): LiveEntry = remote { channel ->
+        val path = newChild(parent, name)
+        if (supportsManagement) {
+            channel.files("mkdir", mountedFields(path))
+        } else {
+            val parentPath = checkedPath(channel, location(parent), parent)
+            if (!homePath(parentPath) || !isWritableHome(channel.lstat(parentPath), filesystem(channel, parentPath))) {
+                throw LiveFilesFailure("helper_required", "Enable the Nexora Files helper for safe changes on this mount.")
+            }
+            checkAccess()
+            channel.mkdir(path)
+        }
+        invalidateListings()
+        channel.lstat(path).asEntry(name, child(parent.path, name))
+    }
+
+    override suspend fun createFile(parent: FileTarget, name: String) = remote { channel ->
+        change(channel, "create", newChild(parent, name))
+    }
+
+    override suspend fun rename(target: FileTarget, name: String): LiveEntry = remote { channel ->
+        val path = absolute(target)
+        val destination = newAbsoluteChild(parentPath(path), name)
+        val access = inspect(channel, path)
+        val fields = guarded(path, access).put("destination", destination)
+            .put("destinationMountId", mountFor(destination).id)
+        channel.files("rename", fields)
+        invalidateListings()
+        channel.lstat(destination).asEntry(name, child(target.path.substringBeforeLast('/', ""), name))
+    }
+
+    override suspend fun chmod(target: FileTarget, mode: Int) = remote { channel ->
+        require(mode in 0..4095)
+        val path = absolute(target)
+        val access = inspect(channel, path)
+        channel.files("chmod", guarded(path, access).put("mode", mode.toString(8).padStart(4, '0')))
+        invalidateListings()
+        if (inspect(channel, path).mode != mode) throw LiveFilesFailure("file_changed", "Linux did not retain the requested mode.")
+    }
+
+    override suspend fun changeGroup(target: FileTarget, gid: Long) = remote { channel ->
+        require(gid in 0..0xffffffffL)
+        val path = absolute(target)
+        val access = inspect(channel, path)
+        channel.files("chown", guarded(path, access).put("ownerGid", gid))
+        invalidateListings()
+        if (inspect(channel, path).groupGid != gid) throw LiveFilesFailure("file_changed", "Linux did not retain the requested group.")
+    }
+
+    override suspend fun delete(target: FileTarget) = remote { channel ->
+        val path = absolute(target)
+        val access = inspect(channel, path)
+        channel.files("delete", guarded(path, access))
+        invalidateListings()
+    }
+
+    override suspend fun paste(source: FileTarget, targetDir: FileTarget, move: Boolean, conflict: FileConflict): LivePasteResult =
+        remote { channel ->
+            val path = absolute(source)
+            val destination = newAbsoluteChild(absolute(targetDir), path.substringAfterLast('/'), existing = true)
+            val sourceAccess = inspect(channel, path)
+            val args = guarded(path, sourceAccess).put("destination", destination)
+                .put("destinationMountId", mountFor(destination).id).put("conflict", conflict.value)
+            if (channel.files("jobs").optBoolean("available")) args.put("jobId", UUID.randomUUID().toString())
+            val reply = channel.files(if (move) "move" else "copy", args)
+            invalidateListings()
+            LivePasteResult(reply.optJSONObject("job")?.optString("jobId")?.takeIf(String::isNotBlank), reply.optBoolean("skipped"))
+        }
+
+    override suspend fun jobs(): List<LiveFileJob> = remote { channel ->
+        if (supportsManagement) channel.files("jobs").sshJobs() else emptyList()
+    }
+
+    override suspend fun upload(parent: FileTarget, name: String, input: InputStream, size: Long, progress: (Long, Long) -> Unit) {
+        val caller = currentCoroutineContext()
+        if (size !in 0..68_719_476_736L) throw LiveFilesFailure("size_limit", "Select a file with a known size up to 64 GiB.")
+        remote { channel ->
+            val path = newChild(parent, name)
+            if (size == 0L && input.read() != -1) changedFile()
+            channel.files("write", mountedFields(path).put("size", size)) { output ->
+                var total = 0L
+                val buffer = ByteArray(64 * 1024)
+                try {
+                    progress(total, size)
+                    while (total < size) {
+                        caller.ensureActive()
+                        checkAccess()
+                        val count = input.read(buffer, 0, minOf(buffer.size.toLong(), size - total).toInt())
+                        if (count < 0 || total + count == size && input.read() != -1) changedFile()
+                        output.write(buffer, 0, count)
+                        total += count
+                        progress(total, size)
+                    }
+                } finally {
+                    buffer.fill(0)
+                }
+            }
+            invalidateListings()
+        }
+    }
+
+    override suspend fun saveText(target: FileTarget, expected: LiveEntry, bytes: ByteArray, originalSha256: String?) =
+        remote { channel ->
+            if (bytes.size > 2 * 1024 * 1024 || expected.kind != RemoteEntryKind.File ||
+                originalSha256?.matches(Regex("[a-f0-9]{64}")) != true) changedFile()
+            val path = absolute(target)
+            channel.files("write", mountedFields(path).put("sha256", originalSha256).put("size", bytes.size)) { it.write(bytes) }
+            invalidateListings()
+        }
+
+    private fun change(channel: SftpConnection, operation: String, path: String) {
+        channel.files(operation, mountedFields(path))
+        invalidateListings()
+    }
+
+    private fun inspect(channel: SftpConnection, path: String): LiveFileAccess {
+        val mount = mountFor(path)
+        val details = channel.files("inspect", JSONObject().put("path", path).put("mountId", mount.id)).sshAccess()
+        if (details.mountId != mount.id) {
+            throw LiveFilesFailure("unmounted", "The selected filesystem changed. Refresh the storage locations.")
+        }
+        return details
+    }
+
+    private fun guarded(path: String, details: LiveFileAccess): JSONObject {
+        val identity = details.identity ?: throw LiveFilesFailure("file_changed", "The server could not verify the selected item.")
+        return mountedFields(path).put("identity", identity)
+    }
+
+    private fun mountedFields(path: String): JSONObject {
+        checkAccess()
+        return JSONObject().put("path", path).put("mountId", mountFor(path).id)
+    }
+
+    private fun mountFor(path: String): SshMount {
+        if (!supportsManagement) throw LiveFilesFailure("helper_required", "Enable the Nexora Files helper for file changes.")
+        val expected = knownMountPaths.filter { SftpPathPolicy.beneath(path, it) }.maxByOrNull(String::length)
+        return expected?.let(liveMounts::get) ?: throw LiveFilesFailure("unmounted", "The selected filesystem is unavailable.")
+    }
+
+    private fun homePath(path: String) = connectedHome?.let { SftpPathPolicy.beneath(path, it) } == true
 
     private fun location(target: FileTarget): LiveLocation {
         val saved = catalog?.locations?.firstOrNull { it.id == target.locationId }
-        if (saved == null || (!saved.system && storage().mountedLocations().none {
+        if (saved == null || (!saved.system && !supportsManagement && storage().mountedLocations().none {
                 it.id == saved.id && it.mountPath == saved.mountPath
-            })) {
-            throw LiveFilesFailure("unmounted", "This storage location is unavailable or unmounted.")
-        }
+            })) throw LiveFilesFailure("unmounted", "This storage location is unavailable or unmounted.")
         return saved
+    }
+
+    private fun absolute(target: FileTarget): String = SftpPathPolicy.resolve(location(target).mountPath, target.path)
+
+    private fun newChild(parent: FileTarget, name: String) = newAbsoluteChild(absolute(parent), name)
+
+    private fun newAbsoluteChild(parent: String, name: String, existing: Boolean = false): String {
+        if (!(if (existing) visibleSftpName(name) else validLiveFileName(name))) {
+            throw LiveFilesFailure("invalid_name", "Enter a valid file or folder name.")
+        }
+        return SftpPathPolicy.resolve(parent, name)
+    }
+
+    private fun parentPath(path: String) = path.substringBeforeLast('/').ifEmpty { "/" }
+
+    private fun invalidateListings() {
+        synchronized(directories) { directories.clear() }
     }
 
     private fun checkedPath(channel: SftpConnection, location: LiveLocation, target: FileTarget, linkMetadata: Boolean = false): String {
         val path = SftpPathPolicy.resolve(location.mountPath, target.path)
+        if (supportsManagement) mountFor(path)
         val attrs = channel.lstat(path)
-        val checked = if (linkMetadata && attrs.kind == SftpKind.Link) path.substringBeforeLast('/').ifEmpty { "/" } else path
+        val checked = if (linkMetadata && attrs.kind == SftpKind.Link) parentPath(path) else path
         if (channel.realpath(checked) != checked || (attrs.kind == SftpKind.Link && !linkMetadata)) {
-            throw LiveFilesFailure("permission_denied", "Nexora does not follow symbolic links.")
+            throw LiveFilesFailure("protected", "Nexora does not follow symbolic links.")
         }
-        if (!location.system && runCatching {
-                val mount = channel.statVfs(location.mountPath).id
-                mount != 0L && mount == channel.statVfs("/").id
-            }.getOrDefault(false)) {
-            throw LiveFilesFailure("unmounted", "The data mount could not be verified.")
+        if (!supportsManagement && !location.system) {
+            val mount = filesystem(channel, location.mountPath)
+            val root = filesystem(channel, "/")
+            if (mount != null && root != null && mount.id != 0L && mount.id == root.id) {
+                throw LiveFilesFailure("unmounted", "The data mount could not be verified.")
+            }
         }
         return path
     }
@@ -382,6 +659,7 @@ internal class SftpFilesClient(
             catalog = null
         }
         synchronized(directories) { directories.clear() }
+        transfers.value = emptyList()
     }
 
     private companion object {
