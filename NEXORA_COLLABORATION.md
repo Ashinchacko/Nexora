@@ -24,8 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-services-processes | Integrate Services and Processes into master (2026-12-20 06:49:49 UTC) | server/internal/nexora/{api.go,services.go,services_test.go,processes.go,processes_test.go}, android/app/src/main/java/io/nexora/mock/{NexoraApp.kt,ServerMetrics.kt,auth/{PairedApi.kt,PairedAuthRepository.kt},system/LiveServicesScreen.kt,extras/LiveProcesses.kt}, android/app/src/test/java/io/nexora/mock/{system/LiveServicesTest.kt,extras/LiveProcessesTest.kt}, docs/service-management.md, docs/backend-api.md and NEXORA_CONTEXT.md (Services and Processes sections only) | codex/integrate-services-processes | Owner-approved narrow integration scope. | 2026-12-20 06:49:49 UTC |
-| Codex/rinto | Native SSH terminal and optional key registration (2026-12-20 06:29:07 UTC) | android/ including descendants except owner-approved Services and Processes paths, install.sh, deploy/ssh/ and tests/ssh/ including descendants, README.md, docs/ssh-setup.md, docs/backend-api.md and NEXORA_CONTEXT.md except Services and Processes sections, NEXORA_COLLABORATION.md | codex/native-ssh | In progress | 2026-12-20 06:29:07 UTC |
+| Codex/rinto | Native SSH terminal and optional key registration (2026-12-20 06:29:07 UTC) | android/ including descendants, install.sh, deploy/ssh/ and tests/ssh/ including descendants, README.md, docs/ssh-setup.md, docs/backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/native-ssh | In progress | 2026-12-20 06:29:07 UTC |
 
 ## Handle conflicts
 
@@ -53,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/ship-services-processes integrated live System Services and Processes into master at 5a7848bb6c3c5613e22de42550e80f33c71f2807. Go tests, vet, backend build, Android debug assembly and 166 JVM tests passed, with no rollout. Integration reservations released.
 - 2026-12-20 Codex/ship-files-master integrated the verified live Files backend and Android Files, System and Home views into master at 44d576da31d9ed70392ea69301b4013ebfe66f30. Full Go suite, vet, backend build, Bash preflight and 161 Android JVM tests passed. No rollout. Files reservations released.
 - 2026-12-20 Codex/ship-power published Power on master at d70268410c58b308d4a76011ac801a46ec06de2c while preserving the frontend cache and Logs tab removal. Go, installer and 148 Android JVM tests passed. No server rollout. Reservations released.
 - 2026-12-20 Codex/ship-files-views published the System and Home Files views at c90a8281df66237c72e3c8eeeb6cb83737536ffc on codex/files-storage-views. Go tests, vet, backend build, Android debug assembly and 158 JVM tests passed. Device and deployment verification pending. Files reservations released.
