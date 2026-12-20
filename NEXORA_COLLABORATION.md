@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | Fix native Terminal keyboard and layout (2026-12-20 07:19:07 UTC) | android/app/src/main/{AndroidManifest.xml,java/io/nexora/mock/NexoraApp.kt,java/io/nexora/mock/terminal/ (descendants),res/drawable/ic_terminal_keyboard.xml}, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/terminal-keyboard | In progress | 2026-12-20 07:19:07 UTC |
 
 ## Handle conflicts
 
