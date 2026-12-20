@@ -44,13 +44,15 @@ def compact_plan(*disks, **overrides):
 
 
 class ProvisionPlanTests(unittest.TestCase):
-    def test_single_raid1_and_even_raid10_validate(self):
+    def test_single_raid0_raid1_and_even_raid10_validate(self):
         disks = tuple(drive(i) for i in range(1, 5))
-        for profile, count in (("single", 1), ("raid1", 2), ("raid10", 4)):
+        for profile, count in (("single", 1), ("raid0", 2), ("raid0", 3), ("raid1", 2), ("raid10", 4)):
             request = plan(*disks[:count], profile=profile)
             self.assertEqual(engine.parse_request(encode(request)), request)
         with self.assertRaisesRegex(StorageError, "required number"):
             engine.parse_request(encode(plan(*disks[:3], profile="raid10")))
+        with self.assertRaisesRegex(StorageError, "required number"):
+            engine.parse_request(encode(compact_plan(disks[0], profile="raid0")), compact_only=True)
 
     def test_rejects_destructive_request_changes_and_expired_review(self):
         for fields in ({"target": "/etc"}, {"target": "/Storage/../etc"}, {"label": "General_Storage"},
@@ -62,7 +64,7 @@ class ProvisionPlanTests(unittest.TestCase):
 
     def test_compact_names_derive_all_mount_configuration_for_each_profile(self):
         disks = tuple(drive(i) for i in range(1, 5))
-        for profile, count in (("single", 1), ("raid1", 2), ("raid10", 4)):
+        for profile, count in (("single", 1), ("raid0", 2), ("raid0", 3), ("raid1", 2), ("raid10", 4)):
             with self.subTest(profile=profile):
                 request = compact_plan(*disks[:count], profile=profile)
                 actual = engine.parse_request(encode(request), compact_only=True)
@@ -162,8 +164,8 @@ class ProvisionPlanTests(unittest.TestCase):
     def test_format_argument_profiles_and_force_are_scoped(self):
         fsid = "e7621278-819a-4ae3-81a7-82f71909012c"
         probe = f"TYPE=btrfs\nLABEL=Test_volume\nUUID={fsid}\nUUID_SUB={fsid}\n"
-        for profile, metadata, signature in (("single", "dup", False), ("raid1", "raid1", True),
-                                             ("raid10", "raid10", True)):
+        for profile, metadata, signature in (("single", "dup", False), ("raid0", "raid0", False),
+                                             ("raid1", "raid1", True), ("raid10", "raid10", True)):
             disk = drive(signatures=("/dev/sda ext4",) if signature else ())
             with patch.object(engine, "run", side_effect=["", "", "", probe]) as command:
                 self.assertEqual(engine.format_filesystem(plan(disk, profile=profile, erase=True), [disk]),

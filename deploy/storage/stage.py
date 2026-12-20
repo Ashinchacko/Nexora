@@ -46,7 +46,7 @@ def estimate(mode, disks):
 
 
 def mkfs_args(mode, label):
-    if mode not in ("raid1", "raid10"):
+    if mode not in ("raid0", "raid1", "raid10"):
         raise StorageError("Unsupported Btrfs profile")
     return ["mkfs.btrfs", "-K", "-L", label, "-m", mode, "-d", mode]
 

@@ -85,8 +85,11 @@ class DecommissionInventoryTests(unittest.TestCase):
         self.assertEqual(report[2], 3145728)
         report = evidence._parse_usage(USAGE.replace("RAID1", "RAID10"))
         self.assertEqual(report[0], "raid10")
+        report = evidence._parse_usage(USAGE.replace("RAID1", "RAID0"))
+        self.assertEqual(report[0], "raid0")
         for usage in (
             USAGE.replace("Metadata,RAID1", "Metadata,DUP"),
+            USAGE.replace("Data,RAID1", "Data,RAID0"),
             USAGE.replace("Device missing:                        0", "Device missing: 2147483648"),
             USAGE.replace("    Used:                            3145728\n", ""),
         ):

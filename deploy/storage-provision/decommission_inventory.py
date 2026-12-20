@@ -19,7 +19,7 @@ from pool import _read_fstab, _uuid
 
 ENV = {"LC_ALL": "C", "PATH": "/usr/bin:/usr/sbin"}
 DEVICE = re.compile(r"/dev/(?:sd[a-z]+|hd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+|xvd[a-z]+|mmcblk[0-9]+)")
-PROFILE = {"raid1": 2, "raid10": 4}
+PROFILE = {"raid0": 2, "raid1": 2, "raid10": 4}
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}")
 JOB = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 KNOWN_USE = {"active Btrfs member", "configured in fstab", "mounted or active"}
@@ -89,7 +89,7 @@ def _parse_usage(raw):
     total = re.findall(r"^\s*Device size:\s*(\d+)\s*$", raw, re.M)
     used = re.findall(r"^\s*Used:\s*(\d+)\s*$", raw, re.M)
     _require(profile is not None and len(allocated) == 2,
-             "Deletion requires matching Btrfs RAID 1 or RAID 10 data and metadata profiles.")
+             "Deletion requires matching Btrfs RAID 0, RAID 1, or RAID 10 data and metadata profiles.")
     _require(missing == ["0"] and len(total) == 1 and len(used) == 1
              and 0 <= int(used[0]) <= int(total[0]), "Btrfs capacity or missing members could not be verified.")
     return profile, int(total[0]), int(used[0])

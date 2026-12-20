@@ -75,6 +75,9 @@ class DecommissionImages(unittest.TestCase):
             self.assertRegex(tree, r"type\s+DATA\|" + re.escape(profile.upper()) + r"\s")
             self.assertEqual(filesystem_uuid(independent), independent_uuid)
 
+    def test_release_and_reinitialize_raid0(self):
+        self.check_retirement("raid0", 2)
+
     def test_release_and_reinitialize_raid1(self):
         self.check_retirement("raid1", 2)
 

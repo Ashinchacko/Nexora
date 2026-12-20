@@ -276,7 +276,7 @@ import io.nexora.mock.R
                                             it.uuid.equals(arrayInfo.uuid, true) && it.status == "running"
                                         }) "Maintenance" else a.statusLabel
                                         Badge(status, statusTint(status))
-                                        val deletion = if (arrayInfo.level.lowercase() in setOf("btrfs raid 1", "btrfs raid 10")) {
+                                        val deletion = if (arrayInfo.level.lowercase() in setOf("btrfs raid 0", "btrfs raid 1", "btrfs raid 10")) {
                                             { deletingArray = arrayInfo.uuid; refreshProvision() }
                                         } else null
                                         StorageMenu(a, delete = deletion) { onInspect(a.id) }

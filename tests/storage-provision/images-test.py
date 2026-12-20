@@ -16,7 +16,9 @@ BTRFS = shutil.which("btrfs")
 @unittest.skipUnless(MKFS and BTRFS, "btrfs-progs required")
 class BtrfsImages(unittest.TestCase):
     def test_supported_storage_profiles(self):
-        for data, metadata, count in (("single", "dup", 1), ("raid1", "raid1", 2), ("raid10", "raid10", 4)):
+        for data, metadata, count in (
+            ("single", "dup", 1), ("raid0", "raid0", 2), ("raid1", "raid1", 2), ("raid10", "raid10", 4),
+        ):
             with self.subTest(profile=data), tempfile.TemporaryDirectory(prefix="nexora-provision-images-") as scratch:
                 paths = []
                 for number in range(count):

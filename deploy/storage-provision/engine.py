@@ -35,7 +35,7 @@ STORAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 RESERVED_NAMES = {"General_Storage", "main"}
 DEVICE = re.compile(r"/dev/(?:sd[a-z]+|hd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+|xvd[a-z]+|mmcblk[0-9]+)")
 PURPOSES = {"general", "temporary", "application", "media", "backup", "custom"}
-PROFILE = {"single": "dup", "raid1": "raid1", "raid10": "raid10"}
+PROFILE = {"single": "dup", "raid0": "raid0", "raid1": "raid1", "raid10": "raid10"}
 ACTIVE = {"queued", "running"}
 
 
@@ -298,7 +298,7 @@ def parse_request(payload, *, compact_only=False):
                 "Invalid immutable drive identity.")
     require(len({entry["id"] for entry in devices}) == len(devices), "A drive was selected more than once.")
     count = len(devices)
-    require({"single": count == 1, "raid1": count >= 2, "raid10": count >= 4 and count % 2 == 0}[plan["profile"]],
+    require({"single": count == 1, "raid0": count >= 2, "raid1": count >= 2, "raid10": count >= 4 and count % 2 == 0}[plan["profile"]],
             "Select the required number of drives for this profile.")
     return plan
 

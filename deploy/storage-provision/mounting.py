@@ -12,7 +12,12 @@ import pool
 STORAGE = Path("/Storage")
 COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
-PROFILES = {"single": ("single", "dup"), "raid1": ("raid1", "raid1"), "raid10": ("raid10", "raid10")}
+PROFILES = {
+    "single": ("single", "dup"),
+    "raid0": ("raid0", "raid0"),
+    "raid1": ("raid1", "raid1"),
+    "raid10": ("raid10", "raid10"),
+}
 PROBE = """import os, sys, tempfile
 fd = os.open(sys.argv[1], os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
 info = os.fstat(fd)
@@ -200,7 +205,7 @@ def complete_mount(plan, fsid, paths, progress):
     profile = plan["profile"]
     valid_members = (len(expected) == len(paths) and
                      (len(paths) == 1 if profile == "single" else
-                      len(paths) >= 2 if profile == "raid1" else
+                      len(paths) >= 2 if profile in ("raid0", "raid1") else
                       profile == "raid10" and len(paths) >= 4 and len(paths) % 2 == 0))
     pool._check(valid_members and _member_set(plan["label"], fsid) == expected, "Unexpected Btrfs members.")
     pool._check(not any((row.get("uuid") or "").lower() == fsid or row.get("target") == str(target)

@@ -20,7 +20,9 @@ import io.nexora.mock.raid.provision.ProvisionPlan
 import io.nexora.mock.raid.provision.ProvisionState
 import io.nexora.mock.raid.provision.validProvisionName
 
-private val profileLabels = mapOf("single" to "Single drive", "raid1" to "RAID 1", "raid10" to "RAID 10")
+private val raidProfiles = listOf("raid0", "raid1", "raid10")
+private val profileLabels = mapOf("single" to "Single drive", "raid0" to "RAID 0", "raid1" to "RAID 1", "raid10" to "RAID 10")
+private const val RAID0_WARNING = "RAID 0 has no redundancy. One drive failure can destroy the array."
 
 internal fun ProvisionState.matchingDrive(device: StorageDevice): ProvisionDrive? =
     drives.singleOrNull {
@@ -161,7 +163,7 @@ internal fun LiveStorageProvision(
     val selectable = chosen.size in (if (single) 1 else 2)..16 && chosen.size == selected.size
     val profileValid = selectable && when (profile) {
         "single" -> chosen.size == 1
-        "raid1" -> chosen.size >= 2
+        "raid0", "raid1" -> chosen.size >= 2
         "raid10" -> chosen.size >= 4 && chosen.size % 2 == 0
         else -> false
     }
@@ -230,10 +232,14 @@ internal fun LiveStorageProvision(
                     !single && page == 1 -> {
                         item {
                             SectionTitle("Select RAID type")
-                            NexoraSegments(listOf("RAID 1", "RAID 10"), if (profile == "raid10") 1 else 0,
-                                { profile = if (it == 1) "raid10" else "raid1" })
-                            MetricLabel(if (profile == "raid10") "RAID 10 requires an even number of drives, at least four."
-                                else "RAID 1 requires at least two drives.")
+                            NexoraSegments(raidProfiles.map(profileLabels::getValue), raidProfiles.indexOf(profile),
+                                { profile = raidProfiles[it] })
+                            MetricLabel(when (profile) {
+                                "raid0" -> "RAID 0 requires at least two drives."
+                                "raid10" -> "RAID 10 requires an even number of drives, at least four."
+                                else -> "RAID 1 requires at least two drives."
+                            })
+                            if (profile == "raid0") Text(RAID0_WARNING, color = MaterialTheme.colorScheme.error)
                         }
                         item { CapacityEstimate(profile, chosen) }
                     }
@@ -257,6 +263,9 @@ internal fun LiveStorageProvision(
                             }
                         }
                         item { CapacityEstimate(profile, chosen) }
+                        if (profile == "raid0") item {
+                            Text(RAID0_WARNING, color = MaterialTheme.colorScheme.error)
+                        }
                         items(chosen, key = { it.id }) { drive -> StorageCard { ProvisionDriveSummary(drive, readings(drive)) } }
                         item {
                             Text("All existing data on the selected drives will be permanently erased.",
@@ -317,6 +326,7 @@ private fun usableCapacity(profile: String, drives: List<ProvisionDrive>): Long?
     val raw = rawCapacity(drives)
     return when (profile) {
         "single" -> smallest
+        "raid0" -> smallest.coerceAtMost(Long.MAX_VALUE / drives.size) * drives.size
         "raid1" -> minOf(raw / 2, rawCapacity(drives.sortedByDescending { it.bytes }.drop(1)))
         else -> (drives.size / 2).let { pairs ->
             if (pairs == 0) 0L else smallest.coerceAtMost(Long.MAX_VALUE / pairs) * pairs

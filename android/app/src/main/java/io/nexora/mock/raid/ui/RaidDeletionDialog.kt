@@ -54,6 +54,7 @@ internal fun RaidDeletionDialog(
                 } else {
                     Field("Array name", review.name)
                     Field("RAID profile", when (review.profile.lowercase()) {
+                        "raid0" -> "Btrfs RAID 0"
                         "raid1" -> "Btrfs RAID 1"
                         "raid10" -> "Btrfs RAID 10"
                         else -> review.profile.ifBlank { "Unavailable" }

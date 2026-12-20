@@ -79,7 +79,7 @@ internal data class ProvisionPlan(
         drives.size in 1..16 && drives.map { it.id }.distinct().size == drives.size &&
         drives.all { it.eligible && (erase || it.signatures.isEmpty()) } && when (profile) {
             "single" -> drives.size == 1
-            "raid1" -> drives.size >= 2
+            "raid0", "raid1" -> drives.size >= 2
             "raid10" -> drives.size >= 4 && drives.size % 2 == 0
             else -> false
         }
