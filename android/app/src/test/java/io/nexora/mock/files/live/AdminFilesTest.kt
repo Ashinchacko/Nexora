@@ -1,5 +1,6 @@
 package io.nexora.mock.files.live
 
+import io.nexora.mock.ssh.SudoPasswordRejection
 import io.nexora.mock.ssh.filesAdminStatusCommand
 import io.nexora.mock.ssh.filesAdminSubmitCommand
 import java.util.Base64
@@ -19,7 +20,7 @@ class AdminFilesTest {
             path, 23, parentIdentity = "123:456",
         )
         val command = filesAdminSubmitCommand(request.encode(id), prompt)
-        val prefix = "/usr/bin/sudo -k -S -p '$prompt' -- /usr/local/bin/nexora-files-admin submit "
+        val prefix = "/usr/bin/env LC_ALL=C /usr/bin/sudo -k -S -p '$prompt' -- /usr/local/bin/nexora-files-admin submit "
         assertTrue(command.startsWith(prefix))
         val argument = command.removePrefix(prefix)
         assertTrue(argument.matches(Regex("[A-Za-z0-9_-]+")))
@@ -60,6 +61,20 @@ class AdminFilesTest {
         assertTrue(canOfferFileDeletion(RemoteEntryKind.Link, ordinary = true, administrator = false))
         assertFalse(canOfferFileDeletion(RemoteEntryKind.Link, ordinary = false, administrator = true))
         assertFalse(canOfferFileDeletion(RemoteEntryKind.Other, ordinary = true, administrator = true))
+    }
+
+    @Test
+    fun anExplicitSudoPasswordErrorIsDistinctFromAnUnconfirmedCommand() {
+        val detected = SudoPasswordRejection(prompt)
+        "${prompt}Sorry, try again.\nsudo: 1 incorrect password attempt\n".forEach { detected.feed(it.code) }
+        assertTrue(detected.confirmed)
+        val oneAttempt = SudoPasswordRejection(prompt)
+        "sudo: 1 incorrect password attempt\n".forEach { oneAttempt.feed(it.code) }
+        assertTrue(oneAttempt.confirmed)
+        val unknown = SudoPasswordRejection(prompt)
+        "helper: incorrect password attempts logged\nsudo: connection interrupted\n"
+            .forEach { unknown.feed(it.code) }
+        assertFalse(unknown.confirmed)
     }
 
     @Test

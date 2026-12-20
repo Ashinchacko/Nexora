@@ -463,6 +463,11 @@ internal class SftpFilesClient(
                 adminFileReply(body).adminFileJob(expected)
                     ?: throw LiveFilesFailure("invalid_response", "The server returned an unexpected administrator receipt.")
             } catch (failure: SshBackupAuthorizationFailure) {
+                if (failure.passwordRejected) {
+                    ledger.forget(expected.id)
+                    throw LiveFilesFailure("authorization_failed",
+                        "Incorrect sudo password. Use your Linux account password and try again.")
+                }
                 if (failure.kind == SshBackupAuthorizationFailure.Kind.CANCELLED && declinedPassword) {
                     ledger.forget(expected.id)
                     throw LiveFilesFailure("authorization_failed", "Administrator authorization was canceled.")

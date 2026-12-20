@@ -445,3 +445,9 @@ This section supersedes the earlier read-only native browser behavior.
 - The item menu now offers Delete permanently for eligible entries in Root and mounted storage even when the directory requires sudo. Ordinary deletion retains the existing confirmation. Only a local permission verdict before dispatch may offer a separate administrator review. An accepted job or a missing acknowledgement is handled through the original receipt. Protected paths, mount roots, and privileged link restrictions retain their server-side checks.
 - The directory header has an eye button for ordinary hidden files. Removed the inline storage-access warnings and writable-child shortcut. Mount access and ACL information remain in Properties. Existing server permissions and helper contracts are unchanged.
 - Android debug assembly and 235 JVM tests across 52 suites passed, including deletion availability for ordinary and administrator paths. The 19 privileged helper fixtures passed. ADB showed no connected device at verification, so the new menu has not been exercised on the A015.
+
+### Files sudo rejection feedback
+
+- Both reported root deletion attempts were rejected by Home-server's sudo authentication. Correlating the original phone IDs with the server logs found incorrect-password rejections and no job receipts. No deletion was retried during diagnosis.
+- Files now distinguishes an explicit sudo password rejection from an uncertain SSH acknowledgement. The password error is shown in Files and its pending local receipt is cleared. Ambiguous SSH failures retain their original receipt for reconciliation. A newly accepted administrator delete stays in the folder, displays the queued state, and refreshes from the server's job result.
+- Android debug assembly and 236 JVM tests passed, including recognition of explicit sudo password rejection without treating a generic disconnection as rejection. The Go binary and installed Files helper did not require changes.

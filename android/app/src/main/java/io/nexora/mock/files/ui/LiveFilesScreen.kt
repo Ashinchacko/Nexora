@@ -804,11 +804,12 @@ internal fun FilesScreen(
                         clipboard = clipboard - request.change.target
                     }
                     refresh()
-                    if (accepted.state != "succeeded") showTransfers = true
+                    val deleting = request.change.operation == AdminFileOperation.Delete
+                    if (!deleting && accepted.state != "succeeded") showTransfers = true
                     notice(when (accepted.state) {
-                        "succeeded" -> "Administrator operation completed."
+                        "succeeded" -> if (deleting) "Deleted." else "Administrator operation completed."
                         "failed", "interrupted" -> accepted.message ?: "Administrator operation needs attention."
-                        else -> "Administrator request accepted."
+                        else -> if (deleting) "Deletion queued." else "Administrator request accepted."
                     })
                 } catch (failure: LiveFilesFailure) {
                     disconnected(failure)
