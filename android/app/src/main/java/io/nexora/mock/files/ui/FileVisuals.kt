@@ -42,7 +42,8 @@ internal enum class Mark(val path: String) {
     Transfer("M7 20 V4 M2 9 L7 4 L12 9 M17 4 V20 M12 15 L17 20 L22 15"),
     Next("M9 5 L16 12 L9 19"), Up("M12 20 V4 M5 11 L12 4 L19 11"), Grid("M3 3 H10 V10 H3 Z M14 3 H21 V10 H14 Z M3 14 H10 V21 H3 Z M14 14 H21 V21 H14 Z"),
     ListView("M3 5 H6 M10 5 H21 M3 12 H6 M10 12 H21 M3 19 H6 M10 19 H21"), Check("M3 12 L9 18 L21 5"), Close("M5 5 L19 19 M19 5 L5 19"),
-    Drive("M6 5 H18 L22 15 V19 H2 V15 Z M2 15 H22 M16 17 H19"), Clock("M21 12 A9 9 0 1 1 3 12 A9 9 0 1 1 21 12 M12 6 V12 L16 15")
+    Drive("M6 5 H18 L22 15 V19 H2 V15 Z M2 15 H22 M16 17 H19"), Clock("M21 12 A9 9 0 1 1 3 12 A9 9 0 1 1 21 12 M12 6 V12 L16 15"),
+    Link("M10 7 L13 4 A5 5 0 0 1 20 11 L17 14 M14 17 L11 20 A5 5 0 0 1 4 13 L7 10 M9 15 L15 9")
 }
 
 @Composable internal fun Glyph(mark: Mark, modifier: Modifier = Modifier.size(22.dp), color: Color = LocalContentColor.current, filled: Boolean = false) {

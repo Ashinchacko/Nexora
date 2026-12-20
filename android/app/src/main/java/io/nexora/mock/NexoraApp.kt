@@ -47,7 +47,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.nexora.mock.auth.PairedConnection
-import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.auth.AuthState
 import io.nexora.mock.auth.AuthResult
 import io.nexora.mock.auth.SshTarget
@@ -62,8 +61,8 @@ import io.nexora.mock.apps.store.*
 import io.nexora.mock.design.*
 import io.nexora.mock.extras.*
 import io.nexora.mock.files.data.PreferencesFilesStore
-import io.nexora.mock.files.live.LiveFilesClient
 import io.nexora.mock.files.live.LiveFilesHistory
+import io.nexora.mock.files.live.SftpFilesModel
 import io.nexora.mock.files.ui.FilesScreen
 import io.nexora.mock.home.*
 import io.nexora.mock.monitoring.*
@@ -134,6 +133,8 @@ internal fun NexoraApp(
     auth: AuthState.SignedIn,
     connection: PairedConnection,
     terminal: SshTerminalModel,
+    sftp: SftpFilesModel,
+    unlockFiles: () -> Unit,
     allowTerminal: () -> Boolean,
     saveSshTarget: suspend (SshTarget) -> AuthResult,
     onReconnect: () -> Unit,
@@ -235,7 +236,7 @@ internal fun NexoraApp(
     }
     val storageRoute = route == "Storage" || route.startsWith("drive:") || route.startsWith("array:")
     val performance = rememberSaveable(route) { mutableStateOf<String?>(null) }
-    if (storageRoute || route == "Home" || route == "Hardware" || route == "metric:Temperature") {
+    if (storageRoute || route == "Home" || route == "Hardware" || route == "metric:Temperature" || route == "Files") {
         val selection by rememberUpdatedState(performance.value)
         LaunchedEffect(metrics, lifecycle, auth.session.id) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -855,14 +856,33 @@ internal fun NexoraApp(
                     route == "Logs" -> DemoJournalScreen(model.demo, content)
                     route == "Files" -> {
                         val pairing = connection.pairing
+                        val unlocked by sftp.isUnlocked.collectAsStateWithLifecycle()
+                        val client by sftp.client.collectAsStateWithLifecycle()
+                        val error by sftp.error.collectAsStateWithLifecycle()
+                        val allowed by rememberUpdatedState(allowTerminal)
+                        LaunchedEffect(sftp, auth.session.id, pairing, unlocked) {
+                            if (unlocked) sftp.bind(auth.session.id, pairing, { allowed() }) { metrics.storage.value }
+                        }
                         val history = remember(context, pairing) {
-                            LiveFilesHistory("${pairing.fingerprint}|${pairing.address}", PreferencesFilesStore(context))
+                            LiveFilesHistory("sftp|${pairing.fingerprint}|${pairing.address}|${pairing.ssh?.username}",
+                                PreferencesFilesStore(context))
                         }
-                        val client = remember(context, auth.session.id) {
-                            val repository = PairedAuthRepository.forContext(context)
-                            LiveFilesClient { path, payload -> repository.fileRequest(auth.session.id, path, payload) }
+                        val active = client?.takeIf { it.sessionId == auth.session.id && it.pairing == pairing }
+                        if (active != null) {
+                            FilesScreen(active, history, profile.name, content)
+                        } else {
+                            Column(content.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                SectionTitle("Files")
+                                if (pairing.ssh == null) {
+                                    Text("Configure SSH to browse this server over NetBird.")
+                                    MotionOutlinedButton(onClick = { switchRoot(Destination.Terminal) }) { Text("Open SSH setup") }
+                                } else {
+                                    Text(error ?: "Confirm your Android screen lock to unlock Files.")
+                                    MotionOutlinedButton(onClick = unlockFiles) { Text("Unlock Files") }
+                                    MotionTextButton(onClick = { switchRoot(Destination.Terminal) }) { Text("SSH connection settings") }
+                                }
+                            }
                         }
-                        FilesScreen(client, history, profile.name, content)
                     }
                     route == "Backup" || route == "Updates" -> MaintenanceScreen(model.demo, route == "Backup", content)
                     route == "Reference snapshot" -> ReferenceSnapshotScreen(state.snapshot, model::reload, content)

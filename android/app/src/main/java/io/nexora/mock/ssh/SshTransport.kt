@@ -3,6 +3,7 @@ package io.nexora.mock.ssh
 import android.content.Context
 import android.net.ConnectivityManager
 import com.jcraft.jsch.ChannelShell
+import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.Identity
@@ -101,7 +102,42 @@ internal class SshTransport(context: Context) {
         rows: Int,
         onStage: (SshStage) -> Unit,
         attempt: SshConnectAttempt = SshConnectAttempt(),
-    ): SshConnection {
+    ): SshConnection = withSession(pairing, target, onStage, attempt) { session ->
+        val shell = session.openChannel("shell") as ChannelShell
+        shell.setPtyType("xterm-256color", columns.coerceIn(2, 500), rows.coerceIn(2, 500), 0, 0)
+        val input = shell.inputStream
+        val errorInput = shell.extInputStream
+        val output = shell.outputStream
+        shell.connect(CONNECT_TIMEOUT_MS)
+        SshConnection(session, shell, attempt, input, errorInput, output)
+    }
+
+    fun openSftp(
+        pairing: Pairing,
+        target: SshTarget,
+        onStage: (SshStage) -> Unit = {},
+        attempt: SshConnectAttempt = SshConnectAttempt(),
+    ): SftpConnection = withSession(pairing, target, onStage, attempt) { session ->
+        val channel = session.openChannel("sftp") as ChannelSftp
+        try {
+            channel.connect(CONNECT_TIMEOUT_MS)
+        } catch (_: Exception) {
+            if (!session.isConnected || manager.overlayNetwork(pairing) == null) {
+                throw SshFailure(SshFailure.Kind.CONNECTION)
+            }
+            throw SftpFailure(SftpFailure.Kind.SUBSYSTEM)
+        }
+        SftpConnection(session, channel, attempt, timer)
+    }
+
+    private fun <T> withSession(
+        pairing: Pairing,
+        target: SshTarget,
+        onStage: (SshStage) -> Unit,
+        attempt: SshConnectAttempt,
+        open: (Session) -> T,
+    ): T {
+        require(pairing.ssh == target)
         require(target.hostKeyAlgorithm == SSH_ED25519)
         val network = manager.overlayNetwork(pairing) ?: throw SshFailure(SshFailure.Kind.NO_VPN)
         val pin = HostPin(target.hostKeyFingerprint, onStage)
@@ -149,16 +185,9 @@ internal class SshTransport(context: Context) {
                 true
             }
             if (authenticated != true) throw SshFailure(SshFailure.Kind.KEY_MISSING)
-            val shell = session.openChannel("shell") as ChannelShell
-            shell.setPtyType("xterm-256color", columns.coerceIn(2, 500), rows.coerceIn(2, 500), 0, 0)
-            val input = shell.inputStream
-            val errorInput = shell.extInputStream
-            val output = shell.outputStream
-            shell.connect(CONNECT_TIMEOUT_MS)
-            opened = true
-            return SshConnection(session, shell, attempt, input, errorInput, output)
+            return open(session).also { opened = true }
         } catch (failure: Exception) {
-            if (failure is SshFailure) throw failure
+            if (failure is SshFailure || failure is SftpFailure) throw failure
             throw SshFailure(when {
                 manager.overlayNetwork(pairing) != network -> SshFailure.Kind.NO_VPN
                 pin.rejected || (failure as? JSchAlgoNegoFailException)?.algorithmName == "server_host_key" ->

@@ -18,6 +18,7 @@ internal data class LiveLocation(
     val raid: String?,
     val readOnly: Boolean,
     val system: Boolean,
+    val isHome: Boolean = false,
 )
 
 internal data class LiveShortcut(val label: String, val target: FileTarget)
@@ -42,7 +43,10 @@ internal data class LiveEntry(
     val sizeBytes: Long,
     val modifiedMs: Long,
     val permissions: String,
+    val kind: RemoteEntryKind = if (directory) RemoteEntryKind.Directory else RemoteEntryKind.File,
 )
+
+internal enum class RemoteEntryKind { Directory, File, Link, Other }
 
 internal enum class FileOrder(val query: String) { Name("name"), Size("size"), Modified("modified") }
 
@@ -51,9 +55,20 @@ internal data class LivePage(
     val entries: List<LiveEntry>,
     val nextCursor: String?,
     val writable: Boolean,
+    val canRename: Boolean = writable,
 )
 
 internal class LiveFilesFailure(val code: String, message: String) : IOException(message)
+
+internal interface FilesDataSource {
+    suspend fun locations(): LiveCatalog
+    suspend fun list(target: FileTarget, order: FileOrder, descending: Boolean, hidden: Boolean, cursor: String? = null): LivePage
+    suspend fun stat(target: FileTarget): LiveEntry
+    suspend fun mkdir(parent: FileTarget, name: String): LiveEntry
+    suspend fun rename(target: FileTarget, name: String): LiveEntry
+    fun cachedLocations(): LiveCatalog? = null
+    fun cached(target: FileTarget, order: FileOrder, descending: Boolean, hidden: Boolean): LivePage? = null
+}
 
 internal class LiveFilesClient(
     private val request: suspend (String, JSONObject?) -> JSONObject,

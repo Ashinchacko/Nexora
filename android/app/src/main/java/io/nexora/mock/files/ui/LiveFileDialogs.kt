@@ -18,9 +18,10 @@ import io.nexora.mock.design.PrimaryButton
 import io.nexora.mock.design.formatBytes
 import io.nexora.mock.files.live.FileTarget
 import io.nexora.mock.files.live.LiveEntry
-import io.nexora.mock.files.live.LiveFilesClient
+import io.nexora.mock.files.live.FilesDataSource
 import io.nexora.mock.files.live.LiveFilesFailure
 import io.nexora.mock.files.live.LiveLocation
+import io.nexora.mock.files.live.RemoteEntryKind
 import io.nexora.mock.files.live.validLiveFileName
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -73,7 +74,7 @@ internal fun LiveNameDialog(
 
 @Composable
 internal fun LiveInfoDialog(
-    client: LiveFilesClient,
+    client: FilesDataSource,
     target: FileTarget,
     location: LiveLocation?,
     ready: Boolean,
@@ -91,7 +92,7 @@ internal fun LiveInfoDialog(
     LaunchedEffect(client, target, readable) {
         if (!readable) return@LaunchedEffect
         try {
-            val result = client.info(target)
+            val result = client.stat(target)
             currentCoroutineContext().ensureActive()
             details = result
             if (!recorded) {
@@ -119,11 +120,10 @@ internal fun LiveInfoDialog(
                     entry == null -> Text("Loading properties…")
                     else -> {
                         Property("Name", location.nameFor(target))
-                        Property("Location", if (target.path.isEmpty()) location.mountPath
-                            else "${location.mountPath.trimEnd('/')}/${target.path}")
-                        Property("Type", if (entry.directory) "Folder" else "File")
-                        if (!entry.directory) Property("Size", formatBytes(entry.sizeBytes))
-                        Property("Modified", dateLabel(entry.modifiedMs))
+                        Property("Location", location.absolutePath(target))
+                        Property("Type", entry.kind.label)
+                        if (entry.kind == RemoteEntryKind.File) Property("Size", formatBytes(entry.sizeBytes))
+                        Property("Modified", entry.modifiedMs.takeIf { it > 0 }?.let(::dateLabel) ?: "Unavailable")
                         Property("Permissions", entry.permissions)
                     }
                 }

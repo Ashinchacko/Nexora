@@ -16,6 +16,17 @@ loader.exec_module(setup)
 
 
 class SshSetupTest(unittest.TestCase):
+    def test_sftp_config_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            external = Path(directory) / "sftp-server"
+            external.touch(mode=0o700)
+            self.assertTrue(setup.sftp_configured(["subsystem sftp internal-sftp", "subsystem example example"]))
+            self.assertTrue(setup.sftp_configured([f"subsystem sftp {external} -R"]))
+            self.assertFalse(setup.sftp_configured(["subsystem sftp internal-sftp", "maxsessions 0"]))
+            self.assertFalse(setup.sftp_configured(["subsystem other internal-sftp"]))
+            external.chmod(0o600)
+            self.assertFalse(setup.sftp_configured([f"subsystem sftp {external}"]))
+
     def test_bootstrap_refuses_existing_listener_and_rolls_back_failed_start(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
@@ -39,7 +50,8 @@ class SshSetupTest(unittest.TestCase):
                 self.assertIn("ListenAddress 100.64.0.1\n", stage.read_text())
                 self.assertIn("PasswordAuthentication no\n", stage.read_text())
                 self.assertIn(f"HostKey {existing}\n", stage.read_text())
-                return base / "authorized_keys", "fixture"
+                self.assertIn("Subsystem sftp internal-sftp\n", stage.read_text())
+                return base / "authorized_keys", "fixture", True
 
             inactive = SimpleNamespace(returncode=1)
             user = SimpleNamespace(pw_name="local")

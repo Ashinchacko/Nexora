@@ -2,6 +2,8 @@ package io.nexora.mock
 
 import android.content.Context
 import android.content.Intent
+import android.app.Activity
+import android.app.KeyguardManager
 import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.Bundle
@@ -9,6 +11,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
@@ -20,6 +23,8 @@ import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.demo.InMemoryDemoRepository
 import io.nexora.mock.design.ProvideNexoraMotion
 import io.nexora.mock.files.data.PreferencesFilesStore
+import io.nexora.mock.files.live.SftpFilesModel
+import io.nexora.mock.auth.Pairing
 import io.nexora.mock.notifications.data.NotificationDispatcher
 import io.nexora.mock.notifications.data.PersistentNotificationsRepository
 import io.nexora.mock.notifications.data.PreferencesNotificationStore
@@ -44,6 +49,27 @@ class MainActivity : ComponentActivity() {
     private val development get() = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
     private val auth by lazy { PairedAuthRepository.forContext(applicationContext) }
     private val terminal by lazy { ViewModelProvider(this)[SshTerminalModel::class.java] }
+    private val sftp by lazy { ViewModelProvider(this)[SftpFilesModel::class.java] }
+    private val filesUnlock = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        sftp.complete(result.resultCode == Activity.RESULT_OK,
+            auth.cachedSessionId()?.takeIf { auth.hasCurrentAccess() }, auth.connection.value?.pairing)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun requestFilesUnlock(sessionId: String, pairing: Pairing) {
+        if (!auth.hasCurrentAccess() || auth.cachedSessionId() != sessionId || auth.connection.value?.pairing != pairing) return
+        if (!sftp.request(sessionId, pairing)) return
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        val prompt = keyguard.takeIf { it.isDeviceSecure }
+            ?.createConfirmDeviceCredentialIntent("Unlock Nexora Files", "Confirm your device screen lock.")
+        if (prompt == null) {
+            sftp.promptUnavailable()
+        } else {
+            try { filesUnlock.launch(prompt) } catch (_: android.content.ActivityNotFoundException) {
+                sftp.promptUnavailable()
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         setTheme(R.style.Theme_Nexora)
@@ -74,8 +100,10 @@ class MainActivity : ComponentActivity() {
             auth.state.collect {
                 model.metrics.retainOnly(auth.cachedSessionId())
                 terminal.retainOnly((it as? AuthState.SignedIn)?.session?.id?.takeIf { auth.hasCurrentAccess() })
+                if (it !is AuthState.SignedIn) sftp.clear()
             }
         }
+        lifecycleScope.launch { auth.connection.collect { sftp.retainPairing(it?.pairing) } }
         lifecycleScope.launch {
             auth.state.map { (it as? AuthState.SignedIn)?.session?.id }.distinctUntilChanged().collectLatest { sessionId ->
                 if (sessionId == null) incomingLink.value = null
@@ -133,6 +161,8 @@ class MainActivity : ComponentActivity() {
                     AuthenticatedApp(
                         model, auth, notifications, development, startup, incomingLink,
                         terminal = terminal,
+                        sftp = sftp,
+                        unlockFiles = ::requestFilesUnlock,
                         onLinkHandled = { incomingLink.compareAndSet(it, null) },
                         updateSystemBars = { dark ->
                             WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -153,7 +183,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations) terminal.clear()
+        if (!isChangingConfigurations) {
+            terminal.clear()
+            sftp.clear(preservePrompt = true)
+        }
         super.onStop()
     }
 

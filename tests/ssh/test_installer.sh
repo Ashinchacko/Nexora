@@ -9,8 +9,8 @@ as_root() {
     audit+=("$*")
 }
 confirm() {
-    [[ $1 == 'Would you like to configure SSH terminal access now?' ]] ||
-        { printf 'Unexpected prompt: %s\n' "$1" >&2; return 2; }
+    [[ $1 == 'Would you like to configure SSH terminal and SFTP access now?' ]] ||
+        { printf 'Unexpected prompt: %s\n' "$1" >&2; exit 2; }
     return 1
 }
 

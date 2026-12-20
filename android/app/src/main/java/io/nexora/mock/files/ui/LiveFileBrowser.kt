@@ -33,13 +33,13 @@ internal fun LiveFilesHome(
     favorites: List<LiveBookmark>,
     recents: List<LiveBookmark>,
     onRetry: () -> Unit,
-    onOverview: (FilesOverview) -> Unit,
     open: (FileTarget) -> Unit,
     showInfo: (FileTarget) -> Unit,
     toggleFavorite: (LiveBookmark) -> Unit,
     clearRecent: () -> Unit
 ) {
     val locations = catalog?.locations.orEmpty()
+    val root = locations.firstOrNull { it.mountPath == "/" && !it.isHome }
     val byId = locations.associateBy { it.id }
     val favoriteTargets = favorites.mapTo(mutableSetOf()) { it.target }
 
@@ -51,21 +51,19 @@ internal fun LiveFilesHome(
             BrowserServerCard(
                 server = server,
                 detail = "Files and storage",
-                open = { onOverview(FilesOverview.System) }
+                open = root?.let { { open(FileTarget(it.id)) } }
             )
         }
         item(key = "storage-locations") { SectionLabel("Storage locations") }
-        item(key = "system-overview") {
-            OverviewCard(FilesOverview.System.title, "System mounts and partitions", Mark.Drive) { onOverview(FilesOverview.System) }
-        }
-        item(key = "home-overview") {
-            OverviewCard(FilesOverview.Home.title, "Shared home folders", Mark.Folder) { onOverview(FilesOverview.Home) }
-        }
         if (issue != null) {
-            item(key = "storage-error") { LiveFilesStatus(fileMessage(issue), onRetry) }
-        } else if (catalog == null) {
+            item(key = "storage-error") {
+                LiveFilesStatus(if (catalog == null) fileMessage(issue) else "Cached locations · ${fileMessage(issue)}", onRetry)
+            }
+        }
+        if (catalog == null && issue == null) {
             item(key = "storage-loading") { LiveFilesStatus("Finding server storage…") }
-        } else {
+        }
+        if (catalog != null) {
             if (locations.isEmpty()) item(key = "storage-empty") {
                 LiveFilesStatus("No storage locations are available.", onRetry)
             }
@@ -144,7 +142,7 @@ internal fun LocationCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            FileIconBadge(Mark.Drive, selected)
+            FileIconBadge(if (location.isHome) Mark.Folder else Mark.Drive, selected)
             Column(Modifier.weight(1f)) {
                 Text(location.name, style = MaterialTheme.typography.titleSmall)
                 Text(
@@ -154,13 +152,12 @@ internal fun LocationCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                val used = location.usedBytes?.let(::formatBytes) ?: "—"
-                val total = location.totalBytes?.let(::formatBytes) ?: "—"
-                Text(
-                    "$used used / $total total" + if (location.readOnly) " · Read only" else "",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                val capacity = location.totalBytes?.let { total ->
+                    "${location.usedBytes?.let(::formatBytes) ?: "—"} used / ${formatBytes(total)} total"
+                }
+                val access = if (location.readOnly) "Read only" else "Linux permissions apply"
+                Text(listOfNotNull(capacity, access).joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Glyph(Mark.Next, Modifier.size(16.dp))
         }
@@ -269,6 +266,7 @@ internal fun LiveDirectory(
     grid: Boolean,
     favorites: Set<FileTarget>,
     writable: Boolean,
+    canRename: Boolean,
     hasMore: Boolean,
     loadingMore: Boolean,
     pagingMessage: String?,
@@ -292,15 +290,21 @@ internal fun LiveDirectory(
             val bookmark = LiveBookmark(target, entry.name, entry.directory)
             LiveFileTile(
                 bookmark = bookmark,
-                subtitle = if (entry.directory) "Folder" else formatBytes(entry.sizeBytes),
+                subtitle = listOfNotNull(
+                    entry.kind.label,
+                    formatBytes(entry.sizeBytes).takeIf { entry.kind == RemoteEntryKind.File },
+                    entry.modifiedMs.takeIf { it > 0 }?.let(::dateLabel),
+                ).joinToString(" · "),
                 grid = grid,
                 favorite = target in favorites,
                 available = true,
                 open = open,
                 info = showInfo,
                 toggleFavorite = toggleFavorite,
-                rename = { rename(target, entry.name) },
-                writable = writable,
+                rename = if (entry.kind == RemoteEntryKind.Directory || entry.kind == RemoteEntryKind.File)
+                    ({ rename(target, entry.name) }) else null,
+                writable = writable && canRename,
+                kind = entry.kind,
                 modifier = Modifier.animateItem(
                     NexoraMotion.spec(NexoraMotion.Fast), NexoraMotion.placement, NexoraMotion.spec(NexoraMotion.Fast)
                 )
@@ -319,6 +323,13 @@ internal fun LiveDirectory(
             }
         }
     }
+}
+
+internal val RemoteEntryKind.label: String get() = when (this) {
+    RemoteEntryKind.Directory -> "Folder"
+    RemoteEntryKind.File -> "File"
+    RemoteEntryKind.Link -> "Symbolic link"
+    RemoteEntryKind.Other -> "Special object"
 }
 
 @Composable
@@ -351,13 +362,19 @@ private fun LiveFileTile(
     toggleFavorite: (LiveBookmark) -> Unit,
     modifier: Modifier = Modifier,
     rename: (() -> Unit)? = null,
-    writable: Boolean = false
+    writable: Boolean = false,
+    kind: RemoteEntryKind = if (bookmark.directory) RemoteEntryKind.Directory else RemoteEntryKind.File,
 ) {
     var menu by remember { mutableStateOf(false) }
     BrowserFileTile(
         name = bookmark.name,
         subtitle = subtitle,
-        mark = if (bookmark.directory) Mark.Folder else Mark.File,
+        mark = when (kind) {
+            RemoteEntryKind.Directory -> Mark.Folder
+            RemoteEntryKind.File -> Mark.File
+            RemoteEntryKind.Link -> Mark.Link
+            RemoteEntryKind.Other -> Mark.Binary
+        },
         grid = grid,
         starred = favorite,
         modifier = modifier,
