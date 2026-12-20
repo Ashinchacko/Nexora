@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/raid-master | Owner-requested RAID branch integration, started 2026-12-20 20:38 UTC | Master branch publication of tested codex/raid-decommission source. No feature-file edits. NEXORA_COLLABORATION.md (own tracker row and work log) | master | Active | 2026-12-20 20:38 UTC |
 | Codex/ship-files-master | Files-only integration from f5cabe3 (2026-12-20 20:38 UTC) | android/app/src/{main,test}/java/io/nexora/mock/files/ descendants, android/app/src/main/AndroidManifest.xml and java/io/nexora/mock/{MainActivity.kt,NexoraApp.kt,ssh/SftpConnection.kt,ssh/SshTransport.kt} under android/app/src/main (Files-only hunks), deploy/files-sftp/ and tests/files-sftp/ descendants, install.sh and deploy/storage/{storage_access.py,stage.py,pool.py} (Files access only), docs/file-management.md, NEXORA_CONTEXT.md (Files only) | codex/ship-files-master to master | In progress | 2026-12-20 20:38 UTC |
 
 ## Handle conflicts
