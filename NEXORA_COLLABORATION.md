@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship-files-menu | Root and Temp Files deletion, hidden files and directory layout (2026-12-20 20:10 UTC) | Android Files live SFTP repository, Files UI, matching JVM fixtures, NEXORA_CONTEXT.md and docs/file-management.md (Files sections only) | codex/admin-files-system-backup | In progress | 2026-12-20 20:10 UTC |
 | Codex/raid-counts | RAID drive count correction, started 2026-12-20 20:00 UTC | android/app/src/main/java/io/nexora/mock/raid/{provision/StorageProvisioning.kt,ui/LiveStorageProvision.kt,ui/StorageViews.kt}; android/app/src/test/java/io/nexora/mock/raid/provision/StorageProvisioningTest.kt; deploy/storage-provision/{engine,decommission_inventory}.py and mounting.py (profile checks only); server/internal/cpu/storage_linux{,_test}.go (Btrfs grouping); tests/storage-provision/{engine,images,decommission-images,decommission-inventory}-test.py and mounting-test.py (profile fixtures only); docs/storage-provisioning.md (profile rules only); NEXORA_CONTEXT.md (Post-install RAID 0 section only) | `codex/raid-decommission` | Active | 2026-12-20 20:00 UTC |
 
 ## Handle conflicts
