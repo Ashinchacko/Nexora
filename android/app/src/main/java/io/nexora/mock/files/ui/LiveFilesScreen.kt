@@ -41,7 +41,7 @@ private val navigationSaver = listSaver<List<FileTarget>, String>(
 
 private data class NameChange(val target: FileTarget, val originalName: String? = null, val file: Boolean = false)
 private data class PasteRequest(val sources: List<FileTarget>, val destination: FileTarget, val move: Boolean)
-private data class FileInspection(val target: FileTarget, val permissions: Boolean = false, val measure: Boolean = false)
+private data class FileInspection(val target: FileTarget, val permissions: Boolean = false)
 
 
 /** The paired route mounts only inside the verified server's existing navigation scope. */
@@ -292,6 +292,7 @@ internal fun FilesScreen(
             var completed = 0
             var queued = 0
             var skipped = 0
+            var unconfirmed = 0
             val failed = mutableListOf<String>()
             try {
                 for ((index, source) in request.sources.withIndex()) {
@@ -310,16 +311,21 @@ internal fun FilesScreen(
                             conflict = request.copy(sources = request.sources.drop(index))
                             break
                         }
+                        if (failure.code == "unconfirmed") {
+                            unconfirmed++
+                            break
+                        }
                         failed += fileMessage(failure)
                         if (failure.code == "disconnected") break
                     }
                 }
-                if (queued > 0 && conflict == null) showTransfers = true
+                if ((queued > 0 || unconfirmed > 0) && conflict == null) showTransfers = true
                 if (completed > 0 || queued > 0) refresh()
                 val counts = listOfNotNull(
                     completed.takeIf { it > 0 }?.let { "$it completed" },
                     queued.takeIf { it > 0 }?.let { "$it queued" },
                     skipped.takeIf { it > 0 }?.let { "$it skipped" },
+                    unconfirmed.takeIf { it > 0 }?.let { "$it unconfirmed · check Transfers" },
                     failed.size.takeIf { it > 0 }?.let { "$it failed · ${failed.first()}" },
                 )
                 if (counts.isNotEmpty()) notice(counts.joinToString(" · "))
@@ -335,7 +341,6 @@ internal fun FilesScreen(
             LiveFileAction.Cut -> queueClipboard(listOf(file), true)
             LiveFileAction.Duplicate -> target?.let { paste(PasteRequest(listOf(file), it, false), FileConflict.KeepBoth, false) }
             LiveFileAction.Edit -> edit = LiveDownload(file, entry)
-            LiveFileAction.Size -> info = FileInspection(file, measure = true)
             LiveFileAction.Permissions -> info = FileInspection(file, permissions = true)
             LiveFileAction.Delete -> delete = listOf(LiveDownload(file, entry))
         }
@@ -382,7 +387,7 @@ internal fun FilesScreen(
                                 DropdownMenuItem(text = { Text(if (hidden) "Hide hidden files" else "Show hidden files") },
                                     onClick = { options = false; hidden = !hidden })
                                 DropdownMenuItem(text = { Text("Refresh folder") }, onClick = { options = false; refresh() })
-                                DropdownMenuItem(text = { Text("Folder access and permissions") }, enabled = currentPage != null,
+                                DropdownMenuItem(text = { Text("Properties and permissions") }, enabled = currentPage != null,
                                     onClick = { options = false; info = FileInspection(target, permissions = true) })
                             }
                         }
@@ -460,7 +465,7 @@ internal fun FilesScreen(
                                     if (!writable && freshPage && selection.isEmpty()) {
                                         MotionTextButton(onClick = { info = FileInspection(target, permissions = true) },
                                             modifier = Modifier.padding(horizontal = 6.dp)) {
-                                            Text(if (currentPage.filesystemReadOnly == true) "Read-only mount" else "Folder access")
+                                            Text(if (currentPage.filesystemReadOnly == true) "Read-only filesystem" else "Permission required · Configure access")
                                         }
                                     }
                                     if (searchActive && selection.isEmpty()) {
@@ -616,7 +621,6 @@ internal fun FilesScreen(
             dismiss = { info = null },
             onFailure = ::disconnected,
             permissions = selectedInfo.permissions,
-            measureOnOpen = selectedInfo.measure,
             onChanged = ::refresh,
             copyToClipboard = ::copyText,
             onLoaded = { entry ->
@@ -633,28 +637,41 @@ internal fun FilesScreen(
             paste(pending, policy)
         }
     }
-    if (delete.isNotEmpty()) LiveDeleteDialog(delete.map { it.entry.name }, changing, dismiss = { delete = emptyList() }) {
+    if (delete.isNotEmpty()) LiveDeleteDialog(delete.map { item ->
+        locations.firstOrNull { it.id == item.target.locationId }?.absolutePath(item.target) ?: item.entry.name
+    }, changing, dismiss = { delete = emptyList() }) {
         if (!changing && management) {
             val items = delete
             changing = true
             scope.launch {
                 val failures = mutableListOf<String>()
-                var completed = 0
+                var queued = 0
+                var unknown = false
                 try {
                     for (item in items) {
                         try {
-                            client.delete(item.target)
-                            completed++
+                            val accepted = client.enqueueDelete(item.target, item.entry)
+                            if (accepted.jobId != null) queued++
                         } catch (failure: LiveFilesFailure) {
                             disconnected(failure)
+                            if (failure.code == "unconfirmed") {
+                                unknown = true
+                                break
+                            }
                             failures += "${item.entry.name} · ${fileMessage(failure)}"
                             if (failure.code == "disconnected") break
                         }
                     }
                     delete = emptyList()
                     selection = emptySet()
+                    if (queued > 0 || unknown) showTransfers = true
                     refresh()
-                    notice(if (failures.isEmpty()) "$completed deleted" else "$completed deleted · ${failures.first()}")
+                    val report = listOfNotNull(
+                        queued.takeIf { it > 0 }?.let { "$it queued for permanent deletion" },
+                        "Deletion acceptance unconfirmed · check Transfers".takeIf { unknown },
+                        failures.firstOrNull(),
+                    )
+                    if (report.isNotEmpty()) notice(report.joinToString(" · "))
                 } finally { changing = false }
             }
         }
@@ -689,7 +706,10 @@ internal fun FilesScreen(
             }
         }
     }
-    if (showTransfers) LiveTransferQueue(client, ready = foreground && catalog != null && currentCatalogIssue == null, dismiss = { showTransfers = false }, onUpdate = ::refresh)
+    if (showTransfers) LiveTransferQueue(client, ready = foreground && catalog != null && currentCatalogIssue == null, dismiss = {
+        showTransfers = false
+        refresh()
+    }, onUpdate = ::refresh)
     edit?.let { item ->
         LiveTextEditor(client, item, dismiss = { edit = null }, onSaved = { edit = null; refresh(); notice("File saved.") })
     }

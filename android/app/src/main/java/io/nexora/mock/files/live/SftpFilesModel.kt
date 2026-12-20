@@ -14,6 +14,7 @@ internal class SftpFilesModel(application: Application) : AndroidViewModel(appli
     private var pending: Scope? = null
     private var unlocked: Scope? = null
     private var documentPicker: SftpFilesClient? = null
+    val hasActiveTransfers: Boolean get() = mutableClient.value?.phoneTransfers?.active == true
     private val mutableUnlocked = MutableStateFlow(false)
     val isUnlocked = mutableUnlocked.asStateFlow()
     private val mutableClient = MutableStateFlow<SftpFilesClient?>(null)
@@ -50,7 +51,12 @@ internal class SftpFilesModel(application: Application) : AndroidViewModel(appli
         if (unlocked != scope || !access()) return
         if (mutableClient.value?.let { it.sessionId == sessionId && it.pairing == pairing } == true) return
         mutableClient.value?.close()
-        mutableClient.value = SftpFilesClient(sessionId, pairing, SshTransport(getApplication()), access, storage)
+        val application: Application = getApplication()
+        val queue = PhoneTransferQueue(application, pairing, access) {
+            mutableClient.value?.takeIf { it.pairing == pairing && it.sessionId == sessionId }?.phoneTransferChanged()
+        }
+        mutableClient.value = SftpFilesClient(sessionId, pairing, SshTransport(application), access, storage,
+            phoneTransfers = queue, receipts = ServerFileReceipts(application, pairing))
     }
 
     fun clear(preservePrompt: Boolean = false) {
@@ -81,7 +87,17 @@ internal class SftpFilesModel(application: Application) : AndroidViewModel(appli
     fun leaveForeground() {
         val picking = documentPicker
         if (picking != null && picking === mutableClient.value) picking.pause()
+        else if (hasActiveTransfers) mutableClient.value?.pause()
         else clear(preservePrompt = true)
+    }
+
+    fun temporarilyOffline(cachedSessionId: String?) {
+        if (cachedSessionId != null && unlocked?.sessionId == cachedSessionId) mutableClient.value?.pause()
+        else clear()
+    }
+
+    fun enterForeground() {
+        if (documentPicker == null) mutableClient.value?.resume()
     }
 
     fun retainPairing(pairing: Pairing?) {

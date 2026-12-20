@@ -29,10 +29,12 @@ internal class SftpFilesClient(
     private val transport: SshTransport,
     private val access: () -> Boolean,
     private val storage: () -> StorageUiState,
+    override val phoneTransfers: PhoneTransferQueue? = null,
+    private val receipts: ServerFileReceipts? = null,
 ) : FilesDataSource, Closeable {
     override val supportsContent = true
     private val transfers = MutableStateFlow<List<LiveFileJob>>(emptyList())
-    override val localTransfers = transfers.asStateFlow()
+    override val localTransfers = phoneTransfers?.jobs ?: transfers.asStateFlow()
     override fun recordTransfer(transfer: LiveFileJob) {
         if (!closed) transfers.update { current -> (listOf(transfer) + current.filterNot { it.id == transfer.id }).take(20) }
     }
@@ -83,7 +85,7 @@ internal class SftpFilesClient(
         val recorded = storage().mountedLocations()
         knownMountPaths += recorded.map(LiveLocation::mountPath)
         val volumes = if (!supportsManagement) recorded else serverMounts
-            .filter { !it.protected && it.path != "/" && it.path != home && !(home?.let { path -> SftpPathPolicy.beneath(path, it.path) } ?: false) }
+            .filter { isStorageShortcut(it, home) }
             .map { mount ->
                 val item = recorded.firstOrNull { it.mountPath == mount.path }
                 (item ?: LiveLocation(
@@ -422,11 +424,57 @@ internal class SftpFilesClient(
         if (inspect(channel, path).groupGid != gid) throw LiveFilesFailure("file_changed", "Linux did not retain the requested group.")
     }
 
-    override suspend fun delete(target: FileTarget) = remote { channel ->
+    override suspend fun transferEndpoint(target: FileTarget, expected: LiveEntry?): TransferEndpoint = remote { channel ->
         val path = absolute(target)
-        val access = inspect(channel, path)
-        channel.files("delete", guarded(path, access))
-        invalidateListings()
+        val details = inspect(channel, path)
+        if (expected == null && !details.canWrite) throw LiveFilesFailure("permission_denied", "Linux denied creation in the selected directory.")
+        if (expected != null) {
+            val actual = channel.lstat(path)
+            if (actual.modifiedSeconds?.times(1000) != expected.modifiedMs ||
+                actual.size?.let { !expected.sizeKnown || it != expected.sizeBytes } == true ||
+                (actual.kind == SftpKind.Directory) != expected.directory) changedFile()
+        }
+        TransferEndpoint(path, mountFor(path).id, details.identity)
+    }
+
+    override suspend fun delete(target: FileTarget) {
+        enqueueDelete(target)
+    }
+
+    override suspend fun enqueueDelete(target: FileTarget, expected: LiveEntry?): LivePasteResult = remote { channel ->
+        val path = absolute(target)
+        if (expected != null) {
+            val actual = channel.lstat(path)
+            if (actual.modifiedSeconds?.times(1000) != expected.modifiedMs ||
+                actual.size?.let { expected.sizeKnown && it != expected.sizeBytes } == true) changedFile()
+        }
+        val details = inspect(channel, path)
+        if (!details.canDelete) throw LiveFilesFailure("permission_denied", details.message ?: "Linux denied deletion of this item.")
+        submit(channel, "delete", path, args = guarded(path, details))
+    }
+
+    override suspend fun enqueueSize(target: FileTarget): LivePasteResult = remote { channel ->
+        val path = absolute(target)
+        submit(channel, "size", path, args = guarded(path, inspect(channel, path)))
+    }
+
+    override suspend fun enqueueRecursiveGroup(target: FileTarget, gid: Long): LivePasteResult = remote { channel ->
+        val path = absolute(target)
+        val details = inspect(channel, path)
+        if (!details.canChmod || gid !in details.groups) {
+            throw LiveFilesFailure("permission_denied", "Select a group belonging to the SSH account.")
+        }
+        submit(channel, "chown", path, args = guarded(path, details).put("recursive", true).put("ownerGid", gid))
+    }
+
+    override suspend fun enqueueRecursiveMode(target: FileTarget, mode: Int, fileMode: Int): LivePasteResult = remote { channel ->
+        require(mode in 0..511 && fileMode in 0..511)
+        val path = absolute(target)
+        val details = inspect(channel, path)
+        if (!details.canChmod) throw LiveFilesFailure("permission_denied", "Linux denied permission changes for this folder.")
+        submit(channel, "chmod", path, args = guarded(path, details).put("recursive", true)
+            .put("mode", mode.toString(8).padStart(4, '0'))
+            .put("fileMode", fileMode.toString(8).padStart(4, '0')))
     }
 
     override suspend fun paste(source: FileTarget, targetDir: FileTarget, move: Boolean, conflict: FileConflict): LivePasteResult =
@@ -436,15 +484,62 @@ internal class SftpFilesClient(
             val sourceAccess = inspect(channel, path)
             val args = guarded(path, sourceAccess).put("destination", destination)
                 .put("destinationMountId", mountFor(destination).id).put("conflict", conflict.value)
-            if (channel.files("jobs").optBoolean("available")) args.put("jobId", UUID.randomUUID().toString())
-            val reply = channel.files(if (move) "move" else "copy", args)
-            invalidateListings()
-            LivePasteResult(reply.optJSONObject("job")?.optString("jobId")?.takeIf(String::isNotBlank), reply.optBoolean("skipped"))
+            submit(channel, if (move) "move" else "copy", path, destination, args)
         }
 
-    override suspend fun jobs(): List<LiveFileJob> = remote { channel ->
-        if (supportsManagement) channel.files("jobs").sshJobs() else emptyList()
+    private fun submit(channel: SftpConnection, op: String, path: String, destination: String? = null, args: JSONObject): LivePasteResult {
+        val supportsJobs = channel.files("jobs").optBoolean("available")
+        if (!supportsJobs || receipts == null) {
+            throw LiveFilesFailure("helper_required", "Enable persistent Files jobs for this SSH account before starting this operation.")
+        }
+        val id = receipts.create(op, path, destination, args.optString("conflict").ifBlank { null })
+        val reply = try {
+            channel.files(op, args.put("jobId", id))
+        } catch (failure: LiveFilesFailure) {
+            if (failure.code in setOf("invalid_response", "disconnected")) {
+                throw LiveFilesFailure("unconfirmed", "Connection lost before the server confirmed acceptance. Check Transfers.")
+            }
+            receipts.forget(id)
+            throw failure
+        } catch (_: SftpFailure) {
+            throw LiveFilesFailure("unconfirmed", "Connection lost before the server confirmed acceptance. Check Transfers.")
+        }
+        val result = reply.optJSONObject("job")?.sshJob()
+        if (result == null || result.id != id || result.operation != op || result.source != path) {
+            throw LiveFilesFailure("unconfirmed", "The server did not confirm job acceptance. Open Transfers to check the receipt.")
+        }
+        receipts.forget(id)
+        if (result.state == "failed") throw LiveFilesFailure("job_failed", result.message ?: "The server could not start this job.")
+        if (result.state == "skipped") return LivePasteResult(skipped = true)
+        if (op != "size") invalidateListings()
+        return LivePasteResult(id)
     }
+
+    override suspend fun jobs(): List<LiveFileJob> = remote { channel ->
+        if (!supportsManagement) return@remote emptyList()
+        val jobs = channel.files("jobs").sshJobs().associateByTo(linkedMapOf(), LiveFileJob::id)
+        receipts?.pending()?.take(48)?.forEach { pending ->
+            val recent = jobs[pending.id]
+            if (recent != null) {
+                receipts.forget(pending.id)
+            } else if (pending.state == "unconfirmed") {
+                val resolved = try {
+                    channel.files("job", JSONObject().put("jobId", pending.id)).optJSONObject("job")?.sshJob()
+                } catch (failure: LiveFilesFailure) {
+                    if (failure.code != "not_found") throw failure
+                    receipts.interrupted(pending.id)
+                    null
+                }
+                if (resolved != null) {
+                    jobs[resolved.id] = resolved
+                    receipts.forget(resolved.id)
+                }
+            }
+        }
+        jobs.values.toList() + receipts?.pending().orEmpty().filterNot { it.id in jobs }
+    }
+
+    fun phoneTransferChanged() = invalidateListings()
 
     override suspend fun upload(parent: FileTarget, name: String, input: InputStream, size: Long, progress: (Long, Long) -> Unit) {
         val caller = currentCoroutineContext()
@@ -660,6 +755,7 @@ internal class SftpFilesClient(
         }
         synchronized(directories) { directories.clear() }
         transfers.value = emptyList()
+        phoneTransfers?.close()
     }
 
     private companion object {
@@ -726,4 +822,14 @@ internal fun StorageUiState.mountedLocations(): List<LiveLocation> {
                 }
         }
     }.distinctBy { it.mountPath }.sortedBy { it.name.lowercase(Locale.ROOT) }
+}
+
+
+private fun isStorageShortcut(mount: SshMount, home: String?): Boolean {
+    if (mount.protected || mount.path == "/" || mount.path == "/tmp") return false
+    if (home != null && SftpPathPolicy.beneath(home, mount.path)) return false
+    if (mount.filesystem in setOf("overlay", "tmpfs", "ramfs", "proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "autofs")) return false
+    val runtime = listOf("/proc", "/sys", "/dev", "/run", "/var/lib/containers", "/var/lib/docker")
+    return runtime.none { SftpPathPolicy.beneath(mount.path, it) } ||
+        SftpPathPolicy.beneath(mount.path, "/run/media")
 }

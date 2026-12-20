@@ -7,11 +7,12 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -22,7 +23,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraBottomSheet
@@ -37,9 +40,11 @@ import io.nexora.mock.files.live.FilesDataSource
 import io.nexora.mock.files.live.LiveFilesFailure
 import io.nexora.mock.files.live.LiveLocation
 import io.nexora.mock.files.live.RemoteEntryKind
+import io.nexora.mock.files.live.SftpPathPolicy
 import io.nexora.mock.files.live.validLiveFileName
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @Composable
@@ -55,9 +60,8 @@ internal fun LiveNameDialog(
 ) {
     var name by rememberSaveable(originalName) { mutableStateOf(originalName.orEmpty()) }
     val focus = remember { FocusRequester() }
-    val keyboard = LocalSoftwareKeyboardController.current
     val valid = validLiveFileName(name)
-    val changed = name != originalName
+    val canSubmit = valid && name != originalName && !busy && writable
     val message = error ?: when {
         busy -> "Saving…"
         !writable -> "This folder is currently unavailable for changes."
@@ -69,10 +73,14 @@ internal fun LiveNameDialog(
         title = { Text(if (originalName != null) "Rename" else if (createFile) "New file" else "New folder") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                val keyboard = LocalSoftwareKeyboardController.current
+                val windowInfo = LocalWindowInfo.current
                 LaunchedEffect(writable) {
                     if (writable) {
+                        snapshotFlow { windowInfo.isWindowFocused }.first { it }
                         withFrameNanos { }
                         focus.requestFocus()
+                        withFrameNanos { }
                         keyboard?.show()
                     }
                 }
@@ -84,7 +92,9 @@ internal fun LiveNameDialog(
                     enabled = !busy && writable,
                     singleLine = true,
                     isError = error != null || (name.isNotEmpty() && !valid),
-                    supportingText = message?.let { { Text(it) } }
+                    supportingText = message?.let { { Text(it) } },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (canSubmit) submit(name) }),
                 )
             }
         },
@@ -92,7 +102,7 @@ internal fun LiveNameDialog(
         confirmButton = {
             PrimaryButton(
                 onClick = { submit(name) },
-                enabled = valid && changed && !busy && writable
+                enabled = canSubmit
             ) { Text(if (originalName == null) "Create" else "Rename") }
         }
     )
@@ -109,7 +119,6 @@ internal fun LiveInfoDialog(
     onFailure: (LiveFilesFailure) -> Unit,
     onLoaded: (LiveEntry) -> Unit,
     permissions: Boolean = false,
-    measureOnOpen: Boolean = false,
     onChanged: () -> Unit = {},
     copyToClipboard: (String) -> Unit = {},
     openTerminal: () -> Unit = {},
@@ -123,16 +132,24 @@ internal fun LiveInfoDialog(
     var issue by remember(client, target, readable) { mutableStateOf<LiveFilesFailure?>(null) }
     var accessIssue by remember(client, target, readable) { mutableStateOf<String?>(null) }
     var recorded by remember(target) { mutableStateOf(false) }
-    var measure by remember(target) { mutableStateOf(measureOnOpen) }
+    var measure by remember(target) { mutableStateOf(false) }
     var measured by remember(target, readable) { mutableStateOf<String?>(null) }
     var tab by rememberSaveable(target.locationId, target.path) { mutableIntStateOf(if (permissions) 1 else 0) }
     var mode by remember(target) { mutableStateOf("") }
     var backupMode by remember(target) { mutableStateOf("") }
     var applying by remember(target) { mutableStateOf(false) }
     var configure by remember(target) { mutableStateOf(false) }
+    var recursiveMode by remember(target) { mutableStateOf(false) }
+    var recursiveGroup by remember(target) { mutableStateOf(false) }
+    var queued by remember(target) { mutableStateOf<String?>(null) }
     var groupChange by remember(target) { mutableStateOf(false) }
     var group by remember(target) { mutableStateOf<Long?>(null) }
     val absolute = location?.absolutePath(target)
+    val storageSetup = info?.takeIf {
+        target.path.isEmpty() && location?.let { !it.system && !it.isHome && it.mountPath != "/" } == true &&
+            it.mountPath == absolute && it.filesystem in setOf("btrfs", "ext2", "ext3", "ext4", "f2fs", "xfs") &&
+            !it.canWrite && it.readOnly == false && it.username != null && it.uid != null && it.gid != null && it.mountId != null
+    }
 
     LaunchedEffect(client, target, readable) {
         if (!readable) return@LaunchedEffect
@@ -168,6 +185,26 @@ internal fun LiveInfoDialog(
     LaunchedEffect(client, target, readable, measure) {
         if (!readable || !measure) return@LaunchedEffect
         try {
+            if (client.supportsManagement && target.path.isNotEmpty()) {
+                val jobId = try {
+                    client.enqueueSize(target).jobId
+                } catch (failure: LiveFilesFailure) {
+                    if (failure.code !in setOf("helper_required", "unsupported", "protected", "invalid_path")) throw failure
+                    null
+                }
+                if (jobId != null) {
+                    measured = "Calculating on server · See Transfers"
+                    while (true) {
+                        kotlinx.coroutines.delay(1500)
+                        val job = client.jobs().firstOrNull { it.id == jobId } ?: break
+                        if (job.state in setOf("queued", "running")) continue
+                        measured = if (job.state == "succeeded" && job.total != null) formatBytes(job.total)
+                            else job.message ?: "Size unavailable"
+                        break
+                    }
+                    return@LaunchedEffect
+                }
+            }
             val result = client.scan(target, query = null, hidden = true)
             measured = if (result.partial) "At least ${formatBytes(result.bytes)} · Partial result" else formatBytes(result.bytes)
         } catch (failure: LiveFilesFailure) {
@@ -249,7 +286,10 @@ internal fun LiveInfoDialog(
                     access?.acl?.takeIf { it.isNotBlank() }?.let { Property("ACL", it, monospace = true) }
                     access?.message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                     if (accessIssue != null) Text(accessIssue.orEmpty(), color = MaterialTheme.colorScheme.error)
-                    if (number != null) {
+                    if (!canEdit && !applying && mode.isNotEmpty()) {
+                        Property("Mode", listOfNotNull(mode, symbolicLinuxMode(mode)).joinToString(" · "), monospace = true)
+                    }
+                    if ((canEdit || applying) && number != null) {
                         listOf("Owner", "Group", "Others").forEachIndexed { index, name ->
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
@@ -267,34 +307,40 @@ internal fun LiveInfoDialog(
                             }
                         }
                     }
-                    OutlinedTextField(mode, { if (it.length <= 4) mode = it }, enabled = canEdit,
-                        singleLine = true, label = { Text("Octal mode") },
-                        isError = number == null && mode.isNotEmpty(),
-                        supportingText = { Text(symbolicLinuxMode(mode) ?: "Use three or four digits from 0 to 7.") },
-                        modifier = Modifier.fillMaxWidth())
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        MotionTextButton(enabled = canEdit && mode != backupMode, onClick = { mode = backupMode }) { Text("Reset") }
-                        PrimaryButton(enabled = canEdit && number != null && mode != backupMode,
-                            onClick = {
-                                val requested = requireNotNull(number)
-                                val original = validMode(backupMode) ?: 0
-                                val preserveSpecial = if (mode.length == 3) requested or (original and 0xE00) else requested
-                                apply { client.chmod(target, preserveSpecial) }
-                            }) { Text(if (applying) "Applying…" else "Apply changes") }
+                    if (canEdit || applying) {
+                        OutlinedTextField(mode, { if (it.length <= 4) mode = it }, enabled = canEdit,
+                            singleLine = true, label = { Text("Octal mode") },
+                            isError = number == null && mode.isNotEmpty(),
+                            supportingText = { Text(symbolicLinuxMode(mode) ?: "Use three or four digits from 0 to 7.") },
+                            modifier = Modifier.fillMaxWidth())
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            MotionTextButton(enabled = canEdit && mode != backupMode, onClick = { mode = backupMode }) { Text("Reset") }
+                            PrimaryButton(enabled = canEdit && number != null && mode != backupMode,
+                                onClick = {
+                                    val requested = requireNotNull(number)
+                                    val original = validMode(backupMode) ?: 0
+                                    val preserveSpecial = if (mode.length == 3) requested or (original and 0xE00) else requested
+                                    apply { client.chmod(target, preserveSpecial) }
+                                }) { Text(if (applying) "Applying…" else "Apply changes") }
+                        }
                     }
                     if (access?.canChmod == true && client.supportsManagement) {
-                        MotionTextButton(enabled = !applying, onClick = { groupChange = true }) { Text("Change group") }
+                        MotionTextButton(enabled = !applying, onClick = { recursiveGroup = false; groupChange = true }) { Text("Change group") }
+                        if (entry.directory && target.path.isNotEmpty()) {
+                            MotionTextButton(enabled = canEdit && number != null, onClick = { recursiveMode = true }) {
+                                Text("Set permissions for folder and contents")
+                            }
+                        }
+                        queued?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                     }
-                    if (access?.protected == true || access?.canChmod == false) {
+                    if (storageSetup != null) {
+                        MotionTextButton(onClick = { configure = true }) { Text("Configure access") }
+                    } else if (access?.protected == true || access?.canChmod == false) {
                         MotionTextButton(onClick = { absolute?.let(copyToClipboard); dismiss(); openTerminal() }) {
                             Text("Open in Terminal")
                         }
                         Text("Authenticate with sudo in Terminal for administrator changes.",
                             style = MaterialTheme.typography.bodySmall)
-                    }
-                    if (target.path.isEmpty() && location.mountPath != "/" && !location.isHome &&
-                        access != null && !access.canWrite && access.readOnly == false && access.username != null && access.gid != null) {
-                        MotionTextButton(onClick = { configure = true }) { Text("Configure storage access") }
                     }
                 }
             }
@@ -302,19 +348,50 @@ internal fun LiveInfoDialog(
         }
     }
 
-    if (configure && absolute != null && info?.uid != null && info?.gid != null && info?.mountId != null) {
-        LiveStorageAccessDialog(absolute, requireNotNull(info?.uid), requireNotNull(info?.gid), requireNotNull(info?.mountId),
+    if (configure && absolute != null && storageSetup != null) {
+        LiveStorageAccessDialog(absolute, requireNotNull(storageSetup.username), requireNotNull(storageSetup.uid),
+            requireNotNull(storageSetup.gid), requireNotNull(storageSetup.mountId),
             dismiss = { configure = false }, copy = { command ->
                 copyToClipboard(command)
                 dismiss()
                 openTerminal()
             })
     }
+    if (recursiveMode) {
+        val folderMode = (validMode(mode) ?: 0) and 511
+        var files by remember(target) { mutableStateOf((folderMode and 438).toString(8).padStart(3, '0')) }
+        val fileMode = validMode(files)?.takeIf { it <= 511 }
+        NexoraDialog(onDismissRequest = { recursiveMode = false },
+            title = { Text("Change folder and contents?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Apply mode ${folderMode.toString(8).padStart(3, '0')} to ${target.path} and its subfolders. Existing special bits are preserved.")
+                    OutlinedTextField(files, { if (it.length <= 3) files = it }, singleLine = true,
+                        label = { Text("File mode (octal)") }, isError = fileMode == null)
+                    Text("This may remove access. Changes already applied cannot be undone automatically.")
+                }
+            },
+            dismissButton = { MotionTextButton(onClick = { recursiveMode = false }) { Text("Cancel") } },
+            confirmButton = { PrimaryButton(enabled = fileMode != null && !applying, onClick = {
+                recursiveMode = false
+                apply {
+                    client.enqueueRecursiveMode(target, folderMode, requireNotNull(fileMode))
+                    queued = "Permission change submitted. Check Transfers for the result."
+                }
+            }) { Text("Apply to contents") } })
+    }
     if (groupChange) {
         val eligible = info?.let { (it.groups + listOfNotNull(it.gid)).distinct().sorted() }.orEmpty()
         NexoraDialog(onDismissRequest = { if (!applying) groupChange = false }, title = { Text("Change group") },
             text = {
                 Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
+                    if (details?.directory == true && target.path.isNotEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(recursiveGroup, { recursiveGroup = it }, enabled = !applying)
+                            Text("Include all files and subfolders")
+                        }
+                        if (recursiveGroup) Text("This can change access throughout the folder. Completed changes cannot be rolled back automatically.")
+                    }
                     if (eligible.isEmpty()) Text("Linux did not report any groups for this account.")
                     eligible.forEach { id ->
                         val name = when (id) {
@@ -330,30 +407,39 @@ internal fun LiveInfoDialog(
                 }
             },
             dismissButton = { MotionTextButton(enabled = !applying, onClick = { groupChange = false }) { Text("Cancel") } },
-            confirmButton = { PrimaryButton(enabled = !applying && group != null && group != info?.groupGid,
-                onClick = { val selected = requireNotNull(group); apply { client.changeGroup(target, selected) } }) { Text("Apply") } })
+            confirmButton = { PrimaryButton(enabled = !applying && group != null && (recursiveGroup || group != info?.groupGid),
+                onClick = {
+                    val selected = requireNotNull(group)
+                    apply {
+                        if (recursiveGroup) {
+                            client.enqueueRecursiveGroup(target, selected)
+                            queued = "Group change submitted. Check Transfers for the result."
+                        } else client.changeGroup(target, selected)
+                    }
+                }) { Text(if (recursiveGroup) "Apply to contents" else "Apply") } })
     }
 }
 
 @Composable
-private fun LiveStorageAccessDialog(path: String, uid: Long, gid: Long, mountId: Long, dismiss: () -> Unit, copy: (String) -> Unit) {
-    var folder by rememberSaveable { mutableStateOf("") }
+private fun LiveStorageAccessDialog(path: String, username: String, uid: Long, gid: Long, mountId: Long,
+                                    dismiss: () -> Unit, copy: (String) -> Unit) {
+    var folder by rememberSaveable { mutableStateOf("Files") }
     var reviewed by rememberSaveable { mutableStateOf(false) }
-    val valid = validLiveFileName(folder) && !folder.startsWith(".")
     val target = path.trimEnd('/') + "/" + folder
+    val valid = validLiveFileName(folder) && !folder.startsWith(".") && SftpPathPolicy.allowed(target)
     fun quote(value: String) = "'" + value.replace("'", "'\"'\"'") + "'"
-    val guard = "findmnt -n -o ID --target ${quote(path)} | grep -Fx -- '$mountId'"
-    val create = "sudo mkdir -m 0750 -- ${quote(target)} && sudo chown -h -- $uid:$gid ${quote(target)}"
-    val command = "$guard && $create"
-    NexoraDialog(onDismissRequest = dismiss, title = { Text("Configure storage access") }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Create a new dedicated directory. The command stops if the folder already exists.")
-            OutlinedTextField(folder, { folder = it; reviewed = false }, label = { Text("New folder name") }, singleLine = true)
+    val command = "sudo -- /usr/local/bin/nexora-files-storage-access -- ${quote(path)} " +
+        "$mountId ${quote(username)} $uid $gid ${quote(folder)}"
+    NexoraDialog(onDismissRequest = dismiss, title = { Text("Configure access") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Create a private folder on this volume for the paired SSH account.")
+            OutlinedTextField(folder, { folder = it; reviewed = false }, label = { Text("New folder name") }, singleLine = true,
+                isError = folder.isNotEmpty() && !valid, modifier = Modifier.fillMaxWidth())
             if (valid) {
                 Property("Target", target, monospace = true)
-                Property("Ownership", "$uid:$gid")
-                Property("Mode", "0750")
-                Text("The command checks the current mount ID first. Review and paste it into Terminal, then authenticate with sudo.")
+                Property("Account", "$username ($uid:$gid)")
+                Property("Mode", "0700")
+                Text("Paste the copied command into Terminal, authenticate with sudo, then refresh Files.")
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(reviewed, { reviewed = it })
                     Text("I reviewed the target and permissions")

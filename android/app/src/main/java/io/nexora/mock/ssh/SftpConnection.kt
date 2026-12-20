@@ -7,11 +7,13 @@ import com.jcraft.jsch.SftpATTRS
 import com.jcraft.jsch.SftpException
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 internal enum class SftpKind { Directory, File, Link, Other }
 internal data class SftpAttributes(
@@ -43,9 +45,29 @@ internal class SftpConnection(
     fun lstat(path: String): SftpAttributes = request { attributes(channel.lstat(sftpGlobLiteral(path))) }
     fun linkTarget(path: String): String = request { channel.readlink(sftpGlobLiteral(path)) }
 
-    fun read(path: String, consume: (InputStream) -> Unit) {
-        request(timeoutSeconds = 120) {
-            channel.get(sftpGlobLiteral(path)).use(consume)
+    fun read(path: String, offset: Long = 0L, consume: (InputStream) -> Unit) {
+        if (offset < 0) throw SftpFailure(SftpFailure.Kind.INVALID_PATH)
+        val activity = AtomicLong(System.nanoTime())
+        val stalled = timer.scheduleWithFixedDelay({
+            if (System.nanoTime() - activity.get() > TimeUnit.SECONDS.toNanos(120)) attempt.close()
+        }, 10, 10, TimeUnit.SECONDS)
+        try {
+            request(timeoutSeconds = 0) {
+                channel.get(sftpGlobLiteral(path), null, offset).use { input ->
+                    consume(object : FilterInputStream(input) {
+                        override fun read(): Int {
+                            activity.set(System.nanoTime())
+                            return input.read()
+                        }
+                        override fun read(buffer: ByteArray, start: Int, count: Int): Int {
+                            activity.set(System.nanoTime())
+                            return input.read(buffer, start, count)
+                        }
+                    })
+                }
+            }
+        } finally {
+            stalled.cancel(false)
         }
     }
 
@@ -143,7 +165,7 @@ internal class SftpConnection(
 
     private inline fun <T> request(timeoutSeconds: Long = 15, block: () -> T): T {
         if (!isConnected) throw SftpFailure(SftpFailure.Kind.CONNECTION)
-        val deadline = timer.schedule({ attempt.close() }, timeoutSeconds, TimeUnit.SECONDS)
+        val deadline = timeoutSeconds.takeIf { it > 0 }?.let { timer.schedule({ attempt.close() }, it, TimeUnit.SECONDS) }
         try {
             return block()
         } catch (failure: SftpException) {
@@ -161,7 +183,7 @@ internal class SftpConnection(
             if (failure !is SftpFailure && !isConnected) throw SftpFailure(SftpFailure.Kind.CONNECTION)
             throw failure
         } finally {
-            deadline.cancel(false)
+            deadline?.cancel(false)
         }
     }
 

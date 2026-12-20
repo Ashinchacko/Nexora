@@ -16,7 +16,8 @@ internal fun SftpConnection.files(
 ): JSONObject {
     val response = try {
         val timeout = when (op) {
-            "copy", "move", "delete", "write" -> 600L
+            "copy", "move", "delete", "write", "download_info", "upload_begin", "upload_status", "upload_finish" -> 600L
+            "upload_chunk" -> 120L
             else -> 25L
         }
         JSONObject(filesRequest(fields.put("op", op).toString().toByteArray(Charsets.UTF_8), timeout, body))
@@ -87,18 +88,24 @@ internal fun JSONObject.sshAccess(): LiveFileAccess = LiveFileAccess(
     }.orEmpty(),
 )
 
+internal fun JSONObject.sshJob(): LiveFileJob? {
+    return LiveFileJob(
+        id = text("jobId") ?: return null,
+        state = text("status").orEmpty(),
+        operation = text("op").orEmpty(),
+        message = text("message"),
+        bytes = number("bytes") ?: 0,
+        total = number("total"),
+        name = (text("destination") ?: text("path"))?.substringAfterLast('/'),
+        source = text("path"),
+        destination = text("destination"),
+        updatedAt = (number("updatedAt") ?: number("updated") ?: number("created"))?.let {
+            if (it < 1_000_000_000_000L) it * 1000 else it
+        },
+    )
+}
+
 internal fun JSONObject.sshJobs(): List<LiveFileJob> {
     val entries = optJSONArray("jobs") ?: return emptyList()
-    return (0 until minOf(entries.length(), 128)).mapNotNull { index ->
-        val row = entries.optJSONObject(index) ?: return@mapNotNull null
-        LiveFileJob(
-            id = row.text("jobId") ?: return@mapNotNull null,
-            state = row.text("status").orEmpty(),
-            operation = row.text("op").orEmpty(),
-            message = row.text("message"),
-            bytes = row.number("bytes") ?: 0,
-            total = row.number("total"),
-            name = row.text("destination")?.substringAfterLast('/'),
-        )
-    }
+    return (0 until minOf(entries.length(), 128)).mapNotNull { entries.optJSONObject(it)?.sshJob() }
 }

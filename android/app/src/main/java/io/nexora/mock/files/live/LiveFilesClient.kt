@@ -102,6 +102,7 @@ internal data class LivePasteResult(val jobId: String? = null, val skipped: Bool
 internal data class LiveFileJob(
     val id: String, val state: String, val operation: String, val message: String?,
     val bytes: Long, val total: Long? = null, val name: String? = null,
+    val source: String? = null, val destination: String? = null, val updatedAt: Long? = null,
 )
 
 private fun managementUnavailable(): Nothing =
@@ -110,7 +111,13 @@ private fun managementUnavailable(): Nothing =
 private val noLocalTransfers = MutableStateFlow<List<LiveFileJob>>(emptyList())
 
 internal interface FilesDataSource {
-    val localTransfers: StateFlow<List<LiveFileJob>> get() = noLocalTransfers
+    val phoneTransfers: PhoneTransferQueue? get() = null
+    val localTransfers: StateFlow<List<LiveFileJob>> get() = phoneTransfers?.jobs ?: noLocalTransfers
+    suspend fun transferEndpoint(target: FileTarget, expected: LiveEntry? = null): TransferEndpoint = managementUnavailable()
+    suspend fun enqueueDelete(target: FileTarget, expected: LiveEntry? = null): LivePasteResult = managementUnavailable()
+    suspend fun enqueueSize(target: FileTarget): LivePasteResult = managementUnavailable()
+    suspend fun enqueueRecursiveMode(target: FileTarget, mode: Int, fileMode: Int): LivePasteResult = managementUnavailable()
+    suspend fun enqueueRecursiveGroup(target: FileTarget, gid: Long): LivePasteResult = managementUnavailable()
     fun recordTransfer(transfer: LiveFileJob) = Unit
     suspend fun locations(): LiveCatalog
     suspend fun list(target: FileTarget, order: FileOrder, descending: Boolean, hidden: Boolean, cursor: String? = null): LivePage

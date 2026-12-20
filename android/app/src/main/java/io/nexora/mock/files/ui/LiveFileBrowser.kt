@@ -341,7 +341,6 @@ internal fun LiveDirectory(
                                 add(LiveFileAction.Duplicate)
                                 if (entry.kind == RemoteEntryKind.File && supportedTextPreview(entry.name)) add(LiveFileAction.Edit)
                             }
-                            if (entry.kind == RemoteEntryKind.Directory) add(LiveFileAction.Size)
                         }
                         if (writableOperations) add(LiveFileAction.Permissions)
                         if (writable && entry.kind in setOf(RemoteEntryKind.File, RemoteEntryKind.Directory, RemoteEntryKind.Link))
@@ -383,7 +382,6 @@ internal enum class LiveFileAction(val label: String, val mark: Mark) {
     Cut("Cut", Mark.Transfer),
     Duplicate("Duplicate", Mark.Plus),
     Edit("Edit text", Mark.Script),
-    Size("Calculate size", Mark.Folder),
     Permissions("Manage permissions", Mark.Config),
     Delete("Delete permanently", Mark.Close),
 }

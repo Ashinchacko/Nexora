@@ -100,7 +100,27 @@ class MainActivity : ComponentActivity() {
             auth.state.collect {
                 model.metrics.retainOnly(auth.cachedSessionId())
                 terminal.retainOnly((it as? AuthState.SignedIn)?.session?.id?.takeIf { auth.hasCurrentAccess() })
-                if (it !is AuthState.SignedIn) sftp.clear()
+                when (it) {
+                    is AuthState.SignedIn -> if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) sftp.enterForeground()
+                    is AuthState.ConnectionLost, is AuthState.Restoring -> sftp.temporarilyOffline(auth.cachedSessionId())
+                    else -> sftp.clear()
+                }
+            }
+        }
+        // Keep refreshing the same administrator session only while an approved phone transfer needs it.
+        lifecycleScope.launch {
+            var retry = 3_000L
+            while (isActive) {
+                delay(retry)
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && sftp.hasActiveTransfers) {
+                    when (auth.state.value) {
+                        is AuthState.SignedIn, is AuthState.ConnectionLost -> {
+                            val state = auth.refresh()
+                            retry = if (state is AuthState.ConnectionLost) (retry * 2).coerceAtMost(30_000L) else 9_000L
+                        }
+                        else -> retry = 3_000L
+                    }
+                } else retry = 3_000L
             }
         }
         lifecycleScope.launch { auth.connection.collect { sftp.retainPairing(it?.pairing) } }
@@ -112,6 +132,7 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                sftp.enterForeground()
                 launch {
                     val restored = if (auth.hasCurrentAccess()) auth.state.value else {
                         auth.beginChecking()

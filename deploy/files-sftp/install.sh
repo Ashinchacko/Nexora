@@ -20,6 +20,8 @@ done
 
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 [[ -f $source_dir/nexora-files && ! -L $source_dir/nexora-files ]] || fail 'Missing helper source.'
+access_source=$source_dir/../storage/storage_access.py
+[[ -f $access_source && ! -L $access_source ]] || fail 'Use a complete Nexora checkout including deploy/storage/storage_access.py.'
 printf 'Install the unprivileged Nexora Files helper in /usr/local/bin? [y/N] '
 read -r answer || exit 1
 [[ $answer == [yY] || $answer == [yY][eE][sS] ]] || fail 'No changes were made.'
@@ -32,12 +34,16 @@ for directory in /usr/local /usr/local/bin; do
     permissions=$(stat -c %a "$directory")
     (( (8#$permissions & 0022) == 0 )) || fail "$directory must not be group or world writable."
 done
-stage=$(mktemp /usr/local/bin/.nexora-files-XXXXXXXX)
-trap 'unlink "$stage" 2>/dev/null || true' EXIT
-install -o root -g root -m 0755 "$source_dir/nexora-files" "$stage"
-mv -fT -- "$stage" /usr/local/bin/nexora-files
-trap - EXIT
-printf 'Installed /usr/local/bin/nexora-files. Linux permissions and existing SSH access are unchanged.\n'
+install_command() (
+    local source=$1 name=$2 stage
+    stage=$(mktemp /usr/local/bin/.nexora-files-XXXXXXXX)
+    trap 'unlink "$stage" 2>/dev/null || true' EXIT
+    install -o root -g root -m 0755 "$source" "$stage"
+    mv -fT -- "$stage" "/usr/local/bin/$name"
+)
+install_command "$source_dir/nexora-files" nexora-files
+install_command "$access_source" nexora-files-storage-access
+printf 'Installed nexora-files and nexora-files-storage-access in /usr/local/bin. Storage and SSH access are unchanged.\n'
 if [[ $(loginctl show-user "$account" -p Linger --value 2>/dev/null || true) != yes ]]; then
     printf 'Keep the systemd user manager for %s running after logout for background transfers? [y/N] ' "$account"
     read -r answer || exit 0
@@ -45,6 +51,6 @@ if [[ $(loginctl show-user "$account" -p Linger --value 2>/dev/null || true) != 
         loginctl enable-linger "$account"
         [[ $(loginctl show-user "$account" -p Linger --value) == yes ]] || fail 'Linger could not be verified.'
     else
-        printf 'Transfers will run in the foreground.\n'
+        printf 'Persistent background jobs require lingering. You can rerun this installer later.\n'
     fi
 fi

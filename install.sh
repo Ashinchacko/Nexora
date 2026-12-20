@@ -893,7 +893,8 @@ deploy_backend() {
 }
 
 configure_storage() {
-    local source_dir tool
+    local source_dir tool account
+    local -a access_options=()
     heading 'Optional Btrfs storage'
     if ! confirm 'Inspect or configure a Btrfs storage pool at /Storage/main?'; then
         printf 'Storage skipped. Existing drives and mounts are unchanged.\n'
@@ -907,7 +908,11 @@ configure_storage() {
     for tool in python3 mkfs.btrfs btrfs lsblk findmnt blkid mount umount wipefs swapon udevadm systemctl; do
         command -v "$tool" >/dev/null || { error "Storage requires $tool."; return 1; }
     done
-    as_root /usr/bin/python3 -I -B "$source_dir/deploy/storage/stage.py" <&3 || return 1
+    if [[ -n $pairing_ssh ]]; then
+        account=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
+        access_options+=("$account")
+    fi
+    as_root /usr/bin/python3 -I -B "$source_dir/deploy/storage/stage.py" "${access_options[@]}" <&3 || return 1
 }
 
 configure_ssh_terminal() {
@@ -1020,8 +1025,8 @@ main() {
         return 1
     fi
     show_summary
-    configure_storage || return 1
     configure_ssh_terminal || return 1
+    configure_storage || return 1
     configure_system_updates || return 1
     setup_tls defer-qr || return 1
     deploy_backend || return 1
