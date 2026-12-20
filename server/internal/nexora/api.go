@@ -56,6 +56,8 @@ func (a *api) routes() http.Handler {
 	})
 	mux.HandleFunc("POST /api/v1/auth/login", a.login)
 	a.powerRoutes(mux)
+	a.serviceRoutes(mux)
+	a.processRoutes(mux)
 	serveFiles := a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
 		if a.files == nil {
 			apiError(w, http.StatusServiceUnavailable, "location_unavailable")
@@ -163,7 +165,7 @@ func (a *api) routes() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		handler, pattern := mux.Handler(r)
+		_, pattern := mux.Handler(r)
 		if pattern == "" {
 			for _, method := range []string{"GET", "POST"} {
 				probe := r.Clone(r.Context())
@@ -177,7 +179,8 @@ func (a *api) routes() http.Handler {
 			apiError(w, http.StatusNotFound, "not_found")
 			return
 		}
-		handler.ServeHTTP(w, r)
+		// Serve through the mux so parameterized routes receive their PathValues.
+		mux.ServeHTTP(w, r)
 	})
 }
 

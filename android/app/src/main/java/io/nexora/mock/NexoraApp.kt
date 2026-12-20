@@ -46,7 +46,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import io.nexora.mock.demo.ServiceStatus
 import io.nexora.mock.auth.PairedConnection
 import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.auth.AuthState
@@ -75,7 +74,7 @@ import io.nexora.mock.notifications.ui.NotificationSettingsScreen
 import io.nexora.mock.notifications.ui.NotificationsScreen
 import io.nexora.mock.notifications.ui.TestNotificationScreen
 import io.nexora.mock.settings.*
-import io.nexora.mock.system.DemoServicesScreen
+import io.nexora.mock.system.LiveServicesScreen
 import io.nexora.mock.raid.ui.RaidStorageScreen
 import io.nexora.mock.widgets.WidgetRefresh
 import kotlinx.coroutines.Dispatchers
@@ -220,6 +219,20 @@ internal fun NexoraApp(
         else -> null
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val servicesRoute = route == "Services" || route == FAILED || route.startsWith("unit:")
+    val processesRoute = route == "Processes"
+    val services by metrics.services.collectAsStateWithLifecycle()
+    val processes by metrics.processes.collectAsStateWithLifecycle()
+    if (servicesRoute) {
+        LaunchedEffect(metrics, lifecycle) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { metrics.observeServices() }
+        }
+    }
+    if (processesRoute) {
+        LaunchedEffect(metrics, lifecycle) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { metrics.observeProcesses() }
+        }
+    }
     val storageRoute = route == "Storage" || route.startsWith("drive:") || route.startsWith("array:")
     val performance = rememberSaveable(route) { mutableStateOf<String?>(null) }
     if (storageRoute || route == "Home" || route == "Hardware" || route == "metric:Temperature") {
@@ -501,7 +514,8 @@ internal fun NexoraApp(
                 powerMessage, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
-            if (route != "Terminal" && route != "Files" && !cpuDetail && !memoryDetail && !networkDetail && !storageRoute) Text(
+            if (route != "Terminal" && route != "Files" && !cpuDetail && !memoryDetail && !networkDetail &&
+                !storageRoute && !servicesRoute && !processesRoute) Text(
                 if (route == "Home" || route == "Hardware") "Live resources · Management in preview" else "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
@@ -827,15 +841,16 @@ internal fun NexoraApp(
                         },
                         onReset = { persistSetting(notifications::resetDemo) }
                     )
-                    route == "Services" || route == FAILED || route.startsWith("unit:") -> DemoServicesScreen(projection ?: model.demo, content,
-                        selected = inspected.takeIf { route.startsWith("unit:") }, initialStatus = ServiceStatus.Failed.takeIf { route == FAILED }) { open("unit:$it") }
+                    servicesRoute -> LiveServicesScreen(services, content,
+                        selected = inspected.takeIf { route.startsWith("unit:") }, failedOnly = route == FAILED,
+                        onInspect = { open("unit:$it") }, onAction = metrics::serviceAction)
                     route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> RaidStorageScreen(
                         raid, content, inspected.takeIf { route != "Storage" }, ::inspectStorage,
                         onPerformance = { performance.value = it })
                     route == "Network" || route.startsWith("metric:") -> ResourceScreen(raid, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
                         prefs.range, network, { range -> model.display { it.copy(range = range) } },
                         { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory)
-                    route == "Processes" -> DemoProcessesScreen(model.demo, content)
+                    processesRoute -> LiveProcessesScreen(processes, content)
                     route == "Hardware" -> DemoHardwareScreen(model.demo, content, cpu.current, memory.current, raid)
                     route == "Logs" -> DemoJournalScreen(model.demo, content)
                     route == "Files" -> {

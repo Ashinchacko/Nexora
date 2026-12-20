@@ -1,0 +1,216 @@
+package nexora
+
+import (
+	"context"
+	"encoding/binary"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+)
+
+type processRow struct {
+	Name  string   `json:"name"`
+	PID   int      `json:"pid"`
+	Start uint64   `json:"start_ticks"`
+	Owner string   `json:"owner"`
+	CPU   *float64 `json:"cpu_percent"`
+	RSS   *uint64  `json:"rss_bytes"`
+}
+
+type processSnapshot struct {
+	Timestamp int64        `json:"timestamp_ms"`
+	Total     int          `json:"total"`
+	Processes []processRow `json:"processes"`
+}
+
+type processSample struct {
+	start, ticks uint64
+	at           time.Time
+}
+
+type processMonitor struct {
+	mu             sync.Mutex
+	proc           string
+	passwd         string
+	ticksPerSecond uint64
+	at             time.Time
+	current        processSnapshot
+	previous       map[int]processSample
+}
+
+func (a *api) processRoutes(mux *http.ServeMux) {
+	monitor := &processMonitor{proc: "/proc", passwd: "/etc/passwd", ticksPerSecond: processClockTicks("/proc/self/auxv")}
+	mux.HandleFunc("GET /api/v1/processes", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+		state, err := monitor.read(r.Context())
+		if err != nil {
+			apiError(w, http.StatusServiceUnavailable, "processes_unavailable")
+			return
+		}
+		reply(w, http.StatusOK, state)
+	}))
+}
+
+func processClockTicks(path string) uint64 {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	word := strconv.IntSize / 8
+	readWord := func(b []byte) uint64 {
+		if word == 4 {
+			return uint64(binary.NativeEndian.Uint32(b))
+		}
+		return binary.NativeEndian.Uint64(b)
+	}
+	for len(data) >= word*2 {
+		tag, value := readWord(data), readWord(data[word:])
+		if tag == 0 {
+			break
+		}
+		if tag == 17 {
+			return value
+		} // Linux AT_CLKTCK, the units used in procfs.
+		data = data[word*2:]
+	}
+	return 0
+}
+
+func parseProcessStat(stat string, pid int) (processRow, uint64, bool) {
+	prefix := strconv.Itoa(pid) + " ("
+	right := strings.LastIndexByte(stat, ')')
+	if !strings.HasPrefix(stat, prefix) || right < len(prefix) {
+		return processRow{}, 0, false
+	}
+	fields := strings.Fields(stat[right+1:])
+	// Field 3 (state) begins at index 0 after the parenthesized comm field.
+	if len(fields) < 20 {
+		return processRow{}, 0, false
+	}
+	user, uerr := strconv.ParseUint(fields[11], 10, 64)
+	system, serr := strconv.ParseUint(fields[12], 10, 64)
+	start, terr := strconv.ParseUint(fields[19], 10, 64)
+	if uerr != nil || serr != nil || terr != nil || user > math.MaxUint64-system {
+		return processRow{}, 0, false
+	}
+	name := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return '�'
+		}
+		return r
+	}, stat[len(prefix):right])
+	return processRow{Name: name, PID: pid, Start: start}, user + system, true
+}
+
+func localProcessOwners(path string) map[uint64]string {
+	names := map[uint64]string{}
+	body, _ := os.ReadFile(path)
+	for _, line := range strings.Split(string(body), "\n") {
+		fields := strings.SplitN(line, ":", 4)
+		if len(fields) < 3 || fields[0] == "" {
+			continue
+		}
+		if uid, err := strconv.ParseUint(fields[2], 10, 32); err == nil {
+			if _, exists := names[uid]; !exists {
+				names[uid] = fields[0]
+			}
+		}
+	}
+	return names
+}
+
+func fillProcessStatus(row *processRow, data string, names map[uint64]string) {
+	for line := range strings.Lines(data) {
+		if strings.HasPrefix(line, "Uid:") {
+			fields := strings.Fields(strings.TrimPrefix(line, "Uid:"))
+			if len(fields) > 1 {
+				if uid, err := strconv.ParseUint(fields[1], 10, 32); err == nil {
+					row.Owner = names[uid]
+					if row.Owner == "" {
+						row.Owner = strconv.FormatUint(uid, 10)
+					}
+				}
+			}
+		}
+		if strings.HasPrefix(line, "VmRSS:") {
+			fields := strings.Fields(strings.TrimPrefix(line, "VmRSS:"))
+			if len(fields) == 2 && fields[1] == "kB" {
+				if rss, err := strconv.ParseUint(fields[0], 10, 64); err == nil && rss <= math.MaxUint64/1024 {
+					rss *= 1024
+					row.RSS = &rss
+				}
+			}
+		}
+	}
+}
+
+func processCPU(before, after processSample, hz uint64) *float64 {
+	elapsed := after.at.Sub(before.at)
+	if hz == 0 || elapsed <= 0 || elapsed > 30*time.Second || before.start != after.start || before.ticks > after.ticks {
+		return nil
+	}
+	value := float64(after.ticks-before.ticks) * 100 / (float64(hz) * elapsed.Seconds())
+	return &value
+}
+
+func (m *processMonitor) read(ctx context.Context) (processSnapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	if err := ctx.Err(); err != nil {
+		return processSnapshot{}, err
+	}
+	if !m.at.IsZero() && now.Sub(m.at) < 2500*time.Millisecond {
+		return m.current, nil
+	}
+	entries, err := os.ReadDir(m.proc)
+	if err != nil {
+		return processSnapshot{}, err
+	}
+	names := localProcessOwners(m.passwd)
+	rows := make([]processRow, 0)
+	next := make(map[int]processSample)
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return processSnapshot{}, err
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 || !entry.IsDir() {
+			continue
+		}
+		// A pinned proc directory cannot resolve to a replacement process after exit.
+		dir, err := os.OpenRoot(filepath.Join(m.proc, entry.Name()))
+		if err != nil {
+			continue
+		}
+		stat, statErr := dir.ReadFile("stat")
+		at := time.Now()
+		status, _ := dir.ReadFile("status")
+		dir.Close()
+		if statErr != nil {
+			continue
+		}
+		row, ticks, ok := parseProcessStat(string(stat), pid)
+		if !ok {
+			continue
+		}
+		fillProcessStatus(&row, string(status), names)
+		point := processSample{start: row.Start, ticks: ticks, at: at}
+		if before, ok := m.previous[pid]; ok {
+			row.CPU = processCPU(before, point, m.ticksPerSecond)
+		}
+		next[pid] = point
+		rows = append(rows, row)
+	}
+	slices.SortFunc(rows, func(a, b processRow) int { return a.PID - b.PID })
+	m.current = processSnapshot{Timestamp: time.Now().UnixMilli(), Total: len(rows), Processes: rows}
+	m.at = now
+	m.previous = next
+	return m.current, nil
+}

@@ -97,7 +97,11 @@ internal class PairedApi(context: Context) : PairedTransport {
             connection.connectTimeout = 3_000
             val filesRequest = path.startsWith("files/")
             val powerRequest = path.startsWith("power/")
-            connection.readTimeout = if (powerRequest || filesRequest) 5_000 else 3_000
+            connection.readTimeout = when {
+                path.startsWith("services/") -> 8_000
+                powerRequest || filesRequest || path == "services" -> 5_000
+                else -> 3_000
+            }
             connection.setRequestProperty("Accept", if (path == "tls/ca") "application/x-pem-file" else "application/json")
             if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
             if (payload != null || path == "auth/logout") connection.requestMethod = "POST"
@@ -139,7 +143,11 @@ internal class PairedApi(context: Context) : PairedTransport {
             val body = connection.inputStream.use { input ->
                 val output = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(1024)
-                val maxBytes = if (path.startsWith("metrics/") || path.startsWith("storage/") || filesRequest) 512 * 1024 else 8192
+                val maxBytes = when {
+                    path == "processes" -> 4 * 1024 * 1024
+                    path.startsWith("metrics/") || path.startsWith("storage/") || filesRequest || path == "services" -> 512 * 1024
+                    else -> 8192
+                }
                 val started = System.nanoTime()
                 while (true) {
                     val length = input.read(buffer)

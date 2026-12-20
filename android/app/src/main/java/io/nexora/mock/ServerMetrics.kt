@@ -4,7 +4,11 @@ import io.nexora.mock.auth.ApiFailure
 import io.nexora.mock.auth.MetricEndpoint
 import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.auth.Pairing
+import io.nexora.mock.extras.ProcessesUi
+import io.nexora.mock.extras.decodeProcesses
 import io.nexora.mock.monitoring.MonitorRange
+import io.nexora.mock.system.ServicesUi
+import io.nexora.mock.system.decodeServices
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -14,6 +18,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 
 /** The activity's ViewModel retains one verified server and session in memory. */
@@ -23,6 +29,9 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
     fun forSession(id: String, pairing: Pairing): MetricSession =
         active?.takeIf { it.id == id && it.pairing == pairing } ?: MetricSession(id, pairing,
             fetch = { endpoint, range, index, device -> auth.metricRequest(id, endpoint, range, index, device) },
+            fetchServices = { auth.serviceInventory(id) },
+            fetchProcesses = { auth.processInventory(id) },
+            sendServiceAction = { unit, action -> auth.serviceAction(id, unit, action) },
         ).also { active = it }
 
     fun retainOnly(id: String?) {
@@ -41,6 +50,9 @@ internal class MetricSession(
     val pairing: Pairing,
     private val fetch: suspend (MetricEndpoint, MonitorRange?, Int?, String?) -> JSONObject,
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val fetchServices: suspend () -> JSONObject = { error("Services unavailable") },
+    private val fetchProcesses: suspend () -> JSONObject = { error("Processes unavailable") },
+    private val sendServiceAction: suspend (String, String) -> Unit = { _, _ -> error("Service actions unavailable") },
 ) {
     private val cpuState = MutableStateFlow(CpuUiState())
     val cpu = cpuState.asStateFlow()
@@ -50,6 +62,37 @@ internal class MetricSession(
     val network = networkState.asStateFlow()
     private val storageState = MutableStateFlow(StorageUiState())
     val storage = storageState.asStateFlow()
+    private val serviceState = MutableStateFlow(ServicesUi())
+    val services = serviceState.asStateFlow()
+    private val serviceRevision = MutableStateFlow(0L)
+    private val processState = MutableStateFlow(ProcessesUi())
+    val processes = processState.asStateFlow()
+
+    suspend fun observeServices() = poll(serviceRevision, "Services") { _, error ->
+        serviceState.value = if (error == null) {
+            val units = decodeServices(fetchServices())
+            currentCoroutineContext().ensureActive()
+            ServicesUi(units = units, loading = false)
+        } else ServicesUi(loading = false, error = error)
+        SERVICES_INTERVAL
+    }
+
+    suspend fun observeProcesses() = poll(flowOf(Unit), "Processes") { _, error ->
+        processState.value = if (error == null) {
+            val processes = decodeProcesses(fetchProcesses())
+            currentCoroutineContext().ensureActive()
+            processes
+        } else ProcessesUi(loading = false, error = error)
+        CURRENT_INTERVAL
+    }
+
+    suspend fun serviceAction(unit: String, action: String) {
+        try {
+            sendServiceAction(unit, action)
+        } finally {
+            serviceRevision.update { it + 1 }
+        }
+    }
 
     private val cpuNow = MetricCache<Unit, CpuReading>(1, now)
     private val memoryNow = MetricCache<Unit, MemoryReading>(1, now)
@@ -205,6 +248,7 @@ internal class MetricSession(
     private companion object {
         const val CURRENT_INTERVAL = 3_000L
         const val HISTORY_INTERVAL = 6_000L
+        const val SERVICES_INTERVAL = 7_000L
         const val STORAGE_INTERVAL = 30_000L
         const val STORAGE_HISTORY_INTERVAL = 9_000L
     }

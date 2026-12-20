@@ -295,6 +295,16 @@ internal class PairedAuthRepository(
         return protectedRequest(sessionId, "power/$action", JSONObject().put("request_id", id))
     }
 
+    suspend fun processInventory(sessionId: String): JSONObject = protectedRequest(sessionId, "processes")
+
+    suspend fun serviceInventory(sessionId: String): JSONObject = protectedRequest(sessionId, "services")
+
+    suspend fun serviceAction(sessionId: String, id: String, action: String) {
+        require(Regex("[A-Za-z0-9_:][A-Za-z0-9_:.@-]{0,246}\\.service").matches(id))
+        require(action in setOf("start", "stop", "restart", "reload"))
+        protectedRequest(sessionId, "services/$id/actions", JSONObject().put("action", action))
+    }
+
     suspend fun fileRequest(sessionId: String, path: String, payload: JSONObject?): JSONObject {
         val route = path.substringBefore('?')
         require(when (route) {
