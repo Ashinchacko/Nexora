@@ -15,6 +15,12 @@ import (
 	"unicode"
 )
 
+const (
+	processSampleCache = 2500 * time.Millisecond
+	processWarmup      = 350 * time.Millisecond
+	processMaxInterval = 30 * time.Second
+)
+
 type processRow struct {
 	Name  string   `json:"name"`
 	PID   int      `json:"pid"`
@@ -105,7 +111,18 @@ func parseProcessStat(stat string, pid int) (processRow, uint64, bool) {
 		}
 		return r
 	}, stat[len(prefix):right])
-	return processRow{Name: name, PID: pid, Start: start}, user + system, true
+	row := processRow{Name: name, PID: pid, Start: start}
+	// stat field 24 is resident memory in pages. Kernel threads have
+	// a measured zero here even though status omits their VmRSS field.
+	if len(fields) > 21 {
+		pages, err := strconv.ParseUint(fields[21], 10, 64)
+		pageSize := uint64(os.Getpagesize())
+		if err == nil && pages <= math.MaxUint64/pageSize {
+			rss := pages * pageSize
+			row.RSS = &rss
+		}
+	}
+	return row, user + system, true
 }
 
 func localProcessOwners(path string) map[uint64]string {
@@ -152,7 +169,7 @@ func fillProcessStatus(row *processRow, data string, names map[uint64]string) {
 
 func processCPU(before, after processSample, hz uint64) *float64 {
 	elapsed := after.at.Sub(before.at)
-	if hz == 0 || elapsed <= 0 || elapsed > 30*time.Second || before.start != after.start || before.ticks > after.ticks {
+	if hz == 0 || elapsed <= 0 || elapsed > processMaxInterval || before.start != after.start || before.ticks > after.ticks {
 		return nil
 	}
 	value := float64(after.ticks-before.ticks) * 100 / (float64(hz) * elapsed.Seconds())
@@ -166,19 +183,48 @@ func (m *processMonitor) read(ctx context.Context) (processSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return processSnapshot{}, err
 	}
-	if !m.at.IsZero() && now.Sub(m.at) < 2500*time.Millisecond {
+	if !m.at.IsZero() && now.Sub(m.at) < processSampleCache {
 		return m.current, nil
 	}
-	entries, err := os.ReadDir(m.proc)
+	previous := m.previous
+	if m.ticksPerSecond > 0 && (len(previous) == 0 || now.Sub(m.at) >= processMaxInterval) {
+		// Prime the CPU baseline once after an idle gap. The existing API
+		// timeout is long enough to serve measured deltas on the first poll.
+		_, baseline, err := m.collect(ctx, nil)
+		if err != nil {
+			return processSnapshot{}, err
+		}
+		timer := time.NewTimer(processWarmup)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return processSnapshot{}, ctx.Err()
+		case <-timer.C:
+			previous = baseline
+		}
+	}
+	rows, next, err := m.collect(ctx, previous)
 	if err != nil {
 		return processSnapshot{}, err
+	}
+	now = time.Now()
+	m.current = processSnapshot{Timestamp: now.UnixMilli(), Total: len(rows), Processes: rows}
+	m.at = now
+	m.previous = next
+	return m.current, nil
+}
+
+func (m *processMonitor) collect(ctx context.Context, previous map[int]processSample) ([]processRow, map[int]processSample, error) {
+	entries, err := os.ReadDir(m.proc)
+	if err != nil {
+		return nil, nil, err
 	}
 	names := localProcessOwners(m.passwd)
 	rows := make([]processRow, 0)
 	next := make(map[int]processSample)
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return processSnapshot{}, err
+			return nil, nil, err
 		}
 		pid, err := strconv.Atoi(entry.Name())
 		if err != nil || pid <= 0 || !entry.IsDir() {
@@ -202,15 +248,12 @@ func (m *processMonitor) read(ctx context.Context) (processSnapshot, error) {
 		}
 		fillProcessStatus(&row, string(status), names)
 		point := processSample{start: row.Start, ticks: ticks, at: at}
-		if before, ok := m.previous[pid]; ok {
+		if before, ok := previous[pid]; ok {
 			row.CPU = processCPU(before, point, m.ticksPerSecond)
 		}
 		next[pid] = point
 		rows = append(rows, row)
 	}
 	slices.SortFunc(rows, func(a, b processRow) int { return a.PID - b.PID })
-	m.current = processSnapshot{Timestamp: time.Now().UnixMilli(), Total: len(rows), Processes: rows}
-	m.at = now
-	m.previous = next
-	return m.current, nil
+	return rows, next, nil
 }
