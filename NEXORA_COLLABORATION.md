@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship-power | Integrate Power into master (2026-12-20 06:22:30 UTC) | paths changed by a4d7b13 | codex/publish-power | In progress | 2026-12-20 06:22:30 UTC |
 
 ## Handle conflicts
 
