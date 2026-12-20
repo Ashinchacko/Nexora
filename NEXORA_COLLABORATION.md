@@ -24,7 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-power | Graceful server power management (2026-12-20 05:46:56 UTC) | server/internal/nexora/{api.go,power*.go}, deploy/{install-backend.sh,systemd/nexora-power.rules}, install.sh, docs/{backend-api.md,power-management.md}, NEXORA_CONTEXT.md, android/app/src/main/java/io/nexora/mock/{NexoraApp.kt,AuthenticatedApp.kt,DashboardViewModel.kt,auth/PairedAuthRepository.kt,extras/SecondaryScreens.kt,extras/LivePower.kt} | codex/live-power | Power paths reserved with owner approval. Rinto retains other Android paths. | 2026-12-20 05:46:56 UTC |
+| Codex/ship-power | Graceful server power management (2026-12-20 05:46:56 UTC) | server/internal/nexora/{api.go,power*.go}, deploy/{install-backend.sh,systemd/nexora-power.rules}, install.sh, docs/{backend-api.md,power-management.md}, NEXORA_CONTEXT.md, android/app/src/main/java/io/nexora/mock/{NexoraApp.kt,AuthenticatedApp.kt,DashboardViewModel.kt,auth/{PairedAuthRepository.kt,PairedApi.kt},notifications/data/ServerEvent.kt,extras/SecondaryScreens.kt,extras/LivePower.kt} | codex/live-power | Power paths reserved with owner approval. Rinto retains other Android paths. | 2026-12-20 05:46:56 UTC |
 | Codex/rinto | Optimize frontend caching, loading and tab navigation (2026-12-20 05:38:08 UTC) | android/app/src/ including descendants except owner-approved power paths below, NEXORA_COLLABORATION.md | codex/frontend-performance | In progress. Handoff document clearance pending | 2026-12-20 05:38:08 UTC |
 
 ## Handle conflicts
