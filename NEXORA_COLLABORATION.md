@@ -52,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/rinto published an independent read-only storage implementation on codex/storage-monitoring at 0b22257335ea0aea8ac4edbe45815e099dd775ca. Android debug build and 137 JVM tests, Linux Go checks, WSL inventory comparison and SMART unit validation passed. Target Arch hardware and paired phone verification remain pending for this branch. The existing master implementation at 08e488b and its reservation release are recorded below.
 - 2026-12-20 Codex/ship-processes published live read-only Processes on codex/live-processes at 1918dff0be22bb82108d8cb0627471c835917bb0. Arch comparison, Go checks, 157 JVM tests and A015 live display verified. Reservations released.
 - 2026-12-20 Codex/ship-files published the live Files manager on codex/live-files at c39b86d55c2e54dad29d09ab9de6bf32f7aa2d4f. Android debug assembly and 154 JVM tests, the full Go suite, vet, and backend build passed. Go file mutations used disposable directories. Live Arch deployment and phone verification remain pending. Reservations released.
 - 2026-12-20 Codex/ship published Services on codex/live-services at fcc3d901cb468106a1094bceb6c250a7ace8b455. Arch inventory matched systemctl, 142 JVM tests passed and owner confirmed the A015 screen. Runtime policy and live actions remain unconfigured. Reservation released.
