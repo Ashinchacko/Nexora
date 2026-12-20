@@ -110,3 +110,15 @@ Both reads require the existing administrator bearer over the paired HTTPS conne
 - `GET /api/v1/power/status` returns verified host metadata, `boot_id`, `can_reboot`, `can_shutdown`, an optional single-use `request_id`, and the latest operation state. Requires administrator authorization.
 - `POST /api/v1/power/reboot` and `POST /api/v1/power/shutdown` accept only a bounded JSON object with `request_id` from status. HTTP 202 acknowledges the operation. The outcome is not proven until a new boot is verified. A denied capability returns 403 and maintenance, invalid tickets or concurrent requests return 409.
 - The status operation states are accepted, dispatched and failed. The operation record is in memory and the backend records acceptance in its journal. No pending command survives a backend restart. [Power setup](power-management.md)
+
+## Systemd Services
+
+- `GET /api/v1/services` requires an administrator bearer token and returns `{"services":[...]}`. Rows include `id`, `description`, `load_state`, `active_state`, `sub_state`, `unit_file_state`, nullable `enabled`, `masked`, `can_start`, `can_stop`, `can_reload`, derived `status`, optional `main_pid` and `activated_at` in Unix seconds, and `allowed_actions`. Detail uses the same inventory. An unavailable manager returns HTTP 503.
+- `POST /api/v1/services/{id}/actions` requires an administrator and a JSON body of at most 1 KiB containing only `action`. Runtime verbs are start, stop, restart and reload. An explicit host allowlist and separate OS authorization are required. Unknown units return HTTP 404, denied actions return 403, busy or failed jobs return 409, and unresolved timeouts return 504. HTTP 200 confirms systemctl completed. The client then refreshes the inventory.
+- Inventory caches for seven seconds. Running requires active/running, Failed requires failed, and Stopped requires inactive. Active/exited and intermediate states appear under All. [Local privilege setup](service-management.md)
+
+## Processes
+
+`GET /api/v1/processes` requires an administrator bearer token. It returns `timestamp_ms`, `total` and a `processes` array with `name`, `pid`, `start_ticks`, `owner`, nullable `cpu_percent` and nullable `rss_bytes`. The kernel comm name omits command arguments. The effective UID maps to a local account name where available and to its numeric string otherwise. Blank owner and null metrics indicate unavailable data.
+
+CPU uses the change in user plus system ticks, monotonic elapsed time and the kernel tick frequency. One saturated logical CPU is 100%. New, replaced or reset processes and gaps over 30 seconds have null CPU readings. Resident bytes come from VmRSS. Samples are collected on demand and shared for 2.5 seconds between requests. The Android client bounds the response to 4 MiB.
