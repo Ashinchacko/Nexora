@@ -25,6 +25,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
 | Codex/ship-deploy | Permanent Files deployment and service-account preflight fix (2026-12-19 21:47:00 UTC) | deploy/install-backend.sh, deploy/systemd/nexora.service, NEXORA_CONTEXT.md | codex/files-deployment | 2026-12-19 21:55:42 UTC |
+| Codex/rinto | Optimize frontend caching, loading and tab navigation (2026-12-20 05:38:08 UTC) | android/app/src/ including descendants, NEXORA_COLLABORATION.md | codex/frontend-performance | In progress. Handoff document clearance pending | 2026-12-20 05:38:08 UTC |
 
 ## Handle conflicts
 
