@@ -1,0 +1,13 @@
+[Unit]
+Description=Nexora local Podman broker socket
+
+[Socket]
+ListenStream=/run/nexora-podman.sock
+SocketUser=root
+SocketGroup=nexora
+SocketMode=0660
+RemoveOnStop=yes
+Backlog=16
+
+[Install]
+WantedBy=sockets.target

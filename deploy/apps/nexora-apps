@@ -1,0 +1,8 @@
+#!/usr/bin/python -I
+"""Fixed SSH and systemd entry point for Nexora Discover."""
+import sys
+
+sys.path.insert(0, "/usr/local/lib/nexora/apps")
+from worker import main
+
+sys.exit(main(sys.argv[1:]))

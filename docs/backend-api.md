@@ -134,3 +134,27 @@ Both reads require the existing administrator bearer over the paired HTTPS conne
 `state` is the Linux code from field 3 of `/proc/<pid>/stat`. Running is `R`, sleeping is `S`, idle is `I`, stopped includes `T` and `t`, uninterruptible sleep is `D`, and zombie is `Z`. A missing field on an older backend or an unrecognized state appears as Unknown in Android. The inventory is read-only. [Linux process stat reference](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)
 
 CPU uses the change in user plus system ticks, monotonic elapsed time and the kernel tick frequency. One saturated logical CPU is 100%. New, replaced or reset processes and gaps over 30 seconds have null CPU readings. Resident bytes come from VmRSS. Samples are collected on demand and shared for 2.5 seconds between requests. The Android client bounds the response to 4 MiB.
+
+## Podman and Apps
+
+The administrator-only Podman endpoints delegate bounded, fixed operations over a local Unix broker. See [owner policy and operations](podman.md). Launcher entries are Android-private and have no server mutation endpoint.
+
+| Method | Path suffix under `/api/v1/podman` | Scope |
+| --- | --- | --- |
+| GET | `/status` | Podman presence and configured owners with rootless flags |
+| GET | `/containers`, `/services`, `/pods`, `/images`, `/volumes`, `/networks` | One context, sanitized resource array |
+| GET | `/containers/{id}`, `/services/{id}`, `/pods/{id}` | One resource |
+| GET | `/containers/{id}/stats`, `/containers/{id}/logs`, `/services/{id}/logs` | Bounded snapshot or recent log entries |
+| POST | `/{containers,services,pods}/{id}/{start,stop,restart}` | Explicit, allowlisted action and verified result |
+| GET | `/updates` | Latest check results, checking state and recent jobs for a context |
+| POST | `/updates/check` | Request a check for one context or an optional exact container `id` |
+| POST | `/updates/apply` | Start one verified job with query keys `context` and `id` |
+| GET | `/jobs/{id}` | Last known job state |
+
+Inventory and actions require exactly one `context` query value. Resource IDs are full Podman IDs or concrete Podman-related unit names. Context IDs remain part of resource identity even when another context presents the same ID or name. Mutation requests accept an empty body or an empty JSON object. Update and job state are fetched separately from routine inventory. A scoped check produces a partial result with `all_checked` set to false. Job states are `checking`, `downloading_and_restarting`, `checking_health`, `completed` and `failed`. Unknown data remains absent or null. The Android cache is session-scoped.
+
+### Discover deployment transport
+
+Discover uses the existing verified SSH connection and a fixed `/usr/local/bin/nexora-apps request` command. There is no deployment method on the Go HTTPS API. The enrolled Linux account accepts one bounded JSON request over stdin. `status` retrieves the authoritative server-side Immich job. `preflight` and `install` accept the reviewed [setup schema](../catalog/immich/setup-schema.json). `retry`, `start`, `stop` and `restart` require the exact recorded job ID.
+
+Responses contain the current state, job ID, release, stage, safe status messages, compatibility and mount metadata where applicable, and a short stage log with observation timestamps. A secure application URL is returned only after successful HTTPS access checks. No database password or container environment is returned. The authenticated Podman inventory reports this deployment's service and associated containers. Independent lifecycle and auto-update actions are unavailable for those containers.

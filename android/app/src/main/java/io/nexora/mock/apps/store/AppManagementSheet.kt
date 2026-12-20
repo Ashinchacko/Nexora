@@ -68,7 +68,9 @@ fun AppManagementSheet(
                     style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis
                 )
             }
-            ManagementActionRow("Open", ManagementGlyphs.Open, enabled = app.canOpenFromInstalled) {
+            val canOpen = app.installedId != null &&
+                (app.state == StoreState.Installed || app.state == StoreState.UpdateAvailable)
+            ManagementActionRow("Open", ManagementGlyphs.Open, enabled = canOpen) {
                 onAction(ManageAction.Open)
             }
             ManagementActionRow("App information", ManagementGlyphs.Info) { onAction(ManageAction.Info) }

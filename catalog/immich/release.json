@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "id": "immich",
+  "name": "Immich",
+  "publisher": "Immich",
+  "summary": "Self-hosted photo and video backup with albums, facial recognition and smart search.",
+  "category": "Photos & Media",
+  "version": "v4.0.0",
+  "website": "https://immich.app/",
+  "repository": "https://github.com/immich-app/immich",
+  "documentation": "https://docs.immich.app/",
+  "releaseNotes": "https://github.com/immich-app/immich/releases/tag/v4.0.0",
+  "assets": {
+    "docker-compose.yml": {
+      "url": "https://github.com/immich-app/immich/releases/download/v4.0.0/docker-compose.yml",
+      "sha256": "d96e7d9233b5117318b7b63576ad16ea85d92d9b633ffd0c70dad0fb132cd42f",
+      "bytes": 2780
+    },
+    "example.env": {
+      "url": "https://github.com/immich-app/immich/releases/download/v4.0.0/example.env",
+      "sha256": "a0d1ee89b58069577c39079120f8bcb2be145c3f24b32beaf60cbe5e85a1f37d",
+      "bytes": 979
+    }
+  },
+  "images": {
+    "immich-server": "ghcr.io/immich-app/immich-server:v4.0.0@sha256:88829492f94adbfd74200408039fb0be870ebeff1c374976a55a8bfdc7f90ed0",
+    "immich-machine-learning": "ghcr.io/immich-app/immich-machine-learning:v4.0.0@sha256:bf48002b2d1a0e0a63fd4c9d9f43e554fc92c3f488bcf11952f3efe33fb5ca87",
+    "redis": "docker.io/valkey/valkey:9@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7",
+    "database": "ghcr.io/immich-app/postgres:19-vectorchord1.5.0@sha256:a1c18549fff597b92a7b7dbe25aac3f0a284195b2ca49d89a5fb15a1a226e0c3"
+  },
+  "requirements": {
+    "architectures": ["amd64", "arm64"],
+    "minimumCpuCores": 2,
+    "recommendedCpuCores": 4,
+    "minimumMemoryBytes": 6000000000,
+    "recommendedMemoryBytes": 8000000000,
+    "minimumAmd64MachineLearningArchitecture": "x86-64-v2"
+  },
+  "logo": {
+    "source": "https://github.com/immich-app/immich/blob/v4.0.0/design/immich-logo.svg",
+    "sourceSha256": "dfa5ef704d07854914306c0c224173bda2710f8fc0dffeb7d78690f58f9811a6",
+    "androidResource": "drawable/immich_official"
+  }
+}

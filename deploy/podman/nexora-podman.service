@@ -1,0 +1,15 @@
+[Unit]
+Description=Nexora restricted local Podman operations
+Requires=nexora-podman.socket
+After=nexora-podman.socket
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/local/bin/nexora-server --mode=podman-broker
+UMask=0077
+TasksMax=256
+TimeoutStopSec=15s
+StandardOutput=journal
+StandardError=journal

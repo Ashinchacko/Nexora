@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.IOException
@@ -67,7 +68,10 @@ internal class PairedApi(context: Context) : PairedTransport {
 
     override fun request(connection: PairedConnection, path: String, token: String?, payload: JSONObject?): JSONObject {
         check(connection.ca != null || (path == "health" && token == null && payload == null))
-        return JSONObject(requestBody(connection, path, token, payload).toString(Charsets.UTF_8))
+        val body = requestBody(connection, path, token, payload).toString(Charsets.UTF_8)
+        return if (path.startsWith("podman/") && body.trimStart().startsWith("[")) {
+            JSONObject().put("items", JSONArray(body))
+        } else JSONObject(body)
     }
 
     override fun retrieveCa(connection: PairedConnection): String {
@@ -98,7 +102,9 @@ internal class PairedApi(context: Context) : PairedTransport {
             val filesRequest = path.startsWith("files/")
             val powerRequest = path.startsWith("power/")
             val updatesRequest = path == "updates" || path == "updates/check"
+            val podmanRequest = path.startsWith("podman/")
             connection.readTimeout = when {
+                podmanRequest -> 36_000
                 path.startsWith("services/") -> 8_000
                 powerRequest || filesRequest || path == "services" -> 5_000
                 else -> 3_000
@@ -119,8 +125,8 @@ internal class PairedApi(context: Context) : PairedTransport {
                 }
             }
             val status = connection.responseCode
-            if (status != 200 && !(status == 202 && (path == "power/reboot" || path == "power/shutdown"))) {
-                val code = if (powerRequest || filesRequest) runCatching {
+            if (status != 200 && !(status == 202 && (podmanRequest || path == "power/reboot" || path == "power/shutdown"))) {
+                val code = if (powerRequest || filesRequest || podmanRequest) runCatching {
                     connection.errorStream?.use { input ->
                         val buffer = ByteArray(1025)
                         var bytes = 0
@@ -136,7 +142,8 @@ internal class PairedApi(context: Context) : PairedTransport {
                 val message = when (status) {
                     401 -> if (path == "auth/login") "The administrator username or password is incorrect."
                         else "Your session has expired. Sign in again."
-                    429 -> "Too many sign-in attempts. Wait a minute and try again."
+                    429 -> if (podmanRequest) "The server is busy. Try again in a moment."
+                        else "Too many sign-in attempts. Wait a minute and try again."
                     else -> "The Nexora server returned an error (HTTP $status)."
                 }
                 throw ApiFailure(status, message, code = code)
@@ -145,6 +152,7 @@ internal class PairedApi(context: Context) : PairedTransport {
                 val output = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(1024)
                 val maxBytes = when {
+                    podmanRequest -> 4 * 1024 * 1024
                     path == "processes" -> 4 * 1024 * 1024
                     updatesRequest -> 2 * 1024 * 1024
                     path.startsWith("metrics/") || path.startsWith("storage/") || filesRequest || path == "services" -> 512 * 1024

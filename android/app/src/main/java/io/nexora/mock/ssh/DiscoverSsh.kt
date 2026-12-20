@@ -1,0 +1,48 @@
+package io.nexora.mock.ssh
+
+import android.content.Context
+import io.nexora.mock.auth.Pairing
+import java.io.IOException
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+internal class DiscoverSsh(context: Context) {
+    private val transport = SshTransport(context.applicationContext)
+
+    suspend fun request(pairing: Pairing, request: JSONObject, allowed: () -> Boolean): JSONObject =
+        withContext(Dispatchers.IO) {
+            suspendCancellableCoroutine { continuation ->
+                val attempt = SshConnectAttempt()
+                continuation.invokeOnCancellation { attempt.close() }
+                try {
+                    val user = pairing.ssh?.username ?: throw IOException("Configure the Nexora SSH key first.")
+                    if (user == "root") throw IOException("Discover requires a rootless Linux account.")
+                    if (!allowed()) throw IOException("Connect and sign in before using Discover.")
+                    val payload = (request.toString() + "\n").toByteArray(Charsets.UTF_8)
+                    val result = transport.discoverRequest(pairing, payload, attempt, allowed)
+                    if (!allowed()) throw IOException("Your administrator session changed. Reconnect to continue.")
+                    continuation.resume(JSONObject(result))
+                } catch (failure: Exception) {
+                    val detail = when (failure) {
+                        is SshDiscoverUnavailable -> if (failure.missing)
+                            "Enable Discover deployment in the Nexora installer." else "The deployment worker returned no status."
+                        is SshFailure -> when (failure.kind) {
+                            SshFailure.Kind.HOST_KEY -> "The SSH host key could not be verified."
+                            SshFailure.Kind.KEY_MISSING -> "The device SSH key is missing."
+                            SshFailure.Kind.AUTHENTICATION -> "The server rejected this device’s SSH key."
+                            else -> "The deployment worker could not be reached over NetBird."
+                        }
+                        is IOException -> failure.message ?: "The deployment worker is unavailable."
+                        else -> "The deployment worker returned an invalid response."
+                    }
+                    continuation.resumeWithException(IOException(detail))
+                } finally {
+                    attempt.close()
+                }
+            }
+        }
+}

@@ -46,6 +46,7 @@ internal class SshFailure(val kind: Kind) : IOException() {
 }
 
 internal class SshUpdateUnavailable(val missing: Boolean) : IOException()
+internal class SshDiscoverUnavailable(val missing: Boolean) : IOException()
 
 /**
  * Cancel from another thread, including while the SSH library is blocked on a socket.
@@ -177,6 +178,47 @@ internal class SshTransport(context: Context) {
         }
     }
 
+    fun discoverRequest(
+        pairing: Pairing,
+        request: ByteArray,
+        attempt: SshConnectAttempt,
+        allowed: () -> Boolean,
+    ): String {
+        require(request.size in 1..8192)
+        check(allowed())
+        val target = checkNotNull(pairing.ssh)
+        return withSession(pairing, target, {}, attempt) { session ->
+            val channel = session.openChannel("exec") as ChannelExec
+            val deadline = timer.schedule({ attempt.close() }, 22, TimeUnit.SECONDS)
+            try {
+                channel.setCommand("/usr/local/bin/nexora-apps request")
+                channel.setErrStream(object : OutputStream() { override fun write(value: Int) = Unit })
+                val input = channel.inputStream
+                val output = channel.outputStream
+                check(allowed())
+                channel.connect(CONNECT_TIMEOUT_MS)
+                check(allowed())
+                output.use { it.write(request) }
+                val body = ByteArrayOutputStream()
+                val buffer = ByteArray(4096)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    if (!allowed() || body.size() + count > 256 * 1024) throw SshDiscoverUnavailable(false)
+                    body.write(buffer, 0, count)
+                }
+                if (body.size() == 0) throw SshDiscoverUnavailable(missing = channel.exitStatus == 127)
+                check(allowed())
+                body.toString(Charsets.UTF_8.name())
+            } finally {
+                deadline.cancel(false)
+                attempt.close()
+                channel.disconnect()
+                session.disconnect()
+            }
+        }
+    }
+
     fun openSftp(
         pairing: Pairing,
         target: SshTarget,
@@ -252,7 +294,8 @@ internal class SshTransport(context: Context) {
             if (authenticated != true) throw SshFailure(SshFailure.Kind.KEY_MISSING)
             return open(session).also { opened = true }
         } catch (failure: Exception) {
-            if (failure is SshFailure || failure is SftpFailure || failure is SshUpdateUnavailable) throw failure
+            if (failure is SshFailure || failure is SftpFailure || failure is SshUpdateUnavailable ||
+                failure is SshDiscoverUnavailable) throw failure
             throw SshFailure(when {
                 manager.overlayNetwork(pairing) != network -> SshFailure.Kind.NO_VPN
                 pin.rejected || (failure as? JSchAlgoNegoFailException)?.algorithmName == "server_host_key" ->
