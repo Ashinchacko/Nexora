@@ -33,6 +33,8 @@ import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.NexoraSegments
 import io.nexora.mock.design.PrimaryButton
 import io.nexora.mock.design.formatBytes
+import io.nexora.mock.files.live.AdminFileChange
+import io.nexora.mock.files.live.AdminFileOperation
 import io.nexora.mock.files.live.FileTarget
 import io.nexora.mock.files.live.LiveFileAccess
 import io.nexora.mock.files.live.LiveEntry
@@ -40,7 +42,7 @@ import io.nexora.mock.files.live.FilesDataSource
 import io.nexora.mock.files.live.LiveFilesFailure
 import io.nexora.mock.files.live.LiveLocation
 import io.nexora.mock.files.live.RemoteEntryKind
-import io.nexora.mock.files.live.SftpPathPolicy
+import io.nexora.mock.files.live.adminItemPath
 import io.nexora.mock.files.live.validLiveFileName
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -120,8 +122,8 @@ internal fun LiveInfoDialog(
     onLoaded: (LiveEntry) -> Unit,
     permissions: Boolean = false,
     onChanged: () -> Unit = {},
-    copyToClipboard: (String) -> Unit = {},
-    openTerminal: () -> Unit = {},
+    administrator: Boolean = false,
+    onAdministrator: (AdminFileChange) -> Unit = {},
 ) {
     val reportFailure by rememberUpdatedState(onFailure)
     val reportLoaded by rememberUpdatedState(onLoaded)
@@ -142,24 +144,23 @@ internal fun LiveInfoDialog(
     var mode by remember(target) { mutableStateOf("") }
     var backupMode by remember(target) { mutableStateOf("") }
     var applying by remember(target) { mutableStateOf(false) }
-    var configure by remember(target) { mutableStateOf(false) }
-    var reviewAdminDelete by remember(target) { mutableStateOf(false) }
+    var adminPermissions by remember(target) { mutableStateOf(false) }
     var recursiveMode by remember(target) { mutableStateOf(false) }
     var recursiveGroup by remember(target) { mutableStateOf(false) }
     var queued by remember(target) { mutableStateOf<String?>(null) }
     var groupChange by remember(target) { mutableStateOf(false) }
     var group by remember(target) { mutableStateOf<Long?>(null) }
     val absolute = location?.absolutePath(target)
-    val storageSetup = info?.takeIf {
+    val storageSetup = administrator && info?.let {
         target.path.isEmpty() && location?.let { !it.system && !it.isHome && it.mountPath != "/" } == true &&
             it.mountPath == absolute && it.filesystem in setOf("btrfs", "ext2", "ext3", "ext4", "f2fs", "xfs") &&
             !it.canWrite && it.readOnly == false && it.username != null && it.uid != null && it.gid != null && it.mountId != null
+    } == true
+    val adminPermissionIdentity = info?.identity?.takeIf {
+        administrator && readable && info?.readOnly == false && absolute?.let(::adminItemPath) == true &&
+            info?.mountPath != absolute && location?.mountPath != absolute &&
+            details?.kind in setOf(RemoteEntryKind.File, RemoteEntryKind.Directory)
     }
-
-    val canReviewAdminDelete = readable && absolute != null && target.path.isNotEmpty() &&
-        details?.kind == RemoteEntryKind.File && info?.let {
-            !it.protected && !it.canDelete && it.readOnly == false && it.identity != null
-        } == true
 
     LaunchedEffect(client, target, readable) {
         if (!readable) return@LaunchedEffect
@@ -375,17 +376,17 @@ internal fun LiveInfoDialog(
                         }
                         queued?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                     }
-                    if (canReviewAdminDelete) {
-                        MotionTextButton(onClick = { reviewAdminDelete = true }) { Text("Review administrator deletion") }
-                    }
-                    if (storageSetup != null) {
-                        MotionTextButton(onClick = { configure = true }) { Text("Configure access") }
-                    } else if (access?.protected == true || access?.canChmod == false) {
-                        MotionTextButton(onClick = { absolute?.let(copyToClipboard); dismiss(); openTerminal() }) {
-                            Text("Open in Terminal")
+                    if (adminPermissionIdentity != null) {
+                        MotionTextButton(enabled = !applying, onClick = { adminPermissions = true }) {
+                            Text("Administrator permissions")
                         }
-                        Text("Authenticate with sudo in Terminal for administrator changes.",
-                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (storageSetup) {
+                        MotionTextButton(enabled = !applying, onClick = {
+                            onAdministrator(AdminFileChange(AdminFileOperation.GrantRoot, target, entry))
+                        }) {
+                            Text("Grant access to mount root")
+                        }
                     }
                 }
             }
@@ -393,31 +394,11 @@ internal fun LiveInfoDialog(
         }
     }
 
-    if (reviewAdminDelete && canReviewAdminDelete && absolute != null) {
-        NexoraDialog(onDismissRequest = { reviewAdminDelete = false },
-            title = { Text("Review permanent deletion") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Property("Target", absolute, monospace = true)
-                    Text("This is one file. Permanent deletion cannot be undone. Verify the exact target and authenticate with sudo in Terminal. Check the result there, then return to Files.")
-                }
-            },
-            dismissButton = { MotionTextButton(onClick = { reviewAdminDelete = false }) { Text("Cancel") } },
-            confirmButton = { PrimaryButton(onClick = {
-                copyToClipboard(absolute)
-                dismiss()
-                openTerminal()
-            }) { Text("Copy path and open Terminal") } })
-    }
-
-    if (configure && absolute != null && storageSetup != null) {
-        LiveStorageAccessDialog(absolute, requireNotNull(storageSetup.username), requireNotNull(storageSetup.uid),
-            requireNotNull(storageSetup.gid), requireNotNull(storageSetup.mountId),
-            dismiss = { configure = false }, copy = { command ->
-                copyToClipboard(command)
-                dismiss()
-                openTerminal()
-            })
+    if (adminPermissions && adminPermissionIdentity != null) {
+        details?.let { entry ->
+            AdminPermissionsDialog(target, entry, adminPermissionIdentity, info?.acl,
+                dismiss = { adminPermissions = false }, review = onAdministrator)
+        }
     }
     if (recursiveMode) {
         val folderMode = (validMode(mode) ?: 0) and 511
@@ -480,36 +461,6 @@ internal fun LiveInfoDialog(
                     }
                 }) { Text(if (recursiveGroup) "Apply to contents" else "Apply") } })
     }
-}
-
-@Composable
-private fun LiveStorageAccessDialog(path: String, username: String, uid: Long, gid: Long, mountId: Long,
-                                    dismiss: () -> Unit, copy: (String) -> Unit) {
-    var folder by rememberSaveable { mutableStateOf("Files") }
-    var reviewed by rememberSaveable { mutableStateOf(false) }
-    val target = path.trimEnd('/') + "/" + folder
-    val valid = validLiveFileName(folder) && !folder.startsWith(".") && SftpPathPolicy.allowed(target)
-    fun quote(value: String) = "'" + value.replace("'", "'\"'\"'") + "'"
-    val command = "sudo -- /usr/local/bin/nexora-files-storage-access -- ${quote(path)} " +
-        "$mountId ${quote(username)} $uid $gid ${quote(folder)}"
-    NexoraDialog(onDismissRequest = dismiss, title = { Text("Configure access") }, text = {
-        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Create a private folder on this volume for the paired SSH account.")
-            OutlinedTextField(folder, { folder = it; reviewed = false }, label = { Text("New folder name") }, singleLine = true,
-                isError = folder.isNotEmpty() && !valid, modifier = Modifier.fillMaxWidth())
-            if (valid) {
-                Property("Target", target, monospace = true)
-                Property("Account", "$username ($uid:$gid)")
-                Property("Mode", "0700")
-                Text("Paste the copied command into Terminal, authenticate with sudo, then refresh Files.")
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(reviewed, { reviewed = it })
-                    Text("I reviewed the target and permissions")
-                }
-            }
-        }
-    }, dismissButton = { MotionTextButton(onClick = dismiss) { Text("Cancel") } },
-        confirmButton = { PrimaryButton(enabled = valid && reviewed, onClick = { copy(command); dismiss() }) { Text("Copy and open Terminal") } })
 }
 
 @Composable

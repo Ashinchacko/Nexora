@@ -45,7 +45,8 @@ internal class PhoneTransferRun(
         if (!item.upload && ledger.part(item).exists() && !ledger.part(item).delete()) throw IOException()
         return if (!item.restart) item.copy(state = "cancelled")
         else PhoneTransfer(upload = item.upload, name = item.name, remote = item.remote, uri = item.uri,
-            archive = item.archive, tree = item.tree, size = if (item.archive) 0 else item.size)
+            archive = item.archive, tree = item.tree, sourceTree = item.sourceTree, parentKey = item.parentKey,
+            size = if (item.archive) 0 else item.size)
     }
 
     private fun input(uri: String) = resolver.openInputStream(Uri.parse(uri)) ?: throw IOException()
@@ -58,7 +59,8 @@ internal class PhoneTransferRun(
             save(current)
         }
         val info = request("upload_begin", item.remoteFields().put("transferId", item.id)
-            .put("size", item.size).put("sha256", current.sha256).put("conflict", "fail"))
+            .put("size", item.size).put("sha256", current.sha256).put("conflict", "fail")
+            .apply { item.parentKey?.let { put("parentKey", it) } })
         val state = current.verifyUpload(info)
         if (state != "running") return current.copy(state = state, offset = info.integer("offset"))
         val offset = info.integer("offset")

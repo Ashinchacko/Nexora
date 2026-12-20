@@ -910,6 +910,7 @@ configure_storage() {
     done
     if [[ -n $pairing_ssh ]]; then
         account=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
+        ensure_arch_packages getfacl acl setfacl acl || return 1
         access_options+=("$account")
     fi
     as_root /usr/bin/python3 -I -B "$source_dir/deploy/storage/stage.py" "${access_options[@]}" <&3 || return 1
@@ -1009,7 +1010,7 @@ configure_files_management() {
     fi
     account=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
     source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
-    if ensure_arch_packages python3 python getfacl acl loginctl systemd systemd-run systemd &&
+    if ensure_arch_packages python3 python getfacl acl setfacl acl findmnt util-linux loginctl systemd systemd-run systemd &&
         as_root /usr/bin/bash "$source_dir/deploy/files-sftp/install.sh" "$account" --approved <&3; then
         return 0
     fi

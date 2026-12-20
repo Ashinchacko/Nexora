@@ -36,6 +36,20 @@ class PhoneTransferTest {
         assertFalse(TransferLedger(temp.root, server.withSsh(ssh.copy(port = 2222))).usedElsewhere(task.uri))
     }
 
+    @Test fun stagedFolderFilesKeepTheirOriginalTreeGrantAndParentIdentity() {
+        val upload = task.copy(upload = true, sourceTree = "content://docs/tree/parent",
+            parentKey = folderInodeKey("310:27:123:234:5"))
+        val store = TransferLedger(temp.root, server)
+        store.save(listOf(upload))
+        val restored = store.load().single()
+        assertEquals(upload, restored)
+        assertEquals("content://docs/tree/parent", restored.grantUri)
+        assertEquals("310:27", restored.parentKey)
+        assertThrows(IllegalArgumentException::class.java) {
+            PhoneTransfer.decode(restored.encode().put("parentKey", "/different"))
+        }
+    }
+
     @Test fun restoreValidatesIdentifiersPathsSchemesAndCheckpoints() {
         listOf("id" to "../../another", "path" to "/home/owner/.ssh/key", "offset" to 5L,
             "uri" to "file:///private", "sha256" to "invalid", "state" to "unknown", "offset" to 1L).forEach { (k, v) ->

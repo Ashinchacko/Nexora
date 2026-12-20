@@ -15,7 +15,7 @@ record=$(getent -s files passwd "$account") || fail 'No such local user.'
 IFS=: read -r name _ uid _ _ home _ <<< "$record"
 [[ $name == "$account" && $uid =~ ^[0-9]+$ && $uid -ge 1000 && $uid -ne 65534 &&
     $name != nexora && $home == /* && -d $home ]] || fail 'Choose an ordinary local user with a home.'
-for binary in python3 getfacl loginctl systemd-run; do
+for binary in python3 getfacl setfacl findmnt loginctl systemd-run systemctl sudo; do
     [[ -x /usr/bin/$binary ]] || fail 'Install the Arch python, acl and systemd packages first.'
 done
 
@@ -54,6 +54,16 @@ if [[ $(loginctl show-user "$account" -p Linger --value 2>/dev/null || true) != 
         loginctl enable-linger "$account"
         [[ $(loginctl show-user "$account" -p Linger --value) == yes ]] || fail 'Linger could not be verified.'
     else
-        printf 'Persistent background jobs require lingering. You can rerun this installer later.\n'
+        printf 'Same-user background jobs require lingering. You can rerun this installer later.\n'
     fi
+fi
+
+printf 'Enable administrator-authorized Files operations for %s through interactive sudo? [y/N] ' "$account"
+read -r answer || exit 0
+if [[ $answer == [yY] || $answer == [yY][eE][sS] ]]; then
+    [[ -f $source_dir/nexora-files-admin && ! -L $source_dir/nexora-files-admin ]] ||
+        fail 'The administrator Files helper is missing.'
+    install_command "$source_dir/nexora-files-admin" nexora-files-admin
+    /usr/local/bin/nexora-files-admin enroll "$account" || fail 'Administrator Files enrollment could not be verified.'
+    printf 'Administrator Files is enrolled. Existing sudo authorization is required for every privileged request.\n'
 fi

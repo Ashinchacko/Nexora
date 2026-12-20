@@ -1,15 +1,18 @@
 #!/usr/bin/python3 -I
-"""Create one private Files directory on a verified local data mount."""
+"""Grant a paired account access to a verified data mount or a legacy private child."""
 
 import argparse
 from contextlib import contextmanager
 import errno
+import json
 import os
 import pwd
 import re
 import secrets
 import stat
+import subprocess
 import sys
+from uuid import UUID
 
 
 DATA_ROOTS = ("/Storage", "/mnt", "/media", "/run/media", "/srv", "/data")
@@ -26,7 +29,7 @@ def account_for(username, uid=None, gid=None):
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,31}", username) or username == "nexora":
         raise AccessError("Select the paired Linux account.")
     account = pwd.getpwnam(username)
-    if (account.pw_uid in (0, 65534) or
+    if (account.pw_uid < 1000 or account.pw_uid == 65534 or account.pw_gid == 0 or
             (uid is not None and uid != account.pw_uid) or (gid is not None and gid != account.pw_gid)):
         raise AccessError("The paired Linux account or its numeric IDs changed.")
     return account
@@ -41,7 +44,7 @@ def valid_folder(name):
 
 
 def valid_volume(volume):
-    return (any(volume == root or volume.startswith(root + "/") for root in DATA_ROOTS) and
+    return (isinstance(volume, str) and any(volume == root or volume.startswith(root + "/") for root in DATA_ROOTS) and
             all(part and part not in (".", "..") for part in volume[1:].split("/")) and
             not CONTROL.search(volume) and len(os.fsencode(volume)) <= 2048)
 
@@ -64,8 +67,9 @@ def verify_mount(fd, volume, expected):
                 separator = fields.index("-", 6)
                 target = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4])
                 flags = set(fields[5].split(",")) | set(fields[separator + 3].split(","))
-                if target == volume and fields[separator + 1] in LOCAL_FILESYSTEMS and "ro" not in flags:
-                    return
+                if (target == volume and fields[separator + 1] in LOCAL_FILESYSTEMS
+                        and "rw" in flags and not flags & {"ro", "degraded"}):
+                    return fields[separator + 1]
     raise AccessError("The expected writable data mount is unavailable. Refresh Files and try again.")
 
 
@@ -103,36 +107,159 @@ def probe(path, expected, account):
         os._exit(0)
     _, status = os.waitpid(child, 0)
     if status != 0:
-        raise AccessError(f"Review {path!r}. The folder was created, but UID {account.pw_uid} access could not be verified.")
+        raise AccessError(f"Review {path!r}. UID {account.pw_uid} access could not be verified.")
+
+
+@contextmanager
+def _probe_directory(parent, name):
+    os.mkdir(name, 0o700, dir_fd=parent)
+    fd = os.open(name, DIRECTORY | os.O_PATH, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        if (info.st_uid != os.geteuid() or info.st_mode & 0o077 or mount_id(fd) != mount_id(parent)):
+            raise AccessError("The storage test directory changed.")
+        try:
+            yield fd
+        finally:
+            if os.path.samestat(info, os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                os.rmdir(name, dir_fd=parent)
+            else:
+                raise AccessError("The storage test directory was replaced.")
+    finally:
+        os.close(fd)
 
 
 def verify_operations(folder_fd):
+    if not os.access(f"/proc/self/fd/{folder_fd}", os.R_OK | os.W_OK | os.X_OK):
+        raise AccessError("The SSH account cannot read, write and traverse the storage directory.")
     scratch = ".nexora-access-" + secrets.token_hex(12)
-    os.mkdir(scratch, 0o700, dir_fd=folder_fd)
-    fd = os.open(scratch, DIRECTORY, dir_fd=folder_fd)
-    try:
-        os.mkdir("destination", 0o700, dir_fd=fd)
-        destination = os.open("destination", DIRECTORY, dir_fd=fd)
+    with _probe_directory(folder_fd, scratch) as fd, _probe_directory(fd, "destination") as destination:
+        file = os.open("create", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        directory, name = fd, "create"
         try:
-            file = os.open("create", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-            os.close(file)
+            try:
+                os.write(file, b"Nexora storage access check")
+            finally:
+                os.close(file)
             os.rename("create", "renamed", src_dir_fd=fd, dst_dir_fd=fd)
+            name = "renamed"
             os.rename("renamed", "moved", src_dir_fd=fd, dst_dir_fd=destination)
-            os.unlink("moved", dir_fd=destination)
+            directory, name = destination, "moved"
         finally:
-            for directory, name in ((fd, "create"), (fd, "renamed"), (destination, "moved")):
-                try:
-                    os.unlink(name, dir_fd=directory)
-                except FileNotFoundError:
-                    pass
-            os.close(destination)
-    finally:
+            os.unlink(name, dir_fd=directory)
+
+
+def _tool(*args, fd=None, data=None):
+    try:
+        result = subprocess.run(args, input=data, capture_output=True, encoding="utf-8", timeout=10,
+                                env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C.UTF-8"},
+                                pass_fds=() if fd is None else (fd,))
+    except (subprocess.TimeoutExpired, UnicodeError) as exc:
+        raise AccessError("Unable to verify storage identity or permissions.") from exc
+    if result.returncode:
+        raise AccessError(f"{os.path.basename(args[0])} could not verify or configure the storage mount.")
+    return result.stdout
+
+
+def mount_identity(volume, expected):
+    """Read an exact writable mount, rejecting aliases of system and other non-data filesystems."""
+    if not valid_volume(volume) or type(expected) is not int or expected <= 0:
+        raise AccessError("Choose a mounted local data volume.")
+    raw = _tool("/usr/bin/findmnt", "--json", "--list", "--types", ",".join(sorted(LOCAL_FILESYSTEMS)),
+                "--output", "TARGET,FSTYPE,UUID,FSROOT,OPTIONS,ID")
+    try:
+        rows = json.loads(raw)["filesystems"]
+        row, = [entry for entry in rows if entry["target"] == volume]
+        identity = UUID(row["uuid"])
+        fsid = str(identity)
+        root = row["fsroot"]
+        flags = set(row["options"].split(","))
+        if (not identity.int or int(row["id"]) != expected or row["fstype"] not in LOCAL_FILESYSTEMS
+                or not root.startswith("/") or CONTROL.search(root) or "rw" not in flags
+                or flags & {"ro", "degraded", "noacl"} or (row["fstype"] != "btrfs" and root != "/")
+                or any(other is not row and (other.get("uuid") or "").lower() == fsid
+                       and (other["fsroot"] == root or not valid_volume(other["target"])) for other in rows)):
+            raise ValueError
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise AccessError("The writable data filesystem UUID, mount or subvolume could not be verified.") from exc
+    return fsid, root
+
+
+def access_acl(fd):
+    """Numeric access entries only. Default (inheritance) ACLs are separate."""
+    raw = _tool("/usr/bin/getfacl", "-acnpE", "--", f"/proc/self/fd/{fd}", fd=fd)
+    entries = {}
+    for line in raw.splitlines():
+        if not line:
+            continue
+        match = re.fullmatch(r"((?:user|group):[0-9]*|(?:mask|other):):([r-][w-][x-])", line)
+        if not match or match[1] in entries:
+            raise AccessError("Unexpected access ACL.")
+        entries[match[1]] = match[2]
+    if not {"user:", "group:", "other:"}.issubset(entries):
+        raise AccessError("Incomplete access ACL.")
+    return entries
+
+
+def _with_user(entries, uid):
+    # Opening the mask without reducing previously masked entries would silently
+    # grant rights to unrelated users or groups.
+    updated = entries.copy()
+    mask = entries.get("mask:", "rwx")
+    for key, rights in entries.items():
+        if key.startswith("group:") or (key.startswith("user:") and key != "user:"):
+            updated[key] = "".join(bit if bit == allowed else "-" for bit, allowed in zip(rights, mask))
+    updated[f"user:{uid}"] = "rwx"
+    updated["mask:"] = "rwx"
+    return updated
+
+
+def _set_acl(fd, entries):
+    body = "".join(f"{key}:{rights}\n" for key, rights in entries.items())
+    _tool("/usr/bin/setfacl", "--no-mask", "--set-file=-", "--", f"/proc/self/fd/{fd}", fd=fd, data=body)
+
+
+def grant_root(volume, expected, account, fsid, subvolume):
+    """Only touch the pinned mount's access ACL. Callers serialize storage operations."""
+    if not valid_volume(volume) or type(expected) is not int or expected <= 0:
+        raise AccessError("Choose a mounted local data volume.")
+    with open_directory(volume) as fd:
+        def check():
+            filesystem = verify_mount(fd, volume, expected)
+            if filesystem == "btrfs" and os.fstat(fd).st_ino != 256:
+                raise AccessError("Storage access requires a Btrfs subvolume root.")
+            if mount_identity(volume, expected) != (fsid, subvolume):
+                raise AccessError("Storage UUID or subvolume changed. Refresh Files before retrying.")
+
+        check()
+        info = os.fstat(fd)
+        if info.st_uid != 0:
+            raise AccessError("Access setup requires an administrator-owned mount root.")
+        # Unsupported filesystems must fail before setfacl could fall back to chmod.
         try:
-            os.rmdir("destination", dir_fd=fd)
-        except FileNotFoundError:
-            pass
-        os.close(fd)
-        os.rmdir(scratch, dir_fd=folder_fd)
+            os.getxattr(f"/proc/self/fd/{fd}", "system.posix_acl_access")
+        except OSError as exc:
+            if exc.errno != errno.ENODATA:
+                raise
+        original = access_acl(fd)
+        updated = _with_user(original, account.pw_uid)
+        check()
+        if access_acl(fd) != original:
+            raise AccessError("Storage permissions changed during access setup.")
+        try:
+            if original != updated:
+                _set_acl(fd, updated)
+            if access_acl(fd) != updated:
+                raise AccessError("The new storage ACL could not be verified.")
+            check()
+            probe(volume, expected, account)
+            check()
+        except BaseException:
+            # A detached descriptor still names the original filesystem, never
+            # the backing directory. Do not overwrite a concurrent ACL edit.
+            if original != updated and access_acl(fd) == updated:
+                _set_acl(fd, original)
+            raise
 
 
 def grant(volume, expected, account, folder):

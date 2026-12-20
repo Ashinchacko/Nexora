@@ -25,6 +25,8 @@ internal data class PhoneTransfer(
     val remote: TransferEndpoint,
     val uri: String,
     val tree: Boolean = false,
+    val sourceTree: String? = null,
+    val parentKey: String? = null,
     val document: String? = null,
     val publishing: Boolean = false,
     val size: Long,
@@ -40,6 +42,7 @@ internal data class PhoneTransfer(
     val cleanup: Boolean = false,
     val restart: Boolean = false,
 ) {
+    val grantUri get() = sourceTree ?: uri
     val terminal get() = state in setOf("succeeded", "cancelled", "skipped")
     val pending get() = state in setOf("queued", "running", "waiting", "cancelling", "restarting")
     val actions: List<TransferAction> get() = buildList {
@@ -73,7 +76,7 @@ internal data class PhoneTransfer(
 
     fun encode() = JSONObject().put("id", id).put("upload", upload).put("archive", archive)
         .put("name", name).put("path", remote.path).put("mount", remote.mountId).put("identity", remote.identity)
-        .put("uri", uri).put("tree", tree).put("document", document).put("publishing", publishing)
+        .put("uri", uri).put("tree", tree).put("sourceTree", sourceTree).put("parentKey", parentKey).put("document", document).put("publishing", publishing)
         .put("size", size).put("offset", offset).put("sha256", sha256).put("prefix", prefix)
         .put("state", state).put("error", error).put("created", created).put("updated", updated)
         .put("nextTry", nextTry).put("failures", failures).put("cleanup", cleanup).put("restart", restart)
@@ -83,7 +86,8 @@ internal data class PhoneTransfer(
             PhoneTransfer(
                 id = string("id"), upload = boolean("upload"), archive = boolean("archive"), name = string("name"),
                 remote = TransferEndpoint(string("path"), integer("mount"), opt("identity") as? String),
-                uri = string("uri"), tree = boolean("tree"), document = opt("document") as? String,
+                uri = string("uri"), tree = boolean("tree"), sourceTree = opt("sourceTree") as? String,
+                parentKey = opt("parentKey") as? String, document = opt("document") as? String,
                 publishing = boolean("publishing"), size = integer("size"), offset = integer("offset"),
                 sha256 = opt("sha256") as? String, prefix = opt("prefix") as? String,
                 state = string("state"), error = opt("error") as? String, created = integer("created"),
@@ -92,6 +96,8 @@ internal data class PhoneTransfer(
             ).also {
                 require(UUID.fromString(it.id).toString() == it.id && it.size in 0..MAX_TRANSFER_SIZE && it.offset in 0..it.size)
                 require(SftpPathPolicy.allowed(it.remote.path) && it.remote.mountId > 0 && it.uri.startsWith("content://"))
+                require(it.sourceTree == null || it.upload && it.sourceTree.startsWith("content://") && it.parentKey != null)
+                require(it.parentKey == null || it.upload && FOLDER_INODE_KEY.matches(it.parentKey))
                 require(it.document == null || it.document.startsWith("content://"))
                 require(!it.upload || !it.archive && !it.tree && validLiveFileName(it.name))
                 require(it.upload || !it.remote.identity.isNullOrEmpty())
@@ -120,7 +126,7 @@ internal class TransferLedger(base: File, pairing: Pairing) {
             if (other == directory || !ledger.isFile) return@any false
             require(ledger.length() in 1..MAX_BYTES)
             JSONObject(ledger.readText()).getJSONArray("items").objects(PhoneTransfer::decode)
-                .any { it.uri == uri && !it.terminal }
+                .any { it.grantUri == uri && !it.terminal }
         } ?: true
     }.getOrDefault(true)
 

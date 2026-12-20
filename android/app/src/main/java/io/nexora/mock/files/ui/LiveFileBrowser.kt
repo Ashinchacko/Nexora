@@ -14,6 +14,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import io.nexora.mock.files.live.validLiveFileName
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.Modifier
@@ -293,6 +294,7 @@ internal fun LiveDirectory(
     isCurrent: Boolean = true,
     searchActive: Boolean = false,
     thumbnailFor: (suspend (FileTarget, LiveEntry) -> android.graphics.Bitmap?)? = null,
+    canAdminister: (FileTarget, LiveEntry) -> Boolean = { _, _ -> false },
 ) {
     LazyVerticalGrid(
         columns = if (grid) GridCells.Adaptive(145.dp) else GridCells.Fixed(1),
@@ -339,12 +341,14 @@ internal fun LiveDirectory(
                             if (writable) {
                                 add(LiveFileAction.Cut)
                                 add(LiveFileAction.Duplicate)
+                                if (entry.kind == RemoteEntryKind.File && entry.name.endsWith(".zip", ignoreCase = true) &&
+                                    validLiveFileName(entry.name.dropLast(4))) add(LiveFileAction.Extract)
                                 if (entry.kind == RemoteEntryKind.File && supportedTextPreview(entry.name)) add(LiveFileAction.Edit)
                             }
                         }
-                        if (writableOperations) add(LiveFileAction.Permissions)
                         if (writable && entry.kind in setOf(RemoteEntryKind.File, RemoteEntryKind.Directory, RemoteEntryKind.Link))
                             add(LiveFileAction.Delete)
+                        if (canAdminister(target, entry)) add(LiveFileAction.Administrator)
                     }.map { it to { action(it, target, entry) } }
                 }.orEmpty(),
                 compact = true,
@@ -382,8 +386,9 @@ internal enum class LiveFileAction(val label: String, val mark: Mark) {
     Cut("Cut", Mark.Transfer),
     Duplicate("Duplicate", Mark.Plus),
     Edit("Edit text", Mark.Script),
-    Permissions("Manage permissions", Mark.Config),
+    Extract("Extract ZIP", Mark.Transfer),
     Delete("Delete permanently", Mark.Close),
+    Administrator("Administrator actions", Mark.Config),
 }
 
 @Composable

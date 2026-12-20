@@ -7,31 +7,13 @@ import tempfile
 
 from common import StorageError, run
 import pool
+import storage_access
 
 
 STORAGE = Path("/Storage")
 COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 PROFILES = {"single": ("single", "dup"), "raid1": ("raid1", "raid1"), "raid10": ("raid10", "raid10")}
-PROBE = """import os, sys, tempfile
-fd = os.open(sys.argv[1], os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
-info = os.fstat(fd)
-if (info.st_dev, info.st_ino) != (int(sys.argv[2]), int(sys.argv[3])):
-    raise RuntimeError("Storage directory changed")
-os.fchdir(fd)
-with tempfile.TemporaryDirectory(prefix=".nexora-access-", dir=".") as folder:
-    source = os.path.join(folder, "created")
-    renamed = os.path.join(folder, "renamed")
-    subfolder = os.path.join(folder, "folder")
-    os.mkdir(subfolder)
-    moved = os.path.join(subfolder, "moved")
-    with open(source, "xb") as stream:
-        stream.write(b"Nexora storage access check")
-    os.rename(source, renamed)
-    os.rename(renamed, moved)
-    os.unlink(moved)
-    os.rmdir(subfolder)
-"""
 
 
 def _local_account(name):
@@ -146,7 +128,14 @@ def _fd_mount_id(descriptor):
 
 
 def _ensure_empty_target(target):
-    STORAGE.mkdir(mode=0o755, exist_ok=True)
+    try:
+        STORAGE.mkdir(mode=0o755)
+    except FileExistsError:
+        pass
+    else:
+        # The worker runs under umask 0077. Only the newly created parent
+        # needs normal traversal, never relax an existing directory.
+        STORAGE.chmod(0o755)
     pool._directory(STORAGE)
     target.mkdir(mode=0o000)
     pool._check(pool._directory(target) and not any(target.iterdir()), "The mount directory is unsafe.")
@@ -168,27 +157,11 @@ def _ensure_empty_target(target):
 
 def _configure_access(target, fsid, root, mount_id, account):
     uid, gid = _local_account(account)
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    descriptor = os.open(target, flags)
     try:
-        info = os.fstat(descriptor)
-        pool._check(pool._mounted(target, fsid, root) == mount_id
-                    and _fd_mount_id(descriptor) == int(mount_id) and info.st_uid == 0
-                    and not info.st_mode & 0o022, "Storage mount switched before access setup.")
-        os.fchmod(descriptor, 0o755)
-        os.mkdir("data", 0o700, dir_fd=descriptor)
-        directory = os.open("data", flags, dir_fd=descriptor)
-        try:
-            pool._check(_fd_mount_id(directory) == int(mount_id), "Storage data directory changed.")
-            os.fchown(directory, uid, gid)
-            identity = os.fstat(directory)
-        finally:
-            os.close(directory)
-        run("runuser", "-u", account, "--", "/usr/bin/python3", "-I", "-B", "-c", PROBE,
-            str(target / "data"), str(identity.st_dev), str(identity.st_ino))
-        pool._check(pool._mounted(target, fsid, root) == mount_id, "Storage mount switched during access verification.")
-    finally:
-        os.close(descriptor)
+        selected = storage_access.account_for(account, uid, gid)
+        storage_access.grant_root(str(target), int(mount_id), selected, fsid, root)
+    except (storage_access.AccessError, KeyError) as exc:
+        raise StorageError(f"Could not verify storage root access: {exc}") from exc
 
 
 def complete_mount(plan, fsid, paths, progress):
@@ -253,7 +226,7 @@ def complete_mount(plan, fsid, paths, progress):
             pool._check(0 <= available <= total and total > 0, "Invalid filesystem capacity.")
             pool._check(pool._mounted(target, fsid, root) == mount_id and pool._read_fstab()[0] == updated,
                         "Mount or fstab changed during verification.")
-            return {"total": total, "available": available, "data_path": str(target / "data")}
+            return {"total": total, "available": available, "data_path": str(target)}
     except BaseException:
         if not candidate.exists():
             pool._check(pool._read_fstab()[0] == updated, f"fstab changed. Review {backup} manually.")

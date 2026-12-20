@@ -228,6 +228,51 @@ class RecoveryTest(RecoveryFixture):
         self.rejected(["missing"], "archive", **key)
         self.assertFalse(path.exists())
 
+    def test_zip_extraction_publishes_only_complete_tree(self):
+        source = self.base / "archive.zip"
+        with zipfile.ZipFile(source, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("nested/folder/file", b"extracted")
+            archive.writestr("empty/", b"")
+            archive.writestr("empty-file", b"")
+        target = self.base / "output"
+        args = self.arguments(source, destination=str(target), destinationMountId=self.mid)
+        self.assertEqual(self.call("extract", **args)["job"]["status"], "queued")
+        self.assertFalse(target.exists())
+        self.worker(args["jobId"])
+        result = self.call("job", jobId=args["jobId"])["job"]
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["bytes"], 9)
+        self.assertEqual((target / "nested/folder/file").read_bytes(), b"extracted")
+        self.assertTrue((target / "empty").is_dir())
+        self.assertEqual((target / "empty-file").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.call("extract", **args)["job"], result)
+
+    def test_zip_extraction_rejects_unsafe_entries_and_existing_destinations(self):
+        source = self.base / "archive.zip"
+        target = self.base / "output"
+        for member in ("../outside", "/outside", ".ssh/copy", "folder\\outside"):
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("okay", b"staged")
+                archive.writestr(member, b"unsafe")
+            self.run_job("extract", self.arguments(source, destination=str(target), destinationMountId=self.mid),
+                         status="failed")
+            self.assertFalse(target.exists())
+            self.assertEqual(set(self.base.iterdir()), {source})
+        link = zipfile.ZipInfo("unsafe-link")
+        link.create_system = 3
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr(link, "other")
+        self.run_job("extract", self.arguments(source, destination=str(target), destinationMountId=self.mid),
+                     status="failed")
+        self.assertFalse(target.exists())
+
+        target.write_bytes(b"keep")
+        args = self.arguments(source, destination=str(target), destinationMountId=self.mid)
+        self.rejected(["conflict"], "extract", **args)
+        self.rejected(["invalid"], "extract", **args, conflict="replace")
+        self.assertEqual(target.read_bytes(), b"keep")
+
     def test_zip_cancel_while_queued_unsafe_name_and_substitution(self):
         args = self.arguments(self.base)
         self.call("zip", **args)
@@ -327,6 +372,23 @@ class UploadTest(RecoveryFixture):
         self.rejected(["invalid"], "upload_cancel", **self.key, offset=0)
         self.rejected(["missing"], "upload_status", **self.key)
         self.assertFalse(self.private.exists())
+
+    def test_folder_upload_binds_the_parent_before_creating_staging(self):
+        parent = self.base / "subfolder"
+        parent.mkdir()
+        target = parent / "upload"
+        info = parent.stat()
+        key = f"{info.st_dev}:{info.st_ino}"
+        args = dict(self.args, path=str(target), parentKey=key)
+        parent.rename(self.base / "old-folder")
+        parent.mkdir()
+        self.rejected(["changed"], "upload_begin", **args)
+        self.assertEqual(list(parent.iterdir()), [])
+        replacement = parent.stat()
+        args["parentKey"] = f"{replacement.st_dev}:{replacement.st_ino}"
+        self.assertEqual(self.call("upload_begin", **args)["offset"], 0)
+        self.assertEqual(self.call("upload_cancel", **self.key)["status"], "cancelled")
+        self.assertEqual(list(parent.iterdir()), [])
 
     def test_resume_duplicate_chunk_full_verification_and_commit_replay(self):
         self.assertEqual(self.call("upload_begin", **self.args)["offset"], 0)

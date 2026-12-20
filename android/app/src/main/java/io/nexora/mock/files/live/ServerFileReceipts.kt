@@ -17,7 +17,7 @@ internal class ServerFileReceipts(private val context: Context, pairing: Pairing
     private val file = AtomicFile(File(context.noBackupFilesDir, "files-requests/$key.json"))
 
     @Synchronized
-    fun create(operation: String, path: String, destination: String?, conflict: String?): String {
+    fun create(operation: String, path: String, destination: String?, conflict: String?, administrator: Boolean = false): LiveFileJob {
         val entries = load()
         if (entries.count { it.optString("status") in setOf("unconfirmed", "queued", "running") } >= 48) {
             throw LiveFilesFailure("busy", "Resolve outstanding Files requests before submitting more.")
@@ -26,10 +26,12 @@ internal class ServerFileReceipts(private val context: Context, pairing: Pairing
         val now = System.currentTimeMillis()
         val task = JSONObject().put("jobId", id).put("op", operation).put("path", path)
             .put("destination", destination ?: JSONObject.NULL).put("conflict", conflict ?: JSONObject.NULL)
+            .put("administrator", administrator)
             .put("status", "unconfirmed").put("bytes", 0).put("created", now).put("updatedAt", now)
             .put("message", "Waiting to confirm whether the server accepted this operation.")
-        store((listOf(task) + entries).take(96))
-        return id
+        val ongoing = entries.filter { it.optString("status") in setOf("unconfirmed", "queued", "running") }
+        store((listOf(task) + ongoing + entries.filterNot { it in ongoing }).take(96))
+        return checkNotNull(task.sshJob())
     }
 
     @Synchronized
@@ -42,7 +44,9 @@ internal class ServerFileReceipts(private val context: Context, pairing: Pairing
         val now = System.currentTimeMillis()
         if (now - item.optLong("created", now) < 120_000) return
         item.put("status", "interrupted").put("updatedAt", now)
-            .put("message", "No receipt was found. Check both folders before creating a new request.")
+            .put("message", if (item.optBoolean("administrator")) {
+                "No server receipt was found. Inspect the target before creating a new request."
+            } else "No receipt was found. Check both folders before creating a new request.")
         store(entries)
     }
 
@@ -61,7 +65,11 @@ internal class ServerFileReceipts(private val context: Context, pairing: Pairing
                 store(entries)
             }
             "succeeded", "skipped", "failed", "cancelled", "interrupted" -> {
-                store(entries.filterNot { it === item })
+                if (item.optBoolean("administrator")) {
+                    item.put("status", job.state).put("bytes", job.bytes).put("message", job.message ?: JSONObject.NULL)
+                        .put("updatedAt", job.updatedAt ?: System.currentTimeMillis())
+                    store(entries)
+                } else store(entries.filterNot { it === item })
                 val title = when (job.state) {
                     "succeeded" -> "Server file operation completed"
                     "failed", "interrupted" -> "Server file operation needs attention"

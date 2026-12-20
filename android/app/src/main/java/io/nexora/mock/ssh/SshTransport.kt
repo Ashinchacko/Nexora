@@ -196,6 +196,19 @@ internal class SshTransport(context: Context) {
         storageBackgroundAuthorizationCommand(request, prompt)
     }
 
+    fun filesAdminCapabilities(pairing: Pairing, attempt: SshConnectAttempt, allowed: () -> Boolean): String =
+        fixedRequest(pairing, "$filesAdminHelper capabilities", attempt, null, allowed)
+
+    fun filesAdminStatus(pairing: Pairing, id: String, attempt: SshConnectAttempt, allowed: () -> Boolean): String =
+        fixedRequest(pairing, filesAdminStatusCommand(id), attempt, null, allowed)
+
+    fun filesAdminSubmit(
+        pairing: Pairing, payload: ByteArray, attempt: SshConnectAttempt,
+        allowed: () -> Boolean, onPassword: () -> CharArray?,
+    ): String = sudoAuthorization(pairing, attempt, allowed, onPassword) { prompt ->
+        filesAdminSubmitCommand(payload, prompt)
+    }
+
     fun backgroundBackupStatus(
         pairing: Pairing, operationId: String?, attempt: SshConnectAttempt, allowed: () -> Boolean,
     ): String {
@@ -482,6 +495,20 @@ internal class SshTransport(context: Context) {
             override fun log(level: Int, message: String) = Unit
         }
     }
+}
+
+private const val filesAdminHelper = "/usr/local/bin/nexora-files-admin"
+private val filesRequestId = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+internal fun filesAdminStatusCommand(id: String): String {
+    require(filesRequestId.matches(id))
+    return "$filesAdminHelper status $id"
+}
+
+internal fun filesAdminSubmitCommand(payload: ByteArray, prompt: String): String {
+    require(payload.size in 1..16_384 && prompt.matches(Regex("\\[NEXORA_SUDO_[0-9a-f]{32}\\]")))
+    val argument = Base64.getUrlEncoder().withoutPadding().encodeToString(payload)
+    return "/usr/bin/sudo -k -S -p '$prompt' -- $filesAdminHelper submit $argument"
 }
 
 internal fun storageAuthorizationCommand(request: String): String {

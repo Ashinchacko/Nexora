@@ -12,6 +12,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.TextFieldValue
@@ -87,6 +88,97 @@ internal fun rememberLiveUpload(
     }
 }
 
+@Composable
+internal fun rememberLiveFolderUpload(
+    client: FilesDataSource,
+    beginPicker: () -> Boolean,
+    endPicker: () -> Boolean,
+    report: (String) -> Unit,
+    onDone: () -> Unit,
+): (FileTarget) -> Unit {
+    val resolver = LocalContext.current.contentResolver
+    val scope = rememberCoroutineScope()
+    val notify by rememberUpdatedState(report)
+    val refresh by rememberUpdatedState(onDone)
+    var pending by remember(client) { mutableStateOf<Pair<FileTarget, TransferEndpoint>?>(null) }
+    var busy by remember(client) { mutableStateOf(false) }
+    val queue = client.phoneTransfers
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        val selected = pending
+        pending = null
+        if (endPicker() && tree != null && selected != null && queue != null) {
+            busy = true
+            scope.launch {
+                var created = false
+                try {
+                    val plan = scanUploadFolder(resolver, tree)
+                    val target = client.transferEndpoint(selected.first)
+                    if (target != selected.second) throw LiveFilesFailure("file_changed", "The destination changed. Choose it again.")
+                    val path = SftpPathPolicy.resolve(target.path, plan.name)
+                    (plan.directories.asSequence() + plan.files.asSequence().map(FolderUploadFile::parts)).forEach { parts ->
+                        SftpPathPolicy.resolve(path, parts.joinToString("/"))
+                    }
+                    val rootEntry = client.mkdir(selected.first, plan.name)
+                    created = true
+                    val root = FileTarget(selected.first.locationId, rootEntry.path)
+                    val endpoint = client.transferEndpoint(root)
+                    if (endpoint.mountId != target.mountId) transferChanged()
+                    val folders = mutableMapOf(emptyList<String>() to (root to endpoint))
+                    suspend fun verify(relative: List<String>): Pair<FileTarget, TransferEndpoint> {
+                        val (folder, original) = folders.getValue(relative)
+                        val current = client.transferEndpoint(folder)
+                        if (current.mountId != target.mountId ||
+                            folderInodeKey(current.identity) != folderInodeKey(original.identity)) transferChanged()
+                        return folder to current
+                    }
+                    for (parts in plan.directories) {
+                        val (parent, _) = verify(parts.dropLast(1))
+                        val entry = client.mkdir(parent, parts.last())
+                        val child = FileTarget(root.locationId, entry.path)
+                        folders[parts] = child to client.transferEndpoint(child)
+                    }
+                    if (plan.files.isEmpty()) notify("Folder created.")
+                    else {
+                        val parents = plan.files.map { it.parts.dropLast(1) }.distinct().associateWith { verify(it).second }
+                        queue.folderUploads(parents, tree, plan.files)
+                        notify("Check Transfers for the folder's files.")
+                    }
+                } catch (failure: LiveFilesFailure) {
+                    notify(if (created) "${fileMessage(failure)} Some folders may already exist." else fileMessage(failure))
+                } catch (_: SecurityException) {
+                    notify("Android denied access to the selected folder.")
+                } catch (_: IllegalArgumentException) {
+                    notify("Android could not read the selected folder.")
+                } finally {
+                    if (created) refresh()
+                    busy = false
+                }
+            }
+        }
+    }
+    return { target ->
+        if (!busy && pending == null && queue != null && client.supportsManagement) {
+            busy = true
+            scope.launch {
+                try {
+                    val endpoint = client.transferEndpoint(target)
+                    if (!beginPicker()) return@launch
+                    pending = target to endpoint
+                    picker.launch(null)
+                } catch (_: android.content.ActivityNotFoundException) {
+                    pending = null
+                    endPicker()
+                    notify("No Android document provider is available.")
+                } catch (failure: LiveFilesFailure) {
+                    notify(fileMessage(failure))
+                } finally {
+                    busy = false
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LiveTransferQueue(client: FilesDataSource, ready: Boolean, dismiss: () -> Unit, onUpdate: () -> Unit) {
@@ -130,9 +222,14 @@ internal fun LiveTransferQueue(client: FilesDataSource, ready: Boolean, dismiss:
                     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         val verb = when (item.operation) {
                             "size" -> "Folder size"
-                            "chown" -> "Change group"
+                            "chown" -> if (item.administrator) "Change ownership" else "Change group"
                             "chmod" -> "Change permissions"
+                            "acl" -> "Change access control"
+                            "mkdir" -> "Create folder"
+                            "create" -> "Create file"
+                            "grant_root" -> "Grant access to mount root"
                             "zip" -> "Create ZIP"
+                            "extract" -> "Extract ZIP"
                             else -> item.operation.replaceFirstChar(Char::uppercaseChar)
                         }
                         val state = when (item.state) {
@@ -144,6 +241,7 @@ internal fun LiveTransferQueue(client: FilesDataSource, ready: Boolean, dismiss:
                             else -> item.state.replaceFirstChar(Char::uppercaseChar)
                         }
                         Text("$verb · $state", style = MaterialTheme.typography.titleSmall)
+                        if (item.administrator) Text("Administrator", style = MaterialTheme.typography.labelMedium)
                         item.name?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                         item.message?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                         if (item.operation == "size" && item.state == "succeeded") {

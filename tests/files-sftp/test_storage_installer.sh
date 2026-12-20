@@ -39,7 +39,7 @@ printf 'Paired-account handoff and declined storage fixtures passed.\n'
 
 checks=0
 ensure_arch_packages() {
-    [[ $* == 'python3 python getfacl acl loginctl systemd systemd-run systemd' ]]
+    [[ $* == 'python3 python getfacl acl setfacl acl findmnt util-linux loginctl systemd systemd-run systemd' ]]
     checks=$((checks + 1))
 }
 as_root() {

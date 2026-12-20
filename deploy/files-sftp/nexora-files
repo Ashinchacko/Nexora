@@ -744,13 +744,59 @@ def make_archive(source, items, job_id, progress, total):
                 raise
 
 
+def extract_archive(source, target, progress):
+    def produce(folder, name):
+        os.mkdir(name, 0o700, dir_fd=folder)
+        with (child(folder, name, target.mid) as directory,
+              open(proc(source.fd), "rb") as data, zipfile.ZipFile(data) as archive):
+            members = archive.infolist()
+            require(len(members) <= MAX_NODES, "limit", "ZIP contains too many entries.")
+            require(sum(member.file_size for member in members) <= UPLOAD,
+                    "limit", "Expanded ZIP exceeds the 64 GiB limit.")
+            seen, created = set(), set()
+            for member in members:
+                path = member.filename.removesuffix("/")
+                require(path and path == member.orig_filename.removesuffix("/") and "\\" not in path and ":" not in path,
+                        "protected", "ZIP contains an unsafe path.")
+                parts = path.split("/")
+                require(len(parts) <= MAX_DEPTH and all(part and part not in (".", "..") for part in parts),
+                        "protected", "ZIP contains an unsafe path.")
+                validate(os.path.join(target.path, path))
+                relative = ""
+                for part in parts:
+                    relative = os.path.join(relative, part)
+                    created.add(relative)
+                    require(len(created) <= MAX_NODES, "limit", "ZIP expands to too many items.")
+                require(path not in seen, "conflict", "ZIP contains duplicate entries.")
+                seen.add(path)
+                mode = stat.S_IFMT(member.external_attr >> 16)
+                require(mode in (0, stat.S_IFDIR if member.is_dir() else stat.S_IFREG) and not member.flag_bits & 1,
+                        "unsupported", "ZIP contains encrypted or unsupported entries.")
+                require(not member.is_dir() or member.file_size == 0, "invalid", "ZIP directory entry contains data.")
+                with contextlib.ExitStack() as stack:
+                    parent = directory
+                    for part in parts if member.is_dir() else parts[:-1]:
+                        with contextlib.suppress(FileExistsError):
+                            os.mkdir(part, 0o700, dir_fd=parent)
+                        parent = stack.enter_context(child(parent, part, target.mid))
+                        changed(stat.S_ISDIR(os.fstat(parent).st_mode))
+                    if not member.is_dir():
+                        with archive.open(member) as incoming, create_file(parent, parts[-1]) as output:
+                            stream(incoming, output, member.file_size, progress)
+                            require(not incoming.read(1), "invalid", "ZIP entry exceeds its declared size.")
+            source.check()
+
+    staged_publish(target, produce)
+
+
+
 def mutate(req, progress=lambda count: None, enqueue=None):
     op, path = req["op"], req["path"]
     policy = req.get("conflict", "fail")
     require(policy in ("fail", "replace", "skip", "keepBoth"))
     table = mount_table()
     with contextlib.ExitStack() as stack:
-        source = Target(stack, path, req.get("mountId"), table, writable=op not in ("copy", "zip", "size"),
+        source = Target(stack, path, req.get("mountId"), table, writable=op not in ("copy", "zip", "size", "extract"),
                         allow_link=op == "delete" and "identity" in req)
         if "_sourceParent" in req:
             changed(req["_sourceParent"] == inode_key(source.parent) and req["_boot"] == boot_id())
@@ -807,7 +853,7 @@ def mutate(req, progress=lambda count: None, enqueue=None):
             permissions(req, source.fd, info, apply=True)
             return dict(path=path, skipped=False)
 
-        if op != "copy":
+        if op not in ("copy", "extract"):
             source.modification()
         if op == "delete":
             if enqueue:
@@ -821,6 +867,20 @@ def mutate(req, progress=lambda count: None, enqueue=None):
         target = Target(stack, destination, req.get("destinationMountId"), table)
         if op == "rename":
             require(source.folder == target.folder and policy == "fail")
+        if op == "extract":
+            require(stat.S_ISREG(info.st_mode) and info.st_size <= UPLOAD and policy != "replace" and
+                    destination != path, "invalid", "Select a ZIP and a new destination folder.")
+            if target.conflict(policy):
+                return enqueue(source, target, skipped=True) if enqueue else dict(path=destination, skipped=True)
+            target.modification()
+            if enqueue:
+                return enqueue(source, target)
+            changed(req["_parent"] == inode_key(target.parent) and target.info is None)
+            try:
+                extract_archive(source, target, progress)
+            except (zipfile.BadZipFile, NotImplementedError) as exc:
+                raise Failure("invalid", "ZIP is damaged or uses an unsupported compression format.") from exc
+            return dict(path=target.path, skipped=False)
         if stat.S_ISDIR(info.st_mode):
             require(not under(target.folder, path), "invalid", "A folder cannot be placed inside itself.")
         require(path != destination or (op == "copy" and policy in ("skip", "keepBoth", "fail")),
@@ -875,19 +935,20 @@ def parse(data):
         "chown": {"ownerUid", "ownerGid", "jobId", "recursive"}, "write": {"size", "sha256"},
         "zip": {"jobId"}, "size": {"jobId"}, "download_info": set(),
         "job": {"jobId"}, "cancel_size": {"jobId"}, "archive": {"jobId"}, "archive_release": {"jobId"},
-        "upload_begin": {"transferId", "size", "sha256", "conflict"},
+        "upload_begin": {"transferId", "size", "sha256", "conflict", "parentKey"},
         "upload_chunk": {"transferId", "size", "offset", "sha256"},
         "upload_status": {"transferId"}, "upload_finish": {"transferId"}, "upload_cancel": {"transferId"},
         "rename": {"destination", "destinationMountId"},
         "copy": {"destination", "destinationMountId", "conflict", "jobId"},
         "move": {"destination", "destinationMountId", "conflict", "jobId"},
+        "extract": {"destination", "destinationMountId", "conflict", "jobId"},
     }
     require(op in fields)
     no_path = ("mounts", "jobs", "inspect", "job", "cancel_size", "archive", "archive_release",
                "upload_status", "upload_chunk", "upload_finish", "upload_cancel")
     base = {"op"} if op in no_path else {"op", "mountId", "path", "identity"}
     require(req.keys() <= (fields[op] | base))
-    if op in ("size", "zip") or req.get("recursive"):
+    if op in ("size", "zip", "extract") or req.get("recursive"):
         require("jobId" in req)
     return req
 
@@ -1095,6 +1156,8 @@ def upload_begin(req, ledger):
     require(policy in ("fail", "replace", "skip", "keepBoth"))
     with contextlib.ExitStack() as stack:
         target = Target(stack, req["path"], req["mountId"], mount_table())
+        if "parentKey" in req:
+            changed(req["parentKey"] == inode_key(target.parent))
         if policy == "replace" or "identity" in req:
             changed(target.info is not None and req.get("identity") == identity(target.info))
         skipped = target.conflict(policy)
@@ -1382,7 +1445,7 @@ def submit(req):
                 task.update(destination=target.path, _parent=inode_key(target.parent),
                             _destination=identity(target.info) if target.info else None,
                             conflict="replace" if target.info else "fail")
-            total = source.info.st_size if target and stat.S_ISREG(source.info.st_mode) else None
+            total = source.info.st_size if target and req["op"] != "extract" and stat.S_ISREG(source.info.st_mode) else None
             job = dict(jobId=job_id, op=req["op"], path=req["path"], destination=task.get("destination", ""),
                        receipt=receipt, requestedDestination=req.get("destination", ""), created=time.time(),
                        status="skipped" if skipped else "queued", bytes=0, message="", total=total)
@@ -1400,7 +1463,8 @@ def submit(req):
         result = mutate(req, enqueue=enqueue)
     if result["job"]["status"] == "queued":
         try:
-            subprocess.run(["/usr/bin/systemd-run", "--user", "--collect", "--quiet",
+            memory = ["--property=MemoryMax=256M"] if req["op"] == "extract" else []
+            subprocess.run(["/usr/bin/systemd-run", "--user", "--collect", "--quiet", *memory,
                             "--unit=nexora-files-" + job_id, "--property=NoNewPrivileges=yes",
                             "--property=UMask=0077", "--", ENTRY, "worker", job_id],
                            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=8, env=ENV)
@@ -1445,7 +1509,7 @@ def worker(job_id):
             last = time.monotonic()
 
     try:
-        require(task["op"] in ("copy", "move", "delete", "chmod", "chown", "zip", "size"))
+        require(task["op"] in ("copy", "move", "delete", "chmod", "chown", "zip", "size", "extract"))
         require(not job.get("released"), "cancelled", "ZIP export cancelled.")
         result = mutate(task, progress)
         status, message = ("skipped" if result["skipped"] else "succeeded"), ""

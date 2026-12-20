@@ -16,7 +16,7 @@ if __name__ == "__main__":
 from common import LABEL, TARGET, SUBVOL, StorageError, run
 from inventory import discover
 from pool import _mounted, create_mount, inspect_existing
-from storage_access import AccessError, account_for, grant
+from storage_access import AccessError, account_for, grant_root
 
 PENDING = Path("/var/lib/nexora-storage/pending.json")
 WARNING = ("WARNING: The selected drives will be reformatted. Existing files, partitions "
@@ -156,10 +156,12 @@ def format_pool(mode, disks):
 def offer_files_access(fsid, username):
     try:
         account = account_for(username)
-        answer = ask(f"Create {TARGET}/Files for SSH user {username} (UID {account.pw_uid}, private mode 0700)? [y/N] ")
+        answer = ask(f"Grant SSH user {username} (UID {account.pw_uid}) read and write access directly at {TARGET}? [y/N] ")
         if answer.strip().lower() not in ("y", "yes"):
             return
-        grant(TARGET, int(_mounted(TARGET, fsid, "/" + SUBVOL)), account, "Files")
+        root = "/" + SUBVOL
+        grant_root(TARGET, int(_mounted(TARGET, fsid, root)), account, fsid, root)
+        print(f"Verified create, rename, move and delete access at {TARGET} for {username}.")
     except (AccessError, StorageError, OSError, ValueError, KeyError, EOFError) as exc:
         print(f"Optional Files access was not verified: {exc}", file=sys.stderr)
 

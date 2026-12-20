@@ -64,17 +64,37 @@ class MountVerificationTest(unittest.TestCase):
             with self.subTest(entry=entry), self.assertRaises(StorageError):
                 mounting._fstab_conflict(entry, target, "Media", UUID)
 
-    def test_access_probe_writes_renames_deletes_only_under_expected_identity(self):
+    def test_access_targets_verified_mount_and_enrolled_account(self):
+        access = mounting.storage_access
+        target = Path(PLAN["target"])
+        with patch.object(mounting, "_local_account", return_value=(1234, 1200)), \
+                patch.object(access, "account_for") as lookup, patch.object(access, "grant_root") as grant:
+            mounting._configure_access(target, UUID, "/files", "17", "arch")
+            lookup.assert_called_once_with("arch", 1234, 1200)
+            grant.assert_called_once_with(str(target), 17, lookup.return_value, UUID, "/files")
+            grant.side_effect = access.AccessError("Mount changed")
+            with self.assertRaisesRegex(StorageError, "Mount changed"):
+                mounting._configure_access(target, UUID, "/files", "17", "arch")
+
+    def test_new_parent_traversable_existing_parent_unchanged(self):
         with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp)
-            info = path.stat()
-            import subprocess
-            command = [sys.executable, "-I", "-B", "-c", mounting.PROBE, temp, str(info.st_dev), str(info.st_ino)]
-            subprocess.run(command, check=True)
-            self.assertEqual(os.listdir(temp), [])
-            failed = subprocess.run([*command[:-1], str(info.st_ino + 1)], capture_output=True)
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertEqual(os.listdir(temp), [])
+            parent = Path(temp) / "Storage"
+            previous = os.umask(0o077)
+            try:
+                with patch.object(mounting, "STORAGE", parent), \
+                        patch.object(mounting.os, "open", side_effect=PermissionError):
+                    # Stop before the root-only backing directory check.
+                    with self.assertRaises(PermissionError):
+                        mounting._ensure_empty_target(parent / "new")
+                    self.assertEqual(parent.stat().st_mode & 0o777, 0o755)
+                    parent.chmod(0o700)
+                    with self.assertRaises(PermissionError):
+                        mounting._ensure_empty_target(parent / "another")
+                    self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
+            finally:
+                os.umask(previous)
+                for target in parent.iterdir():
+                    target.chmod(0o700)
 
     def test_preflight_rejects_relative_target_before_host_queries(self):
         with patch.object(mounting, "run") as run, self.assertRaises(StorageError):
@@ -129,7 +149,7 @@ class MountVerificationTest(unittest.TestCase):
             else:
                 result = mounting.complete_mount(PLAN, UUID, ["/dev/sda"], stages.append)
                 self.assertGreater(result["total"], 0)
-                self.assertEqual(result["data_path"], "/Storage/Media/data")
+                self.assertEqual(result["data_path"], "/Storage/Media")
                 self.assertTrue(fstab.read_bytes().startswith(original))
                 self.assertIn(f"UUID={UUID} /Storage/Media btrfs ".encode(), fstab.read_bytes())
                 self.assertEqual(stages, ["subvolume", "fstab", "mount", "permissions", "verify"])

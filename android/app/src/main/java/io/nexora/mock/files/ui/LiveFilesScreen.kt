@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.nexora.mock.backup.BackupAdministratorDialog
 import io.nexora.mock.design.MotionDestination
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraBottomSheet
@@ -39,7 +40,10 @@ private val navigationSaver = listSaver<List<FileTarget>, String>(
     restore = { values -> values.chunked(2).map { FileTarget(it[0], it[1]) } }
 )
 
-private data class NameChange(val target: FileTarget, val originalName: String? = null, val file: Boolean = false)
+private data class NameChange(
+    val target: FileTarget, val originalName: String? = null, val file: Boolean = false,
+    val administrator: Boolean = false, val reviewedEntry: LiveEntry? = null,
+)
 private data class PasteRequest(val sources: List<FileTarget>, val destination: FileTarget, val move: Boolean)
 private data class FileInspection(val target: FileTarget, val permissions: Boolean = false)
 
@@ -54,7 +58,6 @@ internal fun FilesScreen(
     modifier: Modifier = Modifier,
     beginDocumentPicker: () -> Boolean = { false },
     endDocumentPicker: () -> Boolean = { false },
-    openTerminal: () -> Unit = {},
 ) {
     val localHistory by history.state.collectAsStateWithLifecycle()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -84,7 +87,14 @@ internal fun FilesScreen(
     var searchActive by rememberSaveable(target?.locationId, target?.path) { mutableStateOf(false) }
     var clipboard by rememberSaveable(stateSaver = navigationSaver) { mutableStateOf(emptyList<FileTarget>()) }
     var cut by rememberSaveable { mutableStateOf(false) }
+    var clipboardEntries by remember(client) { mutableStateOf(emptyMap<FileTarget, LiveEntry>()) }
+    var adminClipboard by remember(client) { mutableStateOf<LiveDownload?>(null) }
+    var adminClipboardMove by remember(client) { mutableStateOf(false) }
+    var adminEntry by remember(client, target) { mutableStateOf<LiveDownload?>(null) }
+    var adminReview by remember(client) { mutableStateOf<AdminFileRequest?>(null) }
+    var adminPassword by remember(client) { mutableStateOf<AdminFilesPassword?>(null) }
     var conflict by remember { mutableStateOf<PasteRequest?>(null) }
+    var extractConflict by remember(client, target) { mutableStateOf<LiveDownload?>(null) }
     var delete by remember { mutableStateOf<List<LiveDownload>>(emptyList()) }
     var batchMode by remember { mutableStateOf<List<FileTarget>>(emptyList()) }
     var edit by remember(target) { mutableStateOf<LiveDownload?>(null) }
@@ -254,6 +264,23 @@ internal fun FilesScreen(
     val currentBrowseIssue = browseIssue
     val currentPage = page
     val contentAllowed = client.supportsContent && canList && freshPage
+    var adminAvailable by remember(client, canList) { mutableStateOf(false) }
+    val supportsManagement = client.supportsManagement
+    LaunchedEffect(client, canList, supportsManagement, catalogRevision) {
+        if (!canList || !supportsManagement) return@LaunchedEffect
+        adminAvailable = client.adminAvailable()
+    }
+    LaunchedEffect(foreground) {
+        if (!foreground) {
+            adminReview = null
+            adminEntry = null
+            adminClipboard = null
+            adminPassword?.answer(null)
+        }
+    }
+    LaunchedEffect(canList) {
+        if (!canList) adminReview = null
+    }
     var managedFolder by remember(client, target, revision, canList) { mutableStateOf<FileTarget?>(null) }
     LaunchedEffect(client, target, location, canList, freshPage, revision) {
         managedFolder = null
@@ -293,7 +320,12 @@ internal fun FilesScreen(
     val writable = canList && freshPage && currentPage?.writable == true
     val management = client.supportsManagement && canList && freshPage
     val mutableRows = management && currentPage?.canRename == true && scanQuery == null && !changing
+    val adminFolder = adminAvailable && management && currentPage?.filesystemReadOnly == false &&
+        target != null && location != null && adminFolderPath(location.absolutePath(target))
+    val adminCreate = adminAvailable && management && currentPage?.filesystemReadOnly == false &&
+        target != null && location != null && adminCreationParent(location.absolutePath(target))
     val upload = rememberLiveUpload(client, beginDocumentPicker, endDocumentPicker, ::notice, ::refresh)
+    val uploadFolder = rememberLiveFolderUpload(client, beginDocumentPicker, endDocumentPicker, ::notice, ::refresh)
     val favoriteTargets = localHistory.favorites.mapTo(mutableSetOf()) { it.target }
     val selectedInfo = info
     val directoryKey = target?.let { "${it.locationId}:${it.path}" } ?: "files-home"
@@ -309,10 +341,37 @@ internal fun FilesScreen(
     }
 
     fun queueClipboard(sources: List<FileTarget>, move: Boolean) {
+        adminClipboard = null
         clipboard = sources.distinct().take(50)
+        clipboardEntries = (if (scanQuery == null) currentPage?.entries.orEmpty() else scan?.matches.orEmpty())
+            .associateBy { FileTarget(target?.locationId.orEmpty(), it.path) }.filterKeys { it in clipboard }
         cut = move
         selection = emptySet()
         notice("${clipboard.size} selected for ${if (move) "move" else "copy"}.")
+    }
+
+    fun canAdminister(file: FileTarget, entry: LiveEntry): Boolean =
+        adminFolder && scanQuery == null && !changing && entry.kind in setOf(RemoteEntryKind.Directory, RemoteEntryKind.File) &&
+            locations.firstOrNull { it.id == file.locationId }?.absolutePath(file)?.let { path ->
+                adminItemPath(path) && locations.none { it.mountPath == path }
+            } == true
+
+    fun prepareAdmin(change: AdminFileChange) {
+        if (changing || !management || !adminAvailable || adminReview != null) return
+        changing = true
+        scope.launch {
+            try {
+                val prepared = client.prepareAdmin(change)
+                currentCoroutineContext().ensureActive()
+                changeError = null
+                adminReview = prepared
+            } catch (failure: LiveFilesFailure) {
+                disconnected(failure)
+                notice(fileMessage(failure))
+            } finally {
+                changing = false
+            }
+        }
     }
 
     fun paste(request: PasteRequest, policy: FileConflict = FileConflict.Ask, fromClipboard: Boolean = true) {
@@ -365,14 +424,50 @@ internal fun FilesScreen(
         }
     }
 
+    fun pasteHere(destination: FileTarget) {
+        val adminItem = adminClipboard ?: if (writable) null else clipboard.singleOrNull()?.let { source ->
+            clipboardEntries[source]?.let { LiveDownload(source, it) }
+        }
+        if (adminItem != null && adminFolder) {
+            val move = if (adminClipboard == null) cut else adminClipboardMove
+            prepareAdmin(AdminFileChange(
+                if (move) AdminFileOperation.Move else AdminFileOperation.Copy, adminItem.target, adminItem.entry,
+                destinationFolder = destination,
+            ))
+        } else if (writable && adminClipboard == null) paste(PasteRequest(clipboard, destination, cut))
+    }
+
+    fun extractZip(item: LiveDownload, policy: FileConflict = FileConflict.Ask) {
+        if (!management || !writable || changing) return
+        changing = true
+        scope.launch {
+            try {
+                val result = client.enqueueExtract(item.target, item.entry, policy)
+                if (result.jobId != null) showTransfers = true
+                if (result.skipped) notice("ZIP extraction skipped.")
+            } catch (failure: LiveFilesFailure) {
+                if (failure.code == "conflict" && policy == FileConflict.Ask) {
+                    extractConflict = item
+                } else {
+                    if (failure.code == "unconfirmed") showTransfers = true
+                    notice(fileMessage(failure))
+                    disconnected(failure)
+                }
+            } finally {
+                changing = false
+            }
+        }
+    }
+
     fun fileAction(action: LiveFileAction, file: FileTarget, entry: LiveEntry) {
         when (action) {
             LiveFileAction.Copy -> queueClipboard(listOf(file), false)
             LiveFileAction.Cut -> queueClipboard(listOf(file), true)
             LiveFileAction.Duplicate -> target?.let { paste(PasteRequest(listOf(file), it, false), FileConflict.KeepBoth, false) }
             LiveFileAction.Edit -> edit = LiveDownload(file, entry)
-            LiveFileAction.Permissions -> info = FileInspection(file, permissions = true)
+            LiveFileAction.Extract -> extractZip(LiveDownload(file, entry))
             LiveFileAction.Delete -> delete = listOf(LiveDownload(file, entry))
+            LiveFileAction.Administrator -> adminEntry = LiveDownload(file, entry)
         }
     }
     LaunchedEffect(directoryKey) {
@@ -460,13 +555,17 @@ internal fun FilesScreen(
                                     canFavorite = currentPage != null
                                 )
                             }
-                            if (clipboard.isNotEmpty()) {
+                            if (clipboard.isNotEmpty() || adminClipboard != null) {
                                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Text("${clipboard.size} to ${if (cut) "move" else "copy"}", Modifier.weight(1f),
+                                    val count = if (adminClipboard != null) 1 else clipboard.size
+                                    val move = if (adminClipboard != null) adminClipboardMove else cut
+                                    val canPaste = if (adminClipboard != null) adminFolder else
+                                        writable || adminFolder && clipboard.size == 1 && clipboard.single() in clipboardEntries
+                                    Text("$count to ${if (move) "move" else "copy"}", Modifier.weight(1f),
                                         style = MaterialTheme.typography.labelMedium)
-                                    MotionTextButton(enabled = management && writable && !changing,
-                                        onClick = { paste(PasteRequest(clipboard, target, cut)) }) { Text("Paste here") }
-                                    Tool(Mark.Close, "Cancel clipboard", { clipboard = emptyList() })
+                                    MotionTextButton(enabled = management && canPaste && !changing,
+                                        onClick = { pasteHere(target) }) { Text("Paste here") }
+                                    Tool(Mark.Close, "Cancel clipboard", { clipboard = emptyList(); adminClipboard = null })
                                 }
                             }
 
@@ -576,6 +675,7 @@ internal fun FilesScreen(
                                             isCurrent = freshPage && (scanQuery == null || scan != null),
                                             searchActive = searchActive,
                                             thumbnailFor = if (contentAllowed) {{ file, entry -> thumbnails.get(client, file, entry) }} else null,
+                                            canAdminister = ::canAdminister,
                                         )
                                         }
                                     }
@@ -592,7 +692,7 @@ internal fun FilesScreen(
             }
         }
 
-        if (writable && target != null && selection.isEmpty()) {
+        if ((writable || adminCreate) && target != null && selection.isEmpty()) {
             MotionFloatingActionButton(
                 onClick = { if (!changing) addMenu = true },
                 shape = RoundedCornerShape(17.dp),
@@ -613,15 +713,20 @@ internal fun FilesScreen(
         }
     }
 
-    if (addMenu && target != null) NexoraBottomSheet(onDismissRequest = { addMenu = false }) {
+    if (addMenu && target != null && (writable || adminCreate)) NexoraBottomSheet(onDismissRequest = { addMenu = false }) {
         DropdownMenuItem(text = { Text("New folder") }, leadingIcon = { Glyph(Mark.Folder) },
-            onClick = { addMenu = false; change = NameChange(target) })
+            onClick = { addMenu = false; change = NameChange(target, administrator = !writable, reviewedEntry = currentPage?.directory) })
         DropdownMenuItem(text = { Text("New file") }, leadingIcon = { Glyph(Mark.File) }, enabled = management,
-            onClick = { addMenu = false; change = NameChange(target, file = true) })
-        DropdownMenuItem(text = { Text("Upload files") }, leadingIcon = { Glyph(Mark.Transfer) }, enabled = management,
+            onClick = { addMenu = false; change = NameChange(target, file = true, administrator = !writable, reviewedEntry = currentPage?.directory) })
+        DropdownMenuItem(text = { Text("Upload files") }, leadingIcon = { Glyph(Mark.Transfer) }, enabled = management && writable,
             onClick = { addMenu = false; upload(target) })
-        if (clipboard.isNotEmpty()) DropdownMenuItem(text = { Text("Paste here") }, leadingIcon = { Glyph(Mark.Link) },
-            enabled = management, onClick = { addMenu = false; paste(PasteRequest(clipboard, target, cut)) })
+        DropdownMenuItem(text = { Text("Upload folder") }, leadingIcon = { Glyph(Mark.Transfer) }, enabled = management && writable,
+            onClick = { addMenu = false; uploadFolder(target) })
+        if (clipboard.isNotEmpty() || adminClipboard != null) DropdownMenuItem(text = { Text("Paste here") },
+            leadingIcon = { Glyph(Mark.Link) },
+            enabled = management && if (adminClipboard != null) adminFolder else
+                writable || adminFolder && clipboard.size == 1 && clipboard.single() in clipboardEntries,
+            onClick = { addMenu = false; pasteHere(target) })
     }
 
     if (sortDialog) {
@@ -652,21 +757,99 @@ internal fun FilesScreen(
 
     if (selectedInfo != null) {
         LiveInfoDialog(
-            openTerminal = openTerminal,
             client = client,
             target = selectedInfo.target,
             location = locations.firstOrNull { it.id == selectedInfo.target.locationId },
-            ready = foreground && catalog != null,
+            ready = foreground && catalog != null && catalogIssue == null,
             dismiss = { info = null },
             onFailure = ::disconnected,
             permissions = selectedInfo.permissions,
             onChanged = ::refresh,
-            copyToClipboard = ::copyText,
+            administrator = adminAvailable && management,
+            onAdministrator = { request ->
+                info = null
+                prepareAdmin(request)
+            },
             onLoaded = { entry ->
                 val name = locations.firstOrNull { it.id == selectedInfo.target.locationId }?.nameFor(selectedInfo.target) ?: entry.name
                 saveHistory { history.record(LiveBookmark(selectedInfo.target, name, entry.directory)) }
             }
         )
+    }
+
+    adminEntry?.let { item ->
+        if (canAdminister(item.target, item.entry)) NexoraBottomSheet(onDismissRequest = { adminEntry = null }) {
+            fun clipboard(move: Boolean) {
+                adminEntry = null
+                clipboard = emptyList()
+                adminClipboard = item
+                adminClipboardMove = move
+                notice(if (move) "Select a destination for the administrator move."
+                    else "Select a destination for the administrator copy.")
+            }
+            DropdownMenuItem(text = { Text("Rename") }, onClick = {
+                adminEntry = null
+                change = NameChange(item.target, item.entry.name, administrator = true, reviewedEntry = item.entry)
+            })
+            DropdownMenuItem(text = { Text("Copy") }, onClick = { clipboard(false) })
+            DropdownMenuItem(text = { Text("Move") }, onClick = { clipboard(true) })
+            DropdownMenuItem(text = { Text("Manage permissions") }, onClick = {
+                adminEntry = null
+                info = FileInspection(item.target, permissions = true)
+            })
+            DropdownMenuItem(text = { Text("Delete permanently", color = MaterialTheme.colorScheme.error) }, onClick = {
+                adminEntry = null
+                prepareAdmin(AdminFileChange(AdminFileOperation.Delete, item.target, item.entry))
+            })
+        }
+    }
+    adminReview?.takeIf { foreground && adminAvailable && management }?.let { request ->
+        AdminFileReview(request, client.administratorAccount, dismiss = { adminReview = null }) {
+            adminReview = null
+            val exchange = AdminFilesPassword()
+            adminPassword = exchange
+            changing = true
+            scope.launch {
+                try {
+                    val accepted = client.submitAdmin(request, exchange::receive)
+                    currentCoroutineContext().ensureActive()
+                    if (request.change.operation == AdminFileOperation.Move && accepted.state in setOf("queued", "running", "succeeded")) {
+                        adminClipboard = null
+                        clipboard = clipboard - request.change.target
+                    }
+                    refresh()
+                    if (accepted.state != "succeeded") showTransfers = true
+                    notice(when (accepted.state) {
+                        "succeeded" -> "Administrator operation completed."
+                        "failed", "interrupted" -> accepted.message ?: "Administrator operation needs attention."
+                        else -> "Administrator request accepted."
+                    })
+                } catch (failure: LiveFilesFailure) {
+                    disconnected(failure)
+                    if (failure.code == "unconfirmed") {
+                        adminClipboard = null
+                        clipboard = emptyList()
+                        showTransfers = true
+                    }
+                    notice(fileMessage(failure))
+                } finally {
+                    exchange.answer(null)
+                    adminPassword = null
+                    changing = false
+                }
+            }
+        }
+    }
+    adminPassword?.let { exchange ->
+        val awaiting by exchange.awaiting.collectAsStateWithLifecycle()
+        if (foreground && awaiting) BackupAdministratorDialog(client.administratorAccount, exchange::answer, purpose = "Files operation")
+    }
+
+    extractConflict?.let { item ->
+        LiveConflictDialog(item.entry.name.dropLast(4), dismiss = { extractConflict = null }, allowReplace = false) { policy ->
+            extractConflict = null
+            extractZip(item, policy)
+        }
     }
 
     conflict?.let { pending ->
@@ -754,8 +937,11 @@ internal fun FilesScreen(
     }
 
     change?.let { request ->
-        val submitAllowed = target?.locationId == request.target.locationId &&
-            if (request.originalName == null) writable && (!request.file || management) else mutableRows
+        val submitAllowed = target?.locationId == request.target.locationId && when {
+            request.administrator -> if (request.originalName == null) adminCreate else adminFolder
+            request.originalName == null -> writable && (!request.file || management)
+            else -> mutableRows
+        }
         LiveNameDialog(
             originalName = request.originalName,
             busy = changing,
@@ -766,6 +952,16 @@ internal fun FilesScreen(
             createFile = request.file,
         ) { name ->
             if (!changing && submitAllowed) {
+                if (request.administrator) {
+                    val operation = when {
+                        request.originalName != null -> AdminFileOperation.Rename
+                        request.file -> AdminFileOperation.CreateFile
+                        else -> AdminFileOperation.CreateFolder
+                    }
+                    change = null
+                    prepareAdmin(AdminFileChange(operation, request.target, request.reviewedEntry, name = name))
+                    return@LiveNameDialog
+                }
                 changing = true
                 scope.launch {
                     try {

@@ -10,7 +10,7 @@ In **System → Storage**, use **Initialize drive** under **Physical Drives**, o
 
 For RAID, select drives, choose the profile, name the storage, and review. For a standalone disk, open an eligible physical drive, name the storage, and review. Nexora derives the filesystem label and an immediate mount directory from the name. For example, `Media_Storage` mounts at `/Storage/Media_Storage`. The server generates the internal subvolume, checks for mount, label, and fstab conflicts, and writes a UUID-based mount entry.
 
-The enrolled SSH account shown in the review manages the new mount's private `data` directory. The worker checks that the account can create directories and files, rename and move files, and delete its test files. The mount root remains root-owned, and the underlying empty directory is restricted while the filesystem is absent. Files discovers the new mount through the existing live inventory.
+The enrolled SSH account shown in the review receives a named-user ACL on the new mount root. The worker verifies the UUID, subvolume and target mount before probing create, rename, move and delete as that account. It preserves mount ownership, does not require a private `data` directory, and keeps the unmounted backing directory restricted. Existing mounts can be reviewed separately in Files.
 
 The final review shows exact devices and existing signatures. Acknowledge the data loss and type the exact storage name. Enter the Linux sudo password in the Storage authorization dialog. The server admits only the reviewed operation, checks hardware identity and usage again before formatting, and rejects protected, active, ambiguous or backup-referenced storage.
 

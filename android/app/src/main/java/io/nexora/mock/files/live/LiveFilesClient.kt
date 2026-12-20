@@ -103,6 +103,7 @@ internal data class LiveFileJob(
     val id: String, val state: String, val operation: String, val message: String?,
     val bytes: Long, val total: Long? = null, val name: String? = null,
     val source: String? = null, val destination: String? = null, val updatedAt: Long? = null,
+    val administrator: Boolean = false,
 )
 
 private fun managementUnavailable(): Nothing =
@@ -116,6 +117,8 @@ internal interface FilesDataSource {
     suspend fun transferEndpoint(target: FileTarget, expected: LiveEntry? = null): TransferEndpoint = managementUnavailable()
     suspend fun enqueueDelete(target: FileTarget, expected: LiveEntry? = null): LivePasteResult = managementUnavailable()
     suspend fun enqueueSize(target: FileTarget): LivePasteResult = managementUnavailable()
+    suspend fun enqueueExtract(target: FileTarget, entry: LiveEntry, conflict: FileConflict): LivePasteResult =
+        managementUnavailable()
     suspend fun sizeJob(id: String): LiveFileJob = managementUnavailable()
     suspend fun cancelSize(id: String): LiveFileJob = managementUnavailable()
     suspend fun enqueueRecursiveMode(target: FileTarget, mode: Int, fileMode: Int): LivePasteResult = managementUnavailable()
@@ -128,6 +131,10 @@ internal interface FilesDataSource {
     suspend fun rename(target: FileTarget, name: String): LiveEntry
     val supportsContent: Boolean get() = false
     val supportsManagement: Boolean get() = false
+    val administratorAccount: String? get() = null
+    suspend fun adminAvailable(): Boolean = false
+    suspend fun prepareAdmin(change: AdminFileChange): AdminFileRequest = managementUnavailable()
+    suspend fun submitAdmin(request: AdminFileRequest, onPassword: () -> CharArray?): LiveFileJob = managementUnavailable()
     suspend fun diagnostics(target: FileTarget): LiveFileAccess = managementUnavailable()
     suspend fun createFile(parent: FileTarget, name: String): Unit = managementUnavailable()
     suspend fun chmod(target: FileTarget, mode: Int): Unit = managementUnavailable()

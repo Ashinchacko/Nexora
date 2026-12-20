@@ -13,7 +13,7 @@ record=$(getent -s files passwd "$account") || fail 'SSH account must exist loca
 IFS=: read -r user _ uid _ _ _ _ <<< "$record"
 [[ $user == "$account" && $uid =~ ^[0-9]+$ && $uid -ge 1000 && $uid -lt 65534 ]] ||
     fail 'Use a regular local SSH account.'
-for command in python3 btrfs mkfs.btrfs blkid wipefs findmnt lsblk udevadm runuser mount umount sudo systemctl systemd-run systemd-inhibit flock; do
+for command in python3 btrfs mkfs.btrfs blkid wipefs findmnt getfacl setfacl lsblk udevadm mount umount sudo systemctl systemd-run systemd-inhibit flock; do
     command -v "$command" >/dev/null || fail "Install the supported package providing $command before enrollment."
 done
 
@@ -48,7 +48,7 @@ IFS=: read -r _ _ gid members <<< "$group"
     $4 == gid && $1 != account { found=1 } END { exit !found }
 ' || fail 'Provisioning report group is another account’s primary group.'
 install -d -o root -g root -m 0755 /etc/nexora "$root" "$root/storage"
-for module in common.py inventory.py stage.py pool.py; do
+for module in common.py inventory.py stage.py pool.py storage_access.py; do
     install -o root -g root -m 0644 -T "$source_dir/../storage/$module" "$root/storage/$module"
 done
 for module in engine.py mounting.py maintenance.py decommission.py decommission_inventory.py; do

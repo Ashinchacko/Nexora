@@ -97,12 +97,15 @@ internal fun LiveSelectionToolbar(
 }
 
 @Composable
-internal fun LiveConflictDialog(name: String, dismiss: () -> Unit, resolve: (io.nexora.mock.files.live.FileConflict) -> Unit) {
+internal fun LiveConflictDialog(
+    name: String, dismiss: () -> Unit, allowReplace: Boolean = true,
+    resolve: (io.nexora.mock.files.live.FileConflict) -> Unit,
+) {
     NexoraDialog(onDismissRequest = dismiss, title = { Text("File name conflict") }, text = {
         Text("The destination already contains $name. Choose what to do with this item.")
     }, dismissButton = { MotionTextButton(onClick = dismiss) { Text("Cancel") } }, confirmButton = {
         Row(Modifier.horizontalScroll(rememberScrollState())) {
-            MotionTextButton(onClick = { resolve(io.nexora.mock.files.live.FileConflict.Replace) }) { Text("Replace") }
+            if (allowReplace) MotionTextButton(onClick = { resolve(io.nexora.mock.files.live.FileConflict.Replace) }) { Text("Replace") }
             MotionTextButton(onClick = { resolve(io.nexora.mock.files.live.FileConflict.KeepBoth) }) { Text("Keep both") }
             MotionTextButton(onClick = { resolve(io.nexora.mock.files.live.FileConflict.Skip) }) { Text("Skip") }
         }

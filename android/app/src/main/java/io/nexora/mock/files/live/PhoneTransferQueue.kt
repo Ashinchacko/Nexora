@@ -78,6 +78,18 @@ internal class PhoneTransferQueue(
         }
     }
 
+    fun folderUploads(
+        parents: Map<List<String>, TransferEndpoint>, tree: Uri, entries: List<FolderUploadFile>,
+    ) = submit {
+        entries.map { file ->
+            val parent = parents.getValue(file.parts.dropLast(1))
+            val path = SftpPathPolicy.resolve(parent.path, file.parts.last())
+            PhoneTransfer(upload = true, name = file.parts.last(), size = file.bytes,
+                uri = file.uri.toString(), sourceTree = tree.toString(), parentKey = folderInodeKey(parent.identity),
+                remote = parent.copy(path = path, identity = null))
+        }
+    }
+
     fun downloads(files: List<Pair<TransferEndpoint, LiveEntry>>, uri: Uri, tree: Boolean) = submit {
         files.map { (remote, entry) ->
             if (remote.identity.isNullOrBlank() || entry.kind !in setOf(RemoteEntryKind.Directory, RemoteEntryKind.File) ||
@@ -100,9 +112,9 @@ internal class PhoneTransferQueue(
             val history = records.value.filter { it.terminal }.takeLast(
                 minOf(32, TransferLedger.MAX_ITEMS - remaining.size - additions.size))
             try {
-                additions.distinctBy { it.uri }.forEach { item ->
-                    val uri = Uri.parse(item.uri)
-                    require(uri.scheme == "content" && item.uri.length < 8192)
+                additions.distinctBy { it.grantUri }.forEach { item ->
+                    val uri = Uri.parse(item.grantUri)
+                    require(uri.scheme == "content" && item.grantUri.length < 8192 && item.uri.length < 8192)
                     resolver.takePersistableUriPermission(uri, item.grant())
                 }
                 persist(history + remaining + additions)
@@ -117,8 +129,8 @@ internal class PhoneTransferQueue(
         (if (upload) 0 else Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
 
     private fun releaseIfUnused(item: PhoneTransfer) {
-        if (records.value.none { it.uri == item.uri && !it.terminal } && !ledger.usedElsewhere(item.uri)) {
-            runCatching { resolver.releasePersistableUriPermission(Uri.parse(item.uri), item.grant()) }
+        if (records.value.none { it.grantUri == item.grantUri && !it.terminal } && !ledger.usedElsewhere(item.grantUri)) {
+            runCatching { resolver.releasePersistableUriPermission(Uri.parse(item.grantUri), item.grant()) }
         }
     }
 

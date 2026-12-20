@@ -102,6 +102,7 @@ internal fun JSONObject.sshJob(): LiveFileJob? {
         updatedAt = (number("updatedAt") ?: number("updated") ?: number("created"))?.let {
             if (it < 1_000_000_000_000L) it * 1000 else it
         },
+        administrator = optBoolean("administrator"),
     )
 }
 

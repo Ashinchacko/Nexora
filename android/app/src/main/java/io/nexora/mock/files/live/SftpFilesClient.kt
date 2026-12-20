@@ -14,6 +14,7 @@ import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +34,7 @@ internal class SftpFilesClient(
     private val receipts: ServerFileReceipts? = null,
 ) : FilesDataSource, Closeable {
     override val supportsContent = true
+    override val administratorAccount get() = pairing.ssh?.username
     private val transfers = MutableStateFlow<List<LiveFileJob>>(emptyList())
     override val localTransfers = phoneTransfers?.jobs ?: transfers.asStateFlow()
     override fun recordTransfer(transfer: LiveFileJob) {
@@ -43,10 +45,12 @@ internal class SftpFilesClient(
     private var liveMounts = emptyMap<String, SshMount>()
     private val knownMountPaths = mutableSetOf<String>()
     private val lock = Mutex()
+    private val adminLock = Mutex()
     private val connectionLock = Any()
     @Volatile private var closed = false
     @Volatile private var paused = false
     private var attempt: SshConnectAttempt? = null
+    private var adminAttempt: SshConnectAttempt? = null
     private var connection: SftpConnection? = null
     private var connectedHome: String? = null
     private var homeFilesystem: Long? = null
@@ -375,6 +379,141 @@ internal class SftpFilesClient(
         }
     }
 
+    override suspend fun adminAvailable(): Boolean =
+        supportsManagement && receipts != null && try {
+            adminRequest { attempt ->
+                adminFileReply(transport.filesAdminCapabilities(pairing, attempt, ::allowed)).opt("adminAvailable") == true
+            }
+        } catch (_: SshUpdateUnavailable) {
+            false
+        } catch (_: LiveFilesFailure) {
+            false
+        }
+
+    override suspend fun prepareAdmin(change: AdminFileChange): AdminFileRequest = remote { channel ->
+        val location = location(change.target)
+        val source = checkedPath(channel, location, change.target)
+        val attrs = channel.lstat(source)
+        val creation = change.operation in setOf(AdminFileOperation.CreateFolder, AdminFileOperation.CreateFile)
+        val eligible = if (creation) adminCreationParent(source) else adminFolderPath(source)
+        if (attrs.kind !in setOf(SftpKind.Directory, SftpKind.File) || !eligible) throw protectedAdmin()
+        change.entry?.let { expected ->
+            if (attrs.asEntry(expected.name, expected.path) != expected) changedFile()
+        }
+        val sourceMount = writableAdminMount(source)
+        val evidence = inspect(channel, source)
+        val identity = evidence.identity ?: changedFile()
+        if (change.expectedIdentity != null && change.expectedIdentity != identity) changedFile()
+
+        when (change.operation) {
+            AdminFileOperation.GrantRoot -> {
+                if (location.system || location.isHome || source != sourceMount.path || evidence.canWrite) throw protectedAdmin()
+                AdminFileRequest(change, source, sourceMount.id)
+            }
+            AdminFileOperation.CreateFolder, AdminFileOperation.CreateFile -> {
+                if (attrs.kind != SftpKind.Directory) changedFile()
+                val path = newAbsoluteChild(source, requireNotNull(change.name))
+                val mount = writableAdminMount(path)
+                if (!adminItemPath(path) || mount.id != sourceMount.id || path == mount.path) throw protectedAdmin()
+                AdminFileRequest(change, path, sourceMount.id, parentIdentity = identity)
+            }
+            else -> {
+                if (!adminItemPath(source) || source == sourceMount.path) throw protectedAdmin()
+                val destinationParent = when (change.operation) {
+                    AdminFileOperation.Rename -> parentPath(source)
+                    AdminFileOperation.Copy, AdminFileOperation.Move -> {
+                        val folder = requireNotNull(change.destinationFolder)
+                        checkedPath(channel, location(folder), folder)
+                    }
+                    else -> null
+                }
+                val destination = destinationParent?.let { parent ->
+                    if (channel.lstat(parent).kind != SftpKind.Directory) changedFile()
+                    newAbsoluteChild(parent, change.name ?: source.substringAfterLast('/'), existing = change.name == null)
+                }
+                val destinationMount = destination?.let(::writableAdminMount)
+                if (destination != null && (!adminItemPath(destination) || destination == destinationMount?.path ||
+                        destination == source || SftpPathPolicy.beneath(destination, source))) throw protectedAdmin()
+                if (destinationMount != null && destinationMount.id != sourceMount.id &&
+                    (change.operation == AdminFileOperation.Rename ||
+                        change.operation == AdminFileOperation.Move && attrs.kind != SftpKind.File)) {
+                    throw LiveFilesFailure("invalid_path", "Administrator folder moves require source and destination on the same mount.")
+                }
+                AdminFileRequest(change, source, sourceMount.id, identity, destination = destination,
+                    destinationMountId = destinationMount?.id)
+            }
+        }
+    }
+
+    override suspend fun submitAdmin(request: AdminFileRequest, onPassword: () -> CharArray?): LiveFileJob =
+        adminRequest { attempt ->
+            val ledger = receipts ?: throw LiveFilesFailure("helper_required", "Files could not save an administrator receipt.")
+            val expected = try {
+                ledger.create(request.change.operation.wireName, request.path, request.destination, null, administrator = true)
+            } catch (failure: LiveFilesFailure) {
+                throw failure
+            } catch (_: java.io.IOException) {
+                throw LiveFilesFailure("ledger_unavailable", "Files could not save a receipt. No request was sent.")
+            }
+            var declinedPassword = false
+            val result = try {
+                val body = transport.filesAdminSubmit(pairing, request.encode(expected.id), attempt, ::allowed) {
+                    onPassword().also { declinedPassword = it == null }
+                }
+                adminFileReply(body).adminFileJob(expected)
+                    ?: throw LiveFilesFailure("invalid_response", "The server returned an unexpected administrator receipt.")
+            } catch (failure: SshBackupAuthorizationFailure) {
+                if (failure.kind == SshBackupAuthorizationFailure.Kind.CANCELLED && declinedPassword) {
+                    ledger.forget(expected.id)
+                    throw LiveFilesFailure("authorization_failed", "Administrator authorization was canceled.")
+                }
+                throw unconfirmedAdmin()
+            } catch (failure: LiveFilesFailure) {
+                if (failure.code in setOf("invalid_response", "io")) throw unconfirmedAdmin()
+                ledger.forget(expected.id)
+                throw failure
+            } catch (_: SshFailure) {
+                throw unconfirmedAdmin()
+            }
+            try {
+                ledger.observe(result)
+            } catch (_: java.io.IOException) {
+                throw unconfirmedAdmin()
+            }
+            invalidateListings()
+            result
+        }
+
+    private fun writableAdminMount(path: String): SshMount =
+        mountFor(path).also { mount ->
+            if (mount.readOnly) throw LiveFilesFailure("read_only", "The selected filesystem is read-only.")
+            if (mount.filesystem !in setOf("btrfs", "ext2", "ext3", "ext4", "f2fs", "xfs", "tmpfs") ||
+                (SftpPathPolicy.beneath(path, "/Storage") && mount.path == "/" && path != "/Storage")) {
+                throw protectedAdmin()
+            }
+        }
+
+    private suspend fun <T> adminRequest(operation: (SshConnectAttempt) -> T): T = adminLock.withLock {
+        val request = SshConnectAttempt()
+        synchronized(connectionLock) {
+            checkAccess()
+            adminAttempt = request
+        }
+        try {
+            runInterruptible(Dispatchers.IO) {
+                checkAccess()
+                operation(request)
+            }
+        } catch (failure: SshFailure) {
+            throw translateSsh(failure)
+        } finally {
+            request.close()
+            synchronized(connectionLock) {
+                if (adminAttempt === request) adminAttempt = null
+            }
+        }
+    }
+
     override suspend fun mkdir(parent: FileTarget, name: String): LiveEntry = remote { channel ->
         val path = newChild(parent, name)
         if (supportsManagement) {
@@ -453,6 +592,21 @@ internal class SftpFilesClient(
         submit(channel, "delete", path, args = guarded(path, details))
     }
 
+    override suspend fun enqueueExtract(target: FileTarget, entry: LiveEntry, conflict: FileConflict): LivePasteResult =
+        remote { channel ->
+            val path = absolute(target)
+            val actual = channel.lstat(path).asEntry(entry.name, entry.path)
+            if (actual != entry) changedFile()
+            if (actual.kind != RemoteEntryKind.File || !entry.name.endsWith(".zip", ignoreCase = true) ||
+                conflict == FileConflict.Replace) {
+                throw LiveFilesFailure("invalid_path", "Select a ZIP and a new destination folder.")
+            }
+            val destination = newAbsoluteChild(parentPath(path), entry.name.dropLast(4))
+            val args = guarded(path, inspect(channel, path)).put("destination", destination)
+                .put("destinationMountId", mountFor(destination).id).put("conflict", conflict.value)
+            submit(channel, "extract", path, destination, args)
+        }
+
     override suspend fun enqueueSize(target: FileTarget): LivePasteResult = remote { channel ->
         val path = absolute(target)
         submit(channel, "size", path, args = guarded(path, inspect(channel, path)))
@@ -501,7 +655,7 @@ internal class SftpFilesClient(
         if (!supportsJobs || receipts == null) {
             throw LiveFilesFailure("helper_required", "Enable persistent Files jobs for this SSH account before starting this operation.")
         }
-        val id = receipts.create(op, path, destination, args.optString("conflict").ifBlank { null })
+        val id = receipts.create(op, path, destination, args.optString("conflict").ifBlank { null }).id
         val reply = try {
             channel.files(op, args.put("jobId", id))
         } catch (failure: LiveFilesFailure) {
@@ -533,10 +687,34 @@ internal class SftpFilesClient(
         return jobs().any { it.id in ids && it.state in setOf("succeeded", "skipped", "failed", "cancelled", "interrupted") }
     }
 
-    override suspend fun jobs(): List<LiveFileJob> = remote { channel ->
+    override suspend fun jobs(): List<LiveFileJob> {
+        val ordinary = ordinaryJobs()
+        val outstanding = withContext(Dispatchers.IO) { receipts?.pending().orEmpty() }
+        outstanding.filter { it.administrator && it.state in setOf("queued", "running", "unconfirmed") }
+            .take(8).forEach { pending ->
+                try {
+                    adminRequest { attempt ->
+                        val result = adminFileReply(transport.filesAdminStatus(pairing, pending.id, attempt, ::allowed))
+                            .adminFileJob(pending)
+                        if (result != null) {
+                            receipts?.observe(result)
+                            if (result.state !in setOf("queued", "running")) invalidateListings()
+                        }
+                    }
+                } catch (failure: LiveFilesFailure) {
+                    if (failure.code == "not_found") withContext(Dispatchers.IO) { receipts?.interrupted(pending.id) }
+                    else if (failure.code in setOf("disconnected", "host_key", "key_missing", "key_rejected")) throw failure
+                } catch (_: SshUpdateUnavailable) {
+                    // Retain a pending receipt if the installed helper cannot report it.
+                }
+            }
+        return ordinary + withContext(Dispatchers.IO) { receipts?.pending().orEmpty().filter { it.administrator } }
+    }
+
+    private suspend fun ordinaryJobs(): List<LiveFileJob> = remote { channel ->
         if (!supportsManagement) return@remote emptyList()
         val jobs = channel.files("jobs").sshJobs().associateByTo(linkedMapOf(), LiveFileJob::id)
-        receipts?.pending()?.filter { it.state in setOf("queued", "running", "unconfirmed") }?.take(48)?.forEach { pending ->
+        receipts?.pending()?.filter { !it.administrator && it.state in setOf("queued", "running", "unconfirmed") }?.take(48)?.forEach { pending ->
             val recent = jobs[pending.id]
             if (recent != null) {
                 receipts.observe(recent)
@@ -556,7 +734,7 @@ internal class SftpFilesClient(
                 }
             }
         }
-        jobs.values.toList() + receipts?.pending().orEmpty().filterNot { it.id in jobs }
+        jobs.values.toList() + receipts?.pending().orEmpty().filterNot { it.administrator || it.id in jobs }
     }
 
     fun phoneTransferChanged() = invalidateListings()
@@ -701,13 +879,7 @@ internal class SftpFilesClient(
         } catch (failure: CancellationException) {
             throw failure
         } catch (failure: SshFailure) {
-            throw when (failure.kind) {
-                SshFailure.Kind.NO_VPN -> LiveFilesFailure("disconnected", "Reconnect this phone to NetBird.")
-                SshFailure.Kind.HOST_KEY -> LiveFilesFailure("host_key", "SSH host key changed. Verify it in SSH connection settings.")
-                SshFailure.Kind.KEY_MISSING -> LiveFilesFailure("key_missing", "Generate a device key in SSH key setup.")
-                SshFailure.Kind.AUTHENTICATION -> LiveFilesFailure("key_rejected", "Authorize this phone with sudo nexora-setup ssh-add-key.")
-                SshFailure.Kind.CONNECTION -> LiveFilesFailure("disconnected", "The SSH server is unavailable.")
-            }
+            throw translateSsh(failure)
         } catch (failure: SftpFailure) {
             throw translateSftp(failure)
         }
@@ -749,13 +921,17 @@ internal class SftpFilesClient(
         }
     }
 
+    private fun allowed() = !closed && !paused && access()
+
     private fun checkAccess() {
-        if (closed || paused || !access()) throw LiveFilesFailure("disconnected", "Verify your Nexora session and unlock Files again.")
+        if (!allowed()) throw LiveFilesFailure("disconnected", "Verify your Nexora session and unlock Files again.")
     }
 
     fun pause() {
         synchronized(connectionLock) {
             paused = true
+            adminAttempt?.close()
+            adminAttempt = null
             attempt?.close()
             attempt = null
             connection = null
@@ -767,6 +943,8 @@ internal class SftpFilesClient(
     override fun close() {
         synchronized(connectionLock) {
             closed = true
+            adminAttempt?.close()
+            adminAttempt = null
             // Closing the socket immediately interrupts any library call on the IO thread.
             attempt?.close()
             attempt = null
@@ -789,6 +967,20 @@ private fun child(parent: String, name: String) = if (parent.isEmpty()) name els
 private fun absoluteChild(parent: String, name: String) = "${parent.trimEnd('/')}/$name"
 private fun changedFile(): Nothing =
     throw LiveFilesFailure("file_changed", "The server file changed. Refresh its folder and try again.")
+
+private fun protectedAdmin(): LiveFilesFailure =
+    LiveFilesFailure("protected", "Administrator Files changes are unavailable for this location or item.")
+
+private fun unconfirmedAdmin(): LiveFilesFailure =
+    LiveFilesFailure("unconfirmed", "The server did not confirm acceptance. Check the original request in Transfers.")
+
+private fun translateSsh(failure: SshFailure): LiveFilesFailure = when (failure.kind) {
+    SshFailure.Kind.NO_VPN -> LiveFilesFailure("disconnected", "Reconnect this phone to NetBird.")
+    SshFailure.Kind.HOST_KEY -> LiveFilesFailure("host_key", "SSH host key changed. Verify it in SSH connection settings.")
+    SshFailure.Kind.KEY_MISSING -> LiveFilesFailure("key_missing", "Generate a device key in SSH key setup.")
+    SshFailure.Kind.AUTHENTICATION -> LiveFilesFailure("key_rejected", "Authorize this phone with sudo nexora-setup ssh-add-key.")
+    SshFailure.Kind.CONNECTION -> LiveFilesFailure("disconnected", "The SSH server is unavailable.")
+}
 
 private fun translateSftp(failure: SftpFailure): LiveFilesFailure = when (failure.kind) {
     SftpFailure.Kind.SUBSYSTEM -> LiveFilesFailure("sftp_unavailable", "OpenSSH did not accept the SFTP subsystem.")
