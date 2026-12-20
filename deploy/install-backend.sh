@@ -81,8 +81,12 @@ IFS=: read -r _ locked_password _ < <(getent shadow nexora)
     ( $locked_password == '!'* || $locked_password == '*'* ) &&
     $(id -gn nexora) == nexora && $(id -Gn nexora) == nexora ]] ||
     fail 'The existing nexora account does not match the service account requirements.'
-if command -v sudo >/dev/null && sudo -n -l -U nexora >/dev/null 2>&1; then
-    fail 'The nexora account has sudo permissions.'
+if command -v sudo >/dev/null; then
+    # Some sudo versions report a successful policy lookup even when the
+    # listed account cannot run any commands. Require an explicit denial.
+    sudo_policy=$(LC_ALL=C sudo -n -l -U nexora 2>&1) || true
+    denied_pattern='^User nexora is not allowed to run sudo on [^[:space:]]+\.$'
+    [[ $sudo_policy =~ $denied_pattern ]] || fail 'Could not verify that the nexora account has no sudo permissions.'
 fi
 if [[ ! -e $state && ! -L $state ]]; then
     install -d -m 0700 -o nexora -g nexora "$state"

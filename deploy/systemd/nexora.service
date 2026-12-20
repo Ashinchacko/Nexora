@@ -35,7 +35,10 @@ ProtectClock=yes
 ProtectHostname=yes
 RestrictNamespaces=yes
 RestrictRealtime=yes
-RestrictSUIDSGID=yes
+# Files uses openat2 for mount confinement. RestrictSUIDSGID blocks that
+# syscall on systemd versions that cannot inspect its indirect mode argument.
+# NoNewPrivileges and the empty capability bounds above still apply.
+RestrictSUIDSGID=no
 LockPersonality=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 SocketBindDeny=any

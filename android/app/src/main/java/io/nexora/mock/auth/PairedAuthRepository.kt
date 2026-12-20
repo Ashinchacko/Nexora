@@ -2,6 +2,7 @@ package io.nexora.mock.auth
 
 import android.content.Context
 import io.nexora.mock.monitoring.MonitorRange
+import io.nexora.mock.files.live.LiveFilesFailure
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -292,6 +293,44 @@ internal class PairedAuthRepository(
         require(action == "reboot" || action == "shutdown")
         require(id.matches(Regex("[a-f0-9]{32}")))
         return protectedRequest(sessionId, "power/$action", JSONObject().put("request_id", id))
+    }
+
+    suspend fun fileRequest(sessionId: String, path: String, payload: JSONObject?): JSONObject {
+        val route = path.substringBefore('?')
+        require(when (route) {
+            "files/locations" -> path == route && payload == null
+            "files/list", "files/info" -> path != route && payload == null
+            "files/mkdir", "files/rename" -> path == route && payload != null
+            else -> false
+        })
+        return try {
+            protectedRequest(sessionId, path, payload)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: IllegalStateException) {
+            throw LiveFilesFailure("disconnected", "Files is disconnected. Check your NetBird connection.")
+        } catch (failure: ApiFailure) {
+            val code = when {
+                failure.status == 0 || failure.status == 401 -> "disconnected"
+                failure.status == 404 && route == "files/locations" -> "unsupported_backend"
+                else -> failure.code ?: "server_error"
+            }
+            val message = when (code) {
+                "disconnected" -> "Files is disconnected. Check your NetBird connection."
+                "unsupported_backend" -> "This server does not support Files yet."
+                "invalid_name" -> "Enter a valid file or folder name."
+                "invalid_path", "invalid_query" -> "This file or folder path is invalid."
+                "not_found" -> "This file or folder no longer exists."
+                "location_unavailable" -> "This storage location is unavailable."
+                "permission_denied" -> "The server denied access to this location."
+                "read_only" -> "This storage location is read-only."
+                "already_exists" -> "An item with that name already exists."
+                "directory_changed" -> "The folder changed. Refresh it and try again."
+                "directory_too_large" -> "This folder has too many entries to list."
+                else -> "The server could not complete this file operation."
+            }
+            throw LiveFilesFailure(code, message)
+        }
     }
 
     private suspend fun protectedRequest(sessionId: String, path: String, payload: JSONObject? = null): JSONObject {
