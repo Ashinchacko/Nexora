@@ -24,7 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-process-fix | Process CPU and RSS availability (2026-12-20 06:57:54 UTC) | server/internal/nexora/{processes.go,processes_test.go} | codex/process-metrics-availability | In progress. Android and handoff reserved for Native SSH. | 2026-12-20 06:57:54 UTC |
+| Codex/ship-process-fix | Process CPU and RSS availability (2026-12-20 06:57:54 UTC) | server/internal/nexora/{processes.go,processes_test.go}, NEXORA_CONTEXT.md | codex/process-metrics-availability | Live verified. Updating handoff after SSH release. | 2026-12-20 06:57:54 UTC |
 
 ## Handle conflicts
 
