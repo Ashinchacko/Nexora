@@ -24,7 +24,8 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto | Native SSH terminal and optional key registration (2026-12-20 06:29:07 UTC) | android/ including descendants, install.sh, deploy/ssh/ and tests/ssh/ including descendants, README.md, docs/ssh-setup.md, docs/backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/native-ssh | In progress | 2026-12-20 06:29:07 UTC |
+| Codex/ship-files-master | Integrate live Files into master (2026-12-20 06:37:24 UTC) | server/{cmd/nexora/main.go,go.mod,internal/{cpu/storage_linux.go,files/ (descendants),nexora/{api.go,api_test.go,https.go}}}, deploy/{install-backend.sh,systemd/nexora.service}, android/app/src/main/java/io/nexora/mock/{NexoraApp.kt,auth/{PairedApi.kt,PairedAuthRepository.kt},files/live/ (descendants),files/ui/{FileBrowser.kt,FileVisuals.kt,INTEGRATION.md,LiveFileBrowser.kt,LiveFileDialogs.kt,LiveFilesScreen.kt,StorageOverview.kt}}, android/app/src/test/java/io/nexora/mock/{auth/PairedAuthRepositoryTest.kt,files/live/ (descendants)}, docs/file-management.md, docs/backend-api.md (Files section only), NEXORA_CONTEXT.md (Live Files section only) | codex/integrate-live-files | Owner-approved narrow integration scope. | 2026-12-20 06:37:24 UTC |
+| Codex/rinto | Native SSH terminal and optional key registration (2026-12-20 06:29:07 UTC) | android/ including descendants except the owner-approved Files integration paths, install.sh, deploy/ssh/ and tests/ssh/ including descendants, README.md, docs/ssh-setup.md, docs/backend-api.md and NEXORA_CONTEXT.md except their owner-approved Files sections, NEXORA_COLLABORATION.md | codex/native-ssh | In progress | 2026-12-20 06:29:07 UTC |
 
 ## Handle conflicts
 
