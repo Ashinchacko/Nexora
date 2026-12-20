@@ -297,6 +297,8 @@ internal class PairedAuthRepository(
 
     suspend fun processInventory(sessionId: String): JSONObject = protectedRequest(sessionId, "processes")
 
+    suspend fun systemBackup(sessionId: String): JSONObject = protectedRequest(sessionId, "backup")
+
     suspend fun systemUpdates(sessionId: String, refresh: Boolean): JSONObject =
         if (refresh) protectedRequest(sessionId, "updates/check", JSONObject())
         else protectedRequest(sessionId, "updates")

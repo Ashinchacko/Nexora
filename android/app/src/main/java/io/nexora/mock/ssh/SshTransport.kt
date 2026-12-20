@@ -20,6 +20,7 @@ import io.nexora.mock.auth.SshTarget
 import io.nexora.mock.auth.overlayNetwork
 import java.io.Closeable
 import java.io.ByteArrayOutputStream
+import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -38,7 +39,14 @@ internal enum class SshStage { VERIFYING_HOST, AUTHENTICATING }
 internal enum class SshUpdateCommand(val command: String) {
     Status("/usr/local/libexec/nexora-system-update status"),
     Start("/usr/local/libexec/nexora-system-update start"),
+    StartWithRestorePoint("/usr/local/libexec/nexora-system-update start-with-restore-point"),
     Attach("/usr/local/libexec/nexora-system-update attach"),
+}
+
+internal enum class SshBackupCommand(val command: String) {
+    Status("/usr/local/libexec/nexora-system-backup status"),
+    Start("/usr/local/libexec/nexora-system-backup start"),
+    Attach("/usr/local/libexec/nexora-system-backup attach"),
 }
 
 internal class SshFailure(val kind: Kind) : IOException() {
@@ -115,16 +123,17 @@ internal class SshTransport(context: Context) {
         onStage: (SshStage) -> Unit,
         attempt: SshConnectAttempt = SshConnectAttempt(),
         updateSession: Boolean = false,
+        backupSession: Boolean = false,
         allowed: () -> Boolean = { true },
     ): SshConnection = withSession(pairing, target, onStage, attempt) { session ->
         val width = columns.coerceIn(2, 500)
         val height = rows.coerceIn(2, 500)
         val channel: Channel
         val resize: (Int, Int, Int, Int) -> Unit
-        if (updateSession) {
+        if (updateSession || backupSession) {
             check(allowed())
             val exec = session.openChannel("exec") as ChannelExec
-            exec.setCommand(SshUpdateCommand.Attach.command)
+            exec.setCommand(if (backupSession) SshBackupCommand.Attach.command else SshUpdateCommand.Attach.command)
             exec.setPty(true)
             exec.setPtyType("xterm-256color", width, height, 0, 0)
             channel = exec
@@ -148,13 +157,33 @@ internal class SshTransport(context: Context) {
         attempt: SshConnectAttempt,
         allowed: () -> Boolean,
     ): String {
-        check(command != SshUpdateCommand.Attach && allowed())
+        require(command != SshUpdateCommand.Attach)
+        return fixedRequest(pairing, command.command, attempt, null, allowed)
+    }
+
+    fun backupRequest(
+        pairing: Pairing,
+        command: SshBackupCommand,
+        attempt: SshConnectAttempt,
+        payload: ByteArray?,
+        allowed: () -> Boolean,
+    ): String {
+        require(command != SshBackupCommand.Attach)
+        require(if (command == SshBackupCommand.Start) payload != null && payload.size in 1..8192 else payload == null)
+        return fixedRequest(pairing, command.command, attempt, payload, allowed)
+    }
+
+    private fun fixedRequest(
+        pairing: Pairing, command: String, attempt: SshConnectAttempt, payload: ByteArray?, allowed: () -> Boolean,
+    ): String {
+        check(allowed())
         val target = checkNotNull(pairing.ssh)
         return withSession(pairing, target, {}, attempt) { session ->
             val channel = session.openChannel("exec") as ChannelExec
             val deadline = timer.schedule({ attempt.close() }, 25, TimeUnit.SECONDS)
             try {
-                channel.setCommand(command.command)
+                channel.setCommand(command)
+                if (payload != null) channel.setInputStream(ByteArrayInputStream(payload))
                 channel.setErrStream(object : OutputStream() { override fun write(value: Int) = Unit })
                 check(allowed())
                 val input = channel.inputStream

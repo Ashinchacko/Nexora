@@ -104,6 +104,20 @@ class JobState(unittest.TestCase):
             self.assertEqual(updates.worker(None, "boot-a", job()["id"]), 1)
             command.assert_not_called()
 
+    def test_restore_point_uses_only_fixed_backup_upgrade_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "jobs.json"
+            job_info = job()
+            updates.save_jobs(path, [job_info])
+            with mock.patch.object(updates, "locked", held), mock.patch.object(updates, "check_machine"), \
+                    mock.patch.object(updates.subprocess, "call", return_value=0) as command, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(updates.worker(path, "boot-a", job_info["id"], restore=True), 0)
+            command.assert_called_once_with(
+                ["/usr/bin/sudo", "--", "/usr/local/libexec/nexora-system-backup", "_update"]
+            )
+            self.assertEqual(updates.inhibitor_arguments(job_info["id"], restore=True)[-1], "restore-point")
+
     def test_losing_boot_identity_prevents_upgrade(self):
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / "jobs.json"

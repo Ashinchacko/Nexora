@@ -31,6 +31,7 @@ internal class SshTerminalModel(application: Application) : AndroidViewModel(app
     private data class Size(val columns: Int, val rows: Int)
     private var identity: Pair<String, Pairing>? = null
     private var updateSession = false
+    private var backupSession = false
     @Volatile private var permitsAccess: () -> Boolean = { false }
     private var job: Job? = null
     @Volatile private var attempt: SshConnectAttempt? = null
@@ -47,12 +48,17 @@ internal class SshTerminalModel(application: Application) : AndroidViewModel(app
     fun openUpdate(sessionId: String, pairing: Pairing, allowed: () -> Boolean) =
         openSession(sessionId, pairing, allowed, update = true)
 
-    private fun openSession(sessionId: String, pairing: Pairing, allowed: () -> Boolean, update: Boolean) {
+    fun openBackup(sessionId: String, pairing: Pairing, allowed: () -> Boolean) =
+        openSession(sessionId, pairing, allowed, update = false, backup = true)
+
+    private fun openSession(sessionId: String, pairing: Pairing, allowed: () -> Boolean,
+        update: Boolean, backup: Boolean = false) {
         if (!allowed() || pairing.ssh == null) return
-        if (identity == (sessionId to pairing) && updateSession == update) return
+        if (identity == (sessionId to pairing) && updateSession == update && backupSession == backup) return
         clear()
         identity = sessionId to pairing
         updateSession = update
+        backupSession = backup
         permitsAccess = allowed
         connect()
     }
@@ -82,6 +88,7 @@ internal class SshTerminalModel(application: Application) : AndroidViewModel(app
         mutableBuffer.value = screen
         mutableStatus.value = TerminalStatus.Connecting
         val attachUpdate = updateSession
+        val attachBackup = backupSession
         job = viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
@@ -93,6 +100,7 @@ internal class SshTerminalModel(application: Application) : AndroidViewModel(app
                                 SshStage.AUTHENTICATING -> TerminalStatus.Authenticating
                             }
                         }, attempt = connector, updateSession = attachUpdate,
+                        backupSession = attachBackup,
                         allowed = { attempt === connector && permitsAccess() })
                     try {
                         if (!permitsAccess() || attempt !== connector) return@withContext
@@ -171,6 +179,7 @@ internal class SshTerminalModel(application: Application) : AndroidViewModel(app
         mutableBuffer.value = null
         identity = null
         updateSession = false
+        backupSession = false
         permitsAccess = { false }
         mutableStatus.value = TerminalStatus.Ready
     }

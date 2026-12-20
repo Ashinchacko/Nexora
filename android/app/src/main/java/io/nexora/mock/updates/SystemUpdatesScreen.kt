@@ -47,11 +47,12 @@ import kotlinx.coroutines.delay
 internal fun SystemUpdatesScreen(
     state: SystemUpdatesState,
     onRefresh: () -> Unit,
-    onStart: () -> Unit,
+    onStart: (Boolean) -> Unit,
     onAttach: () -> Unit,
     onSshSetup: () -> Unit,
     onPower: () -> Unit,
     modifier: Modifier = Modifier,
+    restorePointAvailable: Boolean = false,
 ) {
     val snapshot = state.snapshot
     val job = state.job
@@ -62,6 +63,7 @@ internal fun SystemUpdatesScreen(
     val reviewRequired = notices.any { it.requiresReview }
     val refreshAllowed = online && !state.checking
     var confirm by remember { mutableStateOf(false) }
+    var restorePoint by remember(restorePointAvailable) { mutableStateOf(restorePointAvailable) }
     var reviewed by remember(notices) { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
     var openError by remember { mutableStateOf(false) }
@@ -127,7 +129,7 @@ internal fun SystemUpdatesScreen(
                         enabled = online && state.jobError == null) { Text("View update session") }
                     !state.sshConfigured -> MotionOutlinedButton(onClick = onSshSetup, modifier = Modifier.fillMaxWidth(),
                         enabled = online) { Text("Set up SSH") }
-                    else -> PrimaryButton(onClick = { reviewed = false; confirm = true }, modifier = Modifier.fillMaxWidth(),
+                    else -> PrimaryButton(onClick = { reviewed = false; restorePoint = restorePointAvailable; confirm = true }, modifier = Modifier.fillMaxWidth(),
                         enabled = canStart) { Text("Update system") }
                 }
             }
@@ -161,6 +163,14 @@ internal fun SystemUpdatesScreen(
                 Text("Nexora will perform a full Arch Linux system upgrade. Some services may temporarily become unavailable, and a reboot may be required afterward.")
                 Text("Updates will continue on the server if your phone disconnects.")
                 Text("Some upgrades may require administrator input.")
+                if (restorePointAvailable) {
+                    Row(Modifier.toggleable(value = restorePoint, role = Role.Checkbox, onValueChange = { restorePoint = it })
+                        .heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Checkbox(checked = restorePoint, onCheckedChange = null)
+                        Text("Create a system restore point before updating.")
+                    }
+                }
                 if (snapshot?.announcementsAvailable == false) {
                     Text("The Arch Linux announcements feed is unavailable. Check Arch Linux news for manual-intervention notices.")
                 }
@@ -182,7 +192,7 @@ internal fun SystemUpdatesScreen(
         confirmButton = {
             MotionTextButton(enabled = canStart && (!reviewRequired || reviewed), onClick = {
                 confirm = false
-                onStart()
+                onStart(restorePointAvailable && restorePoint)
             }) { Text("Update system") }
         },
         dismissButton = { MotionTextButton(onClick = { confirm = false }) { Text("Cancel") } },

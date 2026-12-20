@@ -257,21 +257,22 @@ def persistent_tmux(user):
     raise Blocked("persistent_terminal_unavailable")
 
 
-def inhibitor_arguments(identifier):
+def inhibitor_arguments(identifier, restore=False):
     return ["/usr/bin/systemd-inhibit", "--what=shutdown", "--mode=block",
-            "--who=Nexora System Updates", "--why=Arch system upgrade", ENTRY, "_run", identifier]
+            "--who=Nexora System Updates", "--why=Arch system upgrade", ENTRY, "_run", identifier,
+            *(["restore-point"] if restore else [])]
 
 
-def has_inhibitor_parent(identifier):
+def has_inhibitor_parent(identifier, restore=False):
     parent = pathlib.Path(f"/proc/{os.getppid()}")
-    arguments = inhibitor_arguments(identifier)
+    arguments = inhibitor_arguments(identifier, restore)
     if not os.path.samefile(parent / "exe", arguments[0]):
         return False
     cmdline = (parent / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
     return cmdline == [os.fsencode(arg) for arg in arguments]
 
 
-def start(user, path, boot):
+def start(user, path, boot, restore=False):
     with locked(ADMISSION_LOCK) as admitted:
         busy = not admitted or lock_held(JOB_LOCK)
         jobs = reconcile(load_jobs(path), boot, busy or not admitted, timestamp())
@@ -289,7 +290,7 @@ def start(user, path, boot):
             jobs.insert(0, job)
             save_jobs(path, jobs)
             result = command([*tmux, "-N", "new-session", "-d", "-s", job["session"],
-                              *inhibitor_arguments(identifier)])
+                              *inhibitor_arguments(identifier, restore)])
             deadline = time.monotonic() + 6
             while time.monotonic() < deadline:
                 jobs = load_jobs(path)
@@ -316,7 +317,7 @@ def start(user, path, boot):
             reply(reconcile(load_jobs(path), boot, lock_held(JOB_LOCK), timestamp()), error=str(exc))
 
 
-def worker(path, boot, identifier):
+def worker(path, boot, identifier, restore=False):
     with locked(JOB_LOCK) as acquired:
         if not acquired:
             return 1
@@ -332,7 +333,9 @@ def worker(path, boot, identifier):
             running_kernel_installed = running_modules.is_dir()
             job["state"] = "running"
             save_jobs(path, jobs)
-            code = subprocess.call(["/usr/bin/sudo", "--", "/usr/bin/pacman", "-Syu"])
+            operation = (["/usr/local/libexec/nexora-system-backup", "_update"] if restore
+                         else ["/usr/bin/pacman", "-Syu"])
+            code = subprocess.call(["/usr/bin/sudo", "--", *operation])
             job["exit_status"] = code if code >= 0 else 128 - code
             if code == 0:
                 job["state"] = "succeeded"
@@ -381,8 +384,9 @@ def status(user, path, boot):
 
 
 def main(args):
-    if args not in (["status"], ["start"], ["attach"]) and not (
-        len(args) == 2 and args[0] == "_run" and JOB_ID.fullmatch(args[1])
+    if args not in (["status"], ["start"], ["start-with-restore-point"], ["attach"]) and not (
+        len(args) in (2, 3) and args[0] == "_run" and JOB_ID.fullmatch(args[1])
+        and (len(args) == 2 or args[2] == "restore-point")
     ):
         print("Invalid System Updates operation.", file=sys.stderr)
         return 2
@@ -403,11 +407,11 @@ def main(args):
         path = state_path(user)
         boot = BOOT_ID.read_text(encoding="ascii").strip()
         if args[0] == "_run":
-            if not has_inhibitor_parent(args[1]):
+            if not has_inhibitor_parent(args[1], len(args) == 3):
                 raise Blocked("shutdown_inhibitor_required")
-            return worker(path, boot, args[1])
-        if args[0] == "start":
-            start(user, path, boot)
+            return worker(path, boot, args[1], len(args) == 3)
+        if args[0] in {"start", "start-with-restore-point"}:
+            start(user, path, boot, args[0] == "start-with-restore-point")
             return 0
         if args[0] == "status":
             status(user, path, boot)
@@ -422,7 +426,7 @@ def main(args):
         os.execv(tmux[0], [*tmux, "-N", "attach-session", "-t", "=" + active["session"]])
     except (Blocked, KeyError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         code = str(exc) if isinstance(exc, Blocked) else "update_state_unavailable"
-        if args[0] in {"status", "start"}:
+        if args[0] in {"status", "start", "start-with-restore-point"}:
             reply([], error=code)
             return 0
         print(f"System Updates: {code}", file=sys.stderr)

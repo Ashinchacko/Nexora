@@ -147,6 +147,7 @@ internal class PairedApi(context: Context) : PairedTransport {
                 val maxBytes = when {
                     path == "processes" -> 4 * 1024 * 1024
                     updatesRequest -> 2 * 1024 * 1024
+                    path == "backup" -> 512 * 1024
                     path.startsWith("metrics/") || path.startsWith("storage/") || filesRequest || path == "services" -> 512 * 1024
                     else -> 8192
                 }

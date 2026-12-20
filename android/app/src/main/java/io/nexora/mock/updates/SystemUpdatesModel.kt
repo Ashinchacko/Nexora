@@ -95,7 +95,7 @@ internal class SystemUpdatesModel(application: Application) : AndroidViewModel(a
         viewModelScope.launch { requestLock.withLock { read(current, check = true) } }
     }
 
-    fun start() {
+    fun start(restorePoint: Boolean = false) {
         val current = access ?: return
         if (!current.allowed() || !state.value.canStart || !sshVerified || submitting) return
         submitting = true
@@ -106,7 +106,8 @@ internal class SystemUpdatesModel(application: Application) : AndroidViewModel(a
                 try {
                     if (canStart(state.value, whileSubmitting = true)) {
                         sshVerified = false
-                        val started = ssh(current, SshUpdateCommand.Start)
+                        val command = if (restorePoint) SshUpdateCommand.StartWithRestorePoint else SshUpdateCommand.Start
+                        val started = ssh(current, command)
                         if (valid(current)) publishJobs(started)
                     }
                 } catch (cancelled: CancellationException) {

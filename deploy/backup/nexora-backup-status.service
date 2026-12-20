@@ -1,0 +1,19 @@
+[Unit]
+Description=Refresh Nexora system snapshot metadata
+After=dbus.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/nexora-backup-collector
+RuntimeDirectory=nexora-backup
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0077
+TimeoutStartSec=75s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX

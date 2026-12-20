@@ -25,6 +25,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import io.nexora.mock.R
 import io.nexora.mock.auth.Pairing
 import io.nexora.mock.design.MetricLabel
@@ -43,10 +46,12 @@ internal fun SystemUpdateTerminal(
     keyboardVisible: Boolean,
     onDetach: () -> Unit,
     modifier: Modifier = Modifier,
+    backup: Boolean = false,
 ) {
     val activity = LocalActivity.current as ComponentActivity
-    val terminal = remember(activity) {
-        ViewModelProvider(activity)["system-update-terminal", SshTerminalModel::class.java]
+    val terminal = remember(activity, backup) {
+        val key = if (backup) "system-backup-terminal" else "system-update-terminal"
+        ViewModelProvider(activity)[key, SshTerminalModel::class.java]
     }
     val status by terminal.status.collectAsStateWithLifecycle()
     val buffer by terminal.buffer.collectAsStateWithLifecycle()
@@ -54,8 +59,16 @@ internal fun SystemUpdateTerminal(
     val view = LocalView.current
     val keyboard = remember(view) { TerminalKeyboard(view) }
     val connected = status == TerminalStatus.Connected
-    LaunchedEffect(terminal, sessionId, pairing) {
-        terminal.openUpdate(sessionId, pairing) { access() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(terminal, sessionId, pairing, lifecycle, backup) {
+        if (backup) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            terminal.openBackup(sessionId, pairing) { access() }
+            try {
+                kotlinx.coroutines.awaitCancellation()
+            } finally {
+                terminal.clear()
+            }
+        } else terminal.openUpdate(sessionId, pairing) { access() }
     }
     DisposableEffect(terminal) { onDispose { terminal.clear() } }
 
@@ -63,7 +76,7 @@ internal fun SystemUpdateTerminal(
         Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Column(Modifier.weight(1f)) {
-                Text("Update session")
+                Text(if (backup) "Snapshot operation" else "Update session")
                 MetricLabel(status.label)
             }
             MotionIconButton(enabled = connected && access(), onClick = {
@@ -81,7 +94,8 @@ internal fun SystemUpdateTerminal(
         }
         if (!connected && status !in setOf(TerminalStatus.Connecting, TerminalStatus.Verifying, TerminalStatus.Authenticating)) {
             Column(Modifier.padding(12.dp)) {
-                MetricLabel("Return to Updates to check the server’s recorded result.")
+                MetricLabel(if (backup) "Return to Backup to check the server’s recorded result."
+                    else "Return to Updates to check the server’s recorded result.")
                 MotionTextButton(onClick = terminal::connect, enabled = access()) { Text("Reattach") }
             }
         }

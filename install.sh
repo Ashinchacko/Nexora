@@ -956,6 +956,24 @@ configure_ssh_terminal() {
     fi
 }
 
+configure_backup() {
+    local source_dir
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    if ! as_root /usr/bin/bash "$source_dir/deploy/backup/install.sh" <&3; then
+        printf '%s\n' 'System Backup setup did not complete. Nexora installation continues.' >&2
+    fi
+}
+
+enroll_backup_ssh() {
+    [[ -n $pairing_ssh ]] || return 0
+    local source_dir account
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    account=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
+    if ! as_root /usr/bin/bash "$source_dir/deploy/backup/enroll.sh" "$account" <&3; then
+        printf '%s\n' 'Interactive System Backup enrollment was incomplete. SSH and HTTPS setup continue.' >&2
+    fi
+}
+
 configure_system_updates() {
     local source_dir account=''
     source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
@@ -1021,7 +1039,9 @@ main() {
     fi
     show_summary
     configure_storage || return 1
+    configure_backup || return 1
     configure_ssh_terminal || return 1
+    enroll_backup_ssh || return 1
     configure_system_updates || return 1
     setup_tls defer-qr || return 1
     deploy_backend || return 1

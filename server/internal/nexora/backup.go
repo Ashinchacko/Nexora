@@ -1,0 +1,92 @@
+package nexora
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const backupReportPath = "/run/nexora-backup/status.json"
+const backupReportLimit = 512 * 1024
+
+func (a *api) backupRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/backup", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+		if r.URL.RawQuery != "" {
+			apiError(w, http.StatusBadRequest, "invalid_query")
+			return
+		}
+		if report := readBackupReport(backupReportPath, a.now()); report != nil {
+			var metadata map[string]json.RawMessage
+			if json.Unmarshal(report, &metadata) == nil && metadata != nil {
+				metadata["upgrade_restore_supported"] = json.RawMessage("false")
+				var helper unix.Stat_t
+				if unix.Lstat("/usr/local/libexec/nexora-system-backup", &helper) == nil &&
+					helper.Uid == 0 && helper.Mode&unix.S_IFMT == unix.S_IFREG && helper.Mode&0o022 == 0 &&
+					helper.Mode&0o111 != 0 {
+					metadata["upgrade_restore_supported"] = json.RawMessage("true")
+				}
+				reply(w, http.StatusOK, metadata)
+				return
+			}
+		}
+		filesystem := backupRootFilesystem("/proc/self/mountinfo")
+		status := "unavailable"
+		if filesystem != "" && filesystem != "btrfs" {
+			status = "unsupported"
+		}
+		reply(w, http.StatusOK, map[string]any{
+			"status": status, "root": map[string]string{"filesystem": filesystem, "mount_point": "/"},
+		})
+	}))
+}
+
+func readBackupReport(path string, now time.Time) json.RawMessage {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil
+	}
+	file := os.NewFile(uintptr(fd), path)
+	defer file.Close()
+	var stat unix.Stat_t
+	if unix.Fstat(fd, &stat) != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Uid != 0 ||
+		stat.Mode&0o022 != 0 || stat.Size > backupReportLimit {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(file, backupReportLimit+1))
+	var header struct {
+		Status string `json:"status"`
+		At     int64  `json:"generated_at_ms"`
+	}
+	if err != nil || len(body) > backupReportLimit || json.Unmarshal(body, &header) != nil || header.Status == "" {
+		return nil
+	}
+	age := now.Sub(time.UnixMilli(header.At))
+	if header.At <= 0 || age < -time.Minute || age > 12*time.Minute {
+		return nil
+	}
+	return body
+}
+
+func backupRootFilesystem(path string) string {
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	root := ""
+	for scanner.Scan() {
+		mount, filesystem, ok := strings.Cut(scanner.Text(), " - ")
+		fields, kind := strings.Fields(mount), strings.Fields(filesystem)
+		if ok && len(fields) >= 6 && fields[4] == "/" && len(kind) >= 1 {
+			root = kind[0]
+		}
+	}
+	return root
+}

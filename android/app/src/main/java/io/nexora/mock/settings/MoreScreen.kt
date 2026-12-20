@@ -6,16 +6,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.nexora.mock.*
 import io.nexora.mock.R
-import io.nexora.mock.demo.DemoRepository
 import io.nexora.mock.design.*
 import io.nexora.mock.home.DashGlyph
 import io.nexora.mock.home.DashIcon
@@ -39,7 +36,7 @@ import io.nexora.mock.monitoring.*
             }
         }
         SectionTitle("Host tools")
-        SettingRow("Backup", "Last restore point and simulated run", { SettingIcon(DashGlyph.Storage) }) { onOpen("Backup") }
+        SettingRow("Backup", "Btrfs system restore points", { SettingIcon(DashGlyph.Storage) }) { onOpen("Backup") }
         SettingRow("Updates", "Package and security notices", { SettingIcon(DashGlyph.Shield) }) { onOpen("Updates") }
         SettingRow("Power", "Reboot, shut down or wake the simulated host", { SettingIcon(DashGlyph.Power) }, onPower)
         SectionTitle("Reference")
@@ -69,35 +66,6 @@ import io.nexora.mock.monitoring.*
 
 @Composable private fun SettingIcon(glyph: DashGlyph) {
     DashIcon(glyph, MaterialTheme.colorScheme.onSurface, Modifier.size(22.dp))
-}
-
-@Composable internal fun MaintenanceScreen(repository: DemoRepository, modifier: Modifier) {
-    val state by repository.state.collectAsStateWithLifecycle()
-    var confirm by rememberSaveable { mutableStateOf(false) }
-    var feedback by rememberSaveable { mutableStateOf("") }
-    Column(modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        val backup = state.backup
-        InfoList("Backup health", listOf("Status" to backup.status, "Last attempt" to stampLabel.format(backup.lastAttempt),
-            "Last success" to (backup.lastSuccess?.let(stampLabel::format) ?: "Unavailable"),
-            "Destination" to backup.destination, "Backup size" to formatBytes(backup.sizeBytes)))
-        MetricLabel(backup.message)
-        if (state.powerState != "Running") MetricLabel("Host is offline")
-        PrimaryButton(onClick = { confirm = true }, enabled = state.powerState == "Running",
-            modifier = Modifier.fillMaxWidth()) { Text("Run backup · simulate") }
-        if (feedback.isNotBlank()) Text(feedback, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
-    }
-    if (confirm) NexoraDialog(
-        onDismissRequest = { confirm = false },
-        title = { Text("Simulate run backup?") },
-        text = { Text("Only the local backup record and journal will change. No files are copied.") },
-        confirmButton = {
-            MotionTextButton(onClick = {
-                feedback = repository.runBackup().message
-                confirm = false
-            }) { Text("Confirm simulation") }
-        },
-        dismissButton = { MotionTextButton(onClick = { confirm = false }) { Text("Cancel") } },
-    )
 }
 
 @Composable internal fun ReferenceSnapshotScreen(result: SnapshotState, reload: () -> Unit, modifier: Modifier) {

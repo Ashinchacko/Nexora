@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Nexora system snapshot metadata every five minutes
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=5min
+AccuracySec=20s
+
+[Install]
+WantedBy=timers.target

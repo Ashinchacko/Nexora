@@ -1,0 +1,19 @@
+# Nexora System Backup
+
+System Backup manages Snapper restore points for the Btrfs subvolume mounted at `/`. Restore points help recover from accidental changes and problematic upgrades. Keep an independent backup for hardware failure and recovery outside the root filesystem. Root snapshots include files stored directly in that subvolume. Separately mounted filesystems and nested subvolumes such as Home, data drives, and some boot or application mounts are outside its coverage. [Snapper documentation](https://man.archlinux.org/man/snapper.8)
+
+## Setup
+
+The installer offers optional setup after the storage stage. It identifies the root filesystem and checks its Btrfs identity and existing Snapper layout. Unsupported filesystems continue through setup. Existing root Snapper configurations, snapshots, schedules, and retention are reused. A new compatible configuration uses native Snapper timers when there is no existing scheduling conflict. Automatic settings apply only to the root configuration, and no quotas are enabled by this feature.
+
+The installer separately offers interactive operation enrollment for the paired local SSH account. Existing installations can run `deploy/backup/install.sh` and `deploy/backup/enroll.sh <paired-linux-account>` from a trusted checkout as an administrator. Enrollment installs a fixed helper and opts the account into a persistent systemd user manager. Reconnect after group membership is effective. Linux sudo policy still controls whether that account may perform administrative work. The HTTPS service retains its existing identity and privileges.
+
+## Operations
+
+The Backup page lists the measured root filesystem, Snapper status, coverage, and observed restore points. System Backup is the default tab, and Server Backup shows Coming soon. The metadata collector runs independently of the phone and periodically publishes a bounded report readable by the unprivileged Go service. The report excludes snapshot file contents. Unavailable measurements remain unavailable. [Arch Snapper setup](https://wiki.archlinux.org/title/Snapper)
+
+Create, edit, configure, compare, and delete requests open a persistent SSH job. Use **Open operation terminal** to respond to Linux sudo and installer prompts. Detaching leaves the job on the server. The app reads its recorded result after reconnecting. Configuration, retention and delete operations are checked before acting. Deletion excludes the live root, mounted snapshots, current or default snapshots, and pre/post pairs. Comparison returns aggregate change counts from Snapper. It has an output and time limit and stores no file paths.
+
+When configured and supported, System Updates offers a restore-point option enabled by default. The persistent update worker creates a pre snapshot, runs the usual interactive full upgrade, and creates a linked post snapshot after success. Recognizable existing Snapper package hooks take precedence. If pre-snapshot creation fails, the terminal requires explicit confirmation before upgrading without a restore point. A failed post snapshot is reported in the terminal while preserving pacman's actual exit code.
+
+Snapshot file browsing, per-file comparison and recovery are pending confined Files integration. Quota-dependent thresholds are shown when reported and are not editable from Nexora. Full operating system rollback requires a recovery procedure that matches the server's filesystem and boot layout.

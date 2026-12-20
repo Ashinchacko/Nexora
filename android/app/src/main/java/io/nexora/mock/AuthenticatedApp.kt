@@ -54,6 +54,7 @@ import io.nexora.mock.auth.Pairing
 import io.nexora.mock.updates.SystemUpdatesModel
 import io.nexora.mock.updates.UpdateConnection
 import io.nexora.mock.updates.UpdateJobStatus
+import io.nexora.mock.backup.SystemBackupModel
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
@@ -88,7 +89,9 @@ internal fun AuthenticatedApp(
     val identity = paired?.server
     val activity = LocalActivity.current as ComponentActivity
     val updatesModel = remember(activity) { ViewModelProvider(activity)[SystemUpdatesModel::class.java] }
+    val backupModel = remember(activity) { ViewModelProvider(activity)[SystemBackupModel::class.java] }
     val systemUpdates by updatesModel.state.collectAsStateWithLifecycle()
+    val systemBackup by backupModel.state.collectAsStateWithLifecycle()
     val recoverySession by produceState<String?>(null, access, changingServer) {
         value = null
         while (access is AuthState.ConnectionLost && !changingServer) {
@@ -102,7 +105,10 @@ internal fun AuthenticatedApp(
         val permitted = signedIn?.session?.id ?: auth.cachedSessionId()
         savedSessionId?.takeIf { it != permitted }?.let(protectedState::removeState)
         savedSessionId = permitted
-        if (permitted == null && access !is AuthState.Restoring) updatesModel.clear()
+        if (permitted == null && access !is AuthState.Restoring) {
+            updatesModel.clear()
+            backupModel.clear()
+        }
     }
 
     val pairedKey = paired?.pairing?.let { "${it.address}#${it.fingerprint}" }
@@ -127,6 +133,40 @@ internal fun AuthenticatedApp(
             "power:$id:${type.name}", profile.id, identity?.hostname ?: identity?.name ?: "Nexora server",
             type, System.currentTimeMillis(), detail = message,
         ))
+    }
+
+    LaunchedEffect(signedIn?.session?.id, paired?.pairing, systemBackup, dashboardState.profile?.id) {
+        val session = signedIn?.session?.id ?: return@LaunchedEffect
+        val pairing = paired?.pairing ?: return@LaunchedEffect
+        val profile = dashboardState.profile ?: return@LaunchedEffect
+        if (!backupModel.belongsTo(session, pairing) || systemBackup.error != null) return@LaunchedEffect
+        fun send(id: String, kind: ServerEventType, at: Long, message: String, ongoing: String? = null) {
+            notifications.accept(ServerEventTemplates.create(
+                "system-backup:${pairing.fingerprint}:$id", profile.id,
+                identity?.hostname ?: identity?.name ?: "Nexora server", kind, at,
+                detail = message, ongoingKey = ongoing,
+            ))
+        }
+        val report = systemBackup.report
+        val code = report?.alertCode
+        val ongoing = "snapshot-protection:${pairing.fingerprint}"
+        if (code == null) {
+            if (report?.status == "active") notifications.resolveOngoing(profile.id, ongoing)
+        } else if (report.alert != null) {
+            val type = when (code) {
+                "cleanup" -> ServerEventType.BACKUP_CLEANUP_FAILED
+                "space" -> ServerEventType.BACKUP_LOW_SPACE
+                "disabled" -> ServerEventType.BACKUP_PROTECTION_DISABLED
+                else -> ServerEventType.BACKUP_FAILED
+            }
+            send("$code:${System.currentTimeMillis() / 60_000}", type, System.currentTimeMillis(), report.alert, ongoing)
+        }
+        val job = systemBackup.jobs?.job ?: return@LaunchedEffect
+        val finished = job.finished ?: return@LaunchedEffect
+        if (systemBackup.checked && systemBackup.jobs?.error == null && job.operation == "create") {
+            if (job.success) send("${job.id}:completed", ServerEventType.BACKUP_COMPLETED, finished, job.result)
+            else if (job.state == "failed") send("${job.id}:failed", ServerEventType.BACKUP_FAILED, finished, job.result)
+        }
     }
 
     LaunchedEffect(signedIn?.session?.id, paired?.pairing, systemUpdates, dashboardState.profile?.id) {
@@ -350,6 +390,8 @@ internal fun AuthenticatedApp(
                                     onLinkHandled = onLinkHandled,
                                     updatesModel = updatesModel,
                                     updatePackages = { refresh -> auth.systemUpdates(signedIn.session.id, refresh) },
+                                    backupModel = backupModel,
+                                    fetchBackup = { auth.systemBackup(signedIn.session.id) },
                                 )
                             }
                         }

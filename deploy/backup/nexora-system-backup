@@ -1,0 +1,455 @@
+#!/usr/bin/python -I
+"""Fixed System Backup operations. SSH verbs run under the enrolled Linux account."""
+import base64
+import contextlib
+import csv
+import fcntl
+import grp
+import io
+import json
+import os
+import pathlib
+import pwd
+import re
+import selectors
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ENTRY = "/usr/local/libexec/nexora-system-backup"
+DIR = pathlib.Path("/run/nexora-backup-ops")
+ADMISSION = DIR / "admission.lock"
+WORK = DIR / "operation.lock"
+UNIT = "nexora-system-backup-tmux.service"
+BOOT = pathlib.Path("/proc/sys/kernel/random/boot_id")
+CONFIG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}")
+IDENTIFIER = re.compile(r"[0-9a-f]{32}")
+RETENTION = {"normal", "important", "permanent"}
+FLAGS = {"TIMELINE_CREATE", "TIMELINE_CLEANUP", "NUMBER_CLEANUP"}
+LIMITS = {"TIMELINE_LIMIT_" + name for name in ("HOURLY", "DAILY", "WEEKLY", "MONTHLY", "YEARLY")}
+LIMITS |= {"NUMBER_LIMIT", "NUMBER_LIMIT_IMPORTANT"}
+
+
+class Unavailable(Exception):
+    pass
+
+
+def now():
+    return time.time_ns() // 1_000_000
+
+
+def parsed_request(body):
+    if not 0 < len(body) <= 8192:
+        raise Unavailable("Invalid snapshot request.")
+    value = json.loads(body)
+    if not isinstance(value, dict):
+        raise Unavailable("Invalid snapshot request.")
+    op = value.get("op")
+    keys = {
+        "create": {"op", "description", "retention"},
+        "description": {"op", "id", "description"},
+        "retention": {"op", "id", "retention"},
+        "delete": {"op", "ids"},
+        "compare": {"op", "id"},
+        "settings": {"op", "settings"},
+        "configure": {"op"},
+    }
+    if not isinstance(op, str) or op not in keys or value.keys() != keys[op]:
+        raise Unavailable("Invalid snapshot operation.")
+    if "description" in value:
+        description = value["description"]
+        if not isinstance(description, str) or not description.strip() or len(description.encode()) > 140 or any(
+            ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in description
+        ):
+            raise Unavailable("Invalid snapshot description.")
+    if "retention" in value and (not isinstance(value["retention"], str) or value["retention"] not in RETENTION):
+        raise Unavailable("Invalid snapshot retention.")
+    if "ids" in value or "id" in value:
+        ids = value.get("ids", [value.get("id")])
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 32 or any(
+            type(item) is not int or not 0 < item <= 2_147_483_647 for item in ids
+        ) or len(set(ids)) != len(ids):
+            raise Unavailable("Invalid snapshot ID.")
+    if "settings" in value:
+        settings = value["settings"]
+        if not isinstance(settings, dict) or not settings or not set(settings) <= FLAGS | LIMITS:
+            raise Unavailable("Unsupported snapshot settings.")
+        for key, setting in settings.items():
+            if not isinstance(setting, str) or (key in FLAGS and setting not in {"yes", "no"}) or (
+                key in LIMITS and (not re.fullmatch(r"[0-9]{1,3}", setting) or int(setting) > 200)
+            ):
+                raise Unavailable("Invalid snapshot setting.")
+    return value
+
+
+def emit(job=None, error=None, busy=False):
+    print(json.dumps({"job": job, "error": error, "busy": busy}, ensure_ascii=True), flush=True)
+
+
+def run(args, timeout=5):
+    return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+@contextlib.contextmanager
+def lock(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb"):
+        info = os.fstat(fd)
+        if info.st_uid != 0 or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
+            raise Unavailable("The snapshot operation lock is unavailable.")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+def state_file(user):
+    folder = pathlib.Path(user.pw_dir) / ".local/state/nexora-system-backup"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != user.pw_uid or info.st_mode & 0o077:
+        raise Unavailable("The snapshot job state directory is unsafe.")
+    return folder / "job.json"
+
+
+def load(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 4096:
+            raise Unavailable("Snapshot job state is unsafe.")
+        value = json.loads(handle.read(4097))
+    if not isinstance(value, dict) or not IDENTIFIER.fullmatch(str(value.get("id", ""))) or value.get("state") not in {
+        "starting", "running", "succeeded", "failed", "interrupted", "unknown"
+    }:
+        raise Unavailable("Snapshot job state is malformed.")
+    return value
+
+
+def save(path, value):
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        pathlib.Path(temporary).unlink(missing_ok=True)
+
+
+def tmux(user):
+    return ["/usr/bin/tmux", "-S", f"/run/user/{user.pw_uid}/nexora-system-backup.sock", "-f", "/dev/null"]
+
+
+def job_name(job):
+    return "nexora-backup-" + job["id"]
+
+
+def reconcile(path, job):
+    if job and job["state"] in {"starting", "running"}:
+        if job.get("boot_id") != BOOT.read_text().strip():
+            job.update(state="interrupted", finished_at_ms=now())
+            save(path, job)
+        elif job["state"] == "running" or now() - job["started_at_ms"] > 15_000:
+            job.update(state="unknown", finished_at_ms=now())
+            save(path, job)
+    return job
+
+
+def start(user, path, body):
+    value = parsed_request(body)
+    with lock(ADMISSION) as admitted:
+        if not admitted:
+            emit(load(path), busy=True)
+            return
+        with lock(WORK) as idle:
+            if not idle:
+                emit(load(path), busy=True)
+                return
+            old = reconcile(path, load(path))
+            if old and old["state"] == "starting":
+                emit(old, busy=True)
+                return
+            linger = run(["/usr/bin/loginctl", "show-user", str(user.pw_uid), "-p", "Linger", "--value"])
+            if linger.returncode or linger.stdout.strip() != "yes":
+                raise Unavailable("This Linux account needs a persistent systemd user manager.")
+            if run(["/usr/bin/systemctl", "--user", "is-active", "--quiet", UNIT]).returncode:
+                connection = run(["/usr/bin/systemd-run", "--user", "--quiet", "--service-type=exec",
+                                  f"--unit={UNIT}", *tmux(user), "-D"])
+                if connection.returncode:
+                    raise Unavailable("The persistent backup terminal could not start.")
+            for _ in range(15):
+                if pathlib.Path(tmux(user)[2]).is_socket():
+                    break
+                time.sleep(.1)
+            job = {"id": uuid.uuid4().hex, "boot_id": BOOT.read_text().strip(), "state": "starting",
+                   "operation": value["op"], "started_at_ms": now()}
+            save(path, job)
+        argument = base64.urlsafe_b64encode(body).decode()
+        new = run([*tmux(user), "-N", "new-session", "-d", "-s", job_name(job),
+                   ENTRY, "_run", job["id"], argument])
+        if new.returncode:
+            with lock(WORK) as idle:
+                job = load(path)
+                if idle and job["state"] == "starting":
+                    job.update(state="failed", error="The backup terminal could not launch.", finished_at_ms=now())
+                    save(path, job)
+        emit(load(path))
+
+
+def worker(path, identifier, encoded):
+    request = parsed_request(base64.urlsafe_b64decode(encoded))
+    with lock(WORK) as acquired:
+        if not acquired:
+            return 1
+        job = load(path)
+        if not job or job["id"] != identifier or job["state"] != "starting" or job["boot_id"] != BOOT.read_text().strip():
+            return 1
+        job.update(state="running")
+        save(path, job)
+        command = ["/usr/bin/sudo", "--", ENTRY, "_apply", encoded]
+        if request["op"] == "compare":
+            outcome = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=False)
+            code = outcome.returncode
+            result = outcome.stdout.strip()
+            if code == 0 and re.fullmatch(r"Changes since restore point [0-9]+: [0-9]+ added, [0-9]+ removed, [0-9]+ modified\.", result):
+                job["summary"] = result
+        else:
+            code = subprocess.call(command)
+        job.update(state="succeeded" if code == 0 else "failed", exit_status=code, finished_at_ms=now())
+        save(path, job)
+        print(f"Snapshot operation recorded as {job['state']}.", flush=True)
+        return 0 if code == 0 else 1
+
+
+def snapper(config, *args):
+    return ["/usr/bin/snapper", "--config", config, *args]
+
+
+def root_config():
+    if run(["/usr/bin/findmnt", "-n", "-o", "FSTYPE", "--mountpoint", "/"]).stdout.strip() != "btrfs":
+        raise Unavailable("A Btrfs root is required.")
+    listing = run(["/usr/bin/snapper", "--utc", "--csvout", "list-configs", "--columns", "config,subvolume"])
+    if listing.returncode:
+        raise Unavailable("Snapper configuration could not be verified.")
+    configs = [row["config"] for row in csv.DictReader(listing.stdout.splitlines())
+               if row.get("subvolume") == "/" and CONFIG.fullmatch(row.get("config", ""))]
+    if len(configs) != 1:
+        raise Unavailable("A single Snapper configuration for / is required.")
+    name = configs[0]
+    settings = run(snapper(name, "--csvout", "get-config", "--columns", "key,value"))
+    values = {row["key"]: row["value"] for row in csv.DictReader(io.StringIO(settings.stdout))}
+    if settings.returncode or values.get("SUBVOLUME") != "/" or values.get("FSTYPE") != "btrfs":
+        raise Unavailable("The Snapper root configuration could not be verified.")
+    return name
+
+
+def retention_args(retention, existing=False):
+    return ["--cleanup-algorithm", "" if retention == "permanent" else "number",
+            "--userdata", ("important=yes" if retention == "important" else "important=no" if existing else "nexora=manual")]
+
+
+def verified_snapshot(config, identifier):
+    path = pathlib.Path(f"/.snapshots/{identifier}/snapshot")
+    if path.resolve(strict=True) != path or not path.is_dir():
+        raise Unavailable("The selected snapshot is unavailable.")
+    listing = run(snapper(config, "--utc", "--csvout", "list", "--columns", "number,type,active,default"))
+    if listing.returncode:
+        raise Unavailable("The selected snapshot type could not be verified.")
+    rows = csv.DictReader(io.StringIO(listing.stdout))
+    if not any(row.get("number") == str(identifier) and row.get("type") == "single"
+               and row.get("active", "") in {"false", "no", "0"}
+               and row.get("default", "") in {"false", "no", "0"} for row in rows):
+        raise Unavailable("Only verified inactive, non-default single snapshots can be changed.")
+    return path
+
+
+def comparison(config, identifier):
+    limit = 4 * 1024 * 1024
+    data = bytearray()
+    deadline = time.monotonic() + 90
+    with subprocess.Popen(snapper(config, "status", f"{identifier}..0"), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE) as child, selectors.DefaultSelector() as ready:
+        ready.register(child.stdout, selectors.EVENT_READ)
+        try:
+            while time.monotonic() < deadline and ready.select(max(0, deadline - time.monotonic())):
+                block = os.read(child.stdout.fileno(), min(65536, limit + 1 - len(data)))
+                if not block:
+                    if child.wait(timeout=max(0, deadline - time.monotonic())):
+                        break
+                    rows = data.splitlines()
+                    added = sum(line.startswith(b"+") for line in rows)
+                    removed = sum(line.startswith(b"-") for line in rows)
+                    changed = sum(bool(line.strip()) for line in rows) - added - removed
+                    return f"Changes since restore point {identifier}: {added} added, {removed} removed, {changed} modified."
+                data.extend(block)
+                if len(data) > limit:
+                    break
+        finally:
+            if child.poll() is None:
+                child.kill()
+    raise Unavailable("Snapper could not complete the comparison within the output or time limit.")
+
+
+def apply(value):
+    if value["op"] == "configure":
+        code = subprocess.call(["/usr/bin/systemd-inhibit", "--what=shutdown", "--mode=block",
+                                "--who=Nexora System Backup", "--why=Snapper setup",
+                                "/usr/bin/bash", "/usr/local/libexec/nexora-backup/install.sh"])
+        if code == 0:
+            root_config()
+        return code
+    config = root_config()
+    op = value["op"]
+    if op == "compare":
+        print(comparison(config, value["id"]), flush=True)
+        return 0
+    if op == "create":
+        command = snapper(config, "create", "--print-number", "--description", value["description"],
+                          *retention_args(value["retention"]))
+    elif op in {"description", "retention"}:
+        identifier = value["id"]
+        verified_snapshot(config, identifier)
+        change = ["--description", value["description"]] if op == "description" else retention_args(value["retention"], True)
+        command = snapper(config, "modify", *change, str(identifier))
+    elif op == "delete":
+        current = run(["/usr/bin/findmnt", "-n", "-o", "FSROOT", "--mountpoint", "/"])
+        all_mounts = run(["/usr/bin/findmnt", "-rn", "-o", "SOURCE,FSROOT"])
+        if current.returncode or all_mounts.returncode or not current.stdout.strip() or ".snapshots/" in current.stdout:
+            raise Unavailable("The active root must be verified before deleting a snapshot.")
+        for identifier in value["ids"]:
+            verified_snapshot(config, identifier)
+            if f"/.snapshots/{identifier}/snapshot" in all_mounts.stdout:
+                raise Unavailable("A selected snapshot is mounted.")
+        command = snapper(config, "delete", *(str(item) for item in value["ids"]))
+    else:
+        settings = value["settings"]
+        for key, timer in (("TIMELINE_CREATE", "snapper-timeline.timer"),
+                           ("TIMELINE_CLEANUP", "snapper-cleanup.timer"),
+                           ("NUMBER_CLEANUP", "snapper-cleanup.timer")):
+            if settings.get(key) == "yes" and run(["/usr/bin/systemctl", "is-active", "--quiet", timer]).returncode:
+                raise Unavailable("Enable the corresponding Snapper timer through setup first.")
+        command = snapper(config, "set-config", *(f"{key}={setting}" for key, setting in settings.items()))
+    code = subprocess.call(["/usr/bin/systemd-inhibit", "--what=shutdown", "--mode=block",
+                            "--who=Nexora System Backup", "--why=Snapper operation", *command])
+    subprocess.run(["/usr/bin/systemctl", "start", "--no-block", "nexora-backup-status.service"], check=False)
+    return code
+
+
+def apply_with_maintenance_guard(value):
+    with contextlib.ExitStack() as stack:
+        for name in ("/run/nexora-update-admission.lock", "/run/nexora-update.lock"):
+            path = pathlib.Path(name)
+            if path.exists() and not stack.enter_context(lock(path)):
+                raise Unavailable("A system update is active.")
+        if os.path.lexists("/var/lib/pacman/db.lck"):
+            raise Unavailable("Pacman is busy.")
+        return apply(value)
+
+
+def update_with_restore_point():
+    def confirm_without_snapshot():
+        print("The pre-update restore point could not be created. Type PROCEED to upgrade without it:", flush=True)
+        return sys.stdin.isatty() and sys.stdin.readline(40).strip() == "PROCEED"
+
+    hook_paths = (pathlib.Path("/etc/pacman.d/hooks"), pathlib.Path("/usr/share/libalpm/hooks"))
+    use_hooks = any(
+        "snapper" in path.name.lower() or "snapper" in path.read_text(errors="replace")[:65536].lower()
+        for folder in hook_paths for path in folder.glob("*.hook")
+        if path.is_file() and path.stat().st_size <= 65536
+    )
+    pre = None
+    config = None
+    if use_hooks:
+        print("Existing Snapper pacman hooks were detected. Nexora will leave snapshot creation to those hooks.", flush=True)
+    else:
+        try:
+            config = root_config()
+            snapshot = run(snapper(config, "create", "--type", "pre", "--print-number", "--cleanup-algorithm", "number",
+                                   "--userdata", "nexora=update", "--description", "Before Nexora system upgrade"), timeout=60)
+            if snapshot.returncode or not re.fullmatch(r"[1-9][0-9]{0,9}", snapshot.stdout.strip()):
+                raise Unavailable("The pre-update snapshot was not recorded.")
+            pre = snapshot.stdout.strip()
+            print(f"Pre-update restore point {pre} created.", flush=True)
+        except (Unavailable, OSError, KeyError, subprocess.TimeoutExpired):
+            if not confirm_without_snapshot():
+                return 1
+    code = subprocess.call(["/usr/bin/pacman", "-Syu"])
+    if code == 0 and pre is not None:
+        try:
+            post = run(snapper(config, "create", "--type", "post", "--pre-number", pre, "--print-number",
+                               "--cleanup-algorithm", "number", "--userdata", "nexora=update",
+                               "--description", "After Nexora system upgrade"), timeout=60)
+            if post.returncode or not re.fullmatch(r"[1-9][0-9]{0,9}", post.stdout.strip()):
+                raise Unavailable("Post-update snapshot unavailable.")
+            print(f"Post-update restore point {post.stdout.strip()} created.", flush=True)
+        except (Unavailable, OSError, subprocess.TimeoutExpired):
+            print("The package upgrade succeeded, but the post-update restore point failed.", flush=True)
+    subprocess.run(["/usr/bin/systemctl", "start", "--no-block", "nexora-backup-status.service"], check=False)
+    return code
+
+
+def main(args):
+    os.umask(0o077)
+    try:
+        terminal_type = os.environ.get("TERM", "xterm-256color")
+        os.environ.clear()
+        os.environ.update(PATH="/usr/bin", LC_ALL="C.UTF-8",
+                          TERM=terminal_type if re.fullmatch(r"[A-Za-z0-9_.+-]{1,48}", terminal_type) else "xterm-256color")
+        if args == ["_update"]:
+            if os.geteuid() != 0:
+                raise Unavailable("This operation requires interactive sudo.")
+            return update_with_restore_point()
+        if len(args) == 2 and args[0] == "_apply":
+            if os.geteuid() != 0:
+                raise Unavailable("This operation requires interactive sudo.")
+            return apply_with_maintenance_guard(parsed_request(base64.urlsafe_b64decode(args[1])))
+        user = pwd.getpwuid(os.getuid())
+        if user.pw_uid == 0 or grp.getgrnam("nexora-backup").gr_gid not in os.getgroups() + [os.getgid()]:
+            raise Unavailable("Enroll the paired Linux account for System Backup.")
+        os.environ.update(XDG_RUNTIME_DIR=f"/run/user/{user.pw_uid}",
+                          HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name,
+                          DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{user.pw_uid}/bus")
+        path = state_file(user)
+        if args == ["start"]:
+            start(user, path, sys.stdin.buffer.read(8193))
+            return 0
+        if args == ["status"]:
+            with lock(ADMISSION) as admitted, lock(WORK) as idle:
+                job = load(path)
+                emit(reconcile(path, job) if admitted and idle else job, busy=not admitted or not idle)
+            return 0
+        if args == ["attach"]:
+            job = load(path)
+            if not job or job["state"] not in {"starting", "running"} or not sys.stdin.isatty():
+                raise Unavailable("No persistent backup terminal is available.")
+            terminal = tmux(user)
+            os.execv(terminal[0], [*terminal, "-N", "attach-session", "-t", "=" + job_name(job)])
+        if len(args) == 3 and args[0] == "_run" and IDENTIFIER.fullmatch(args[1]):
+            return worker(path, args[1], args[2])
+        raise Unavailable("Invalid System Backup operation.")
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired, Unavailable) as error:
+        message = str(error) if isinstance(error, Unavailable) else "System Backup state or prerequisites could not be verified."
+        if args in (["start"], ["status"]):
+            emit(error=message)
+            return 0
+        print(message, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

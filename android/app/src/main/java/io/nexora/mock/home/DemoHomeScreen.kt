@@ -40,7 +40,8 @@ internal enum class HomeAction { Services, Processes, Apps, Logs, Terminal, File
 internal fun HomeScreen(state: DemoState, connection: PairedConnection, network: NetworkUiState, storageId: String,
                        onStorageId: (String) -> Unit, onResource: (MonitorResource) -> Unit,
                        onAction: (HomeAction) -> Unit, modifier: Modifier = Modifier, raid: StorageUiState, inspectStorage: (String) -> Unit,
-                       cpu: CpuUiState, memory: MemoryUiState, systemUpdates: SystemUpdatesState = SystemUpdatesState()) {
+                       cpu: CpuUiState, memory: MemoryUiState, systemUpdates: SystemUpdatesState = SystemUpdatesState(),
+                       backupAlert: String? = null) {
     val spaces = remember(raid.devices) { liveSpaces(raid.devices) }
     val space = liveSelection(spaces, storageId)
     BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
@@ -89,13 +90,13 @@ internal fun HomeScreen(state: DemoState, connection: PairedConnection, network:
             }
             val failed = state.services.count { it.status == ServiceStatus.Failed }
             if (failed > 0) AlertRow(if (failed == 1) state.services.first { it.status == ServiceStatus.Failed }.id + " failed" else "$failed failed services", "Inspect services and logs", DashGlyph.Alert, attentionColor(true)) { onAction(HomeAction.FailedServices) }
-            if (state.backup.status == "Failed") AlertRow("Last backup failed", "Review restore point and retry", DashGlyph.Storage, attentionColor()) { onAction(HomeAction.Backup) }
+            if (backupAlert != null) AlertRow("System Backup", backupAlert, DashGlyph.Storage, attentionColor()) { onAction(HomeAction.Backup) }
             val updateNotice = systemUpdates.homeNotice()
             updateNotice?.let { (title, detail) ->
                 AlertRow(title, detail, DashGlyph.Shield, MaterialTheme.colorScheme.primary) { onAction(HomeAction.Updates) }
             }
             if (state.powerState == "Off") AlertRow("Host offline", "Open simulated power controls", DashGlyph.Power, attentionColor()) { onAction(HomeAction.Power) }
-            if (storageAlerts.isEmpty() && failed == 0 && state.backup.status != "Failed" && updateNotice == null && state.powerState != "Off") MetricLabel("No active alerts")
+            if (storageAlerts.isEmpty() && failed == 0 && backupAlert == null && updateNotice == null && state.powerState != "Off") MetricLabel("No active alerts")
             SectionTitle("Server tools")
             ActionGrid(
                 listOf(HomeAction.Processes to DashGlyph.Processes, HomeAction.Logs to DashGlyph.Logs,

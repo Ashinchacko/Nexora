@@ -50,6 +50,9 @@ import io.nexora.mock.auth.PairedConnection
 import io.nexora.mock.auth.AuthState
 import io.nexora.mock.auth.AuthResult
 import io.nexora.mock.auth.SshTarget
+import io.nexora.mock.backup.BackupState
+import io.nexora.mock.backup.SystemBackupModel
+import io.nexora.mock.backup.SystemBackupScreen
 import io.nexora.mock.terminal.SshTerminalModel
 import io.nexora.mock.terminal.SshTerminalScreen
 import io.nexora.mock.auth.admin.AccountScreen
@@ -121,6 +124,7 @@ private const val NOTIFICATION_SETTINGS = "Notification Settings"
 private const val NOTIFICATION_PERMISSION = "Notification permission"
 private const val TEST_NOTIFICATION = "Test Notification"
 private const val UPDATE_SESSION = "Update session"
+private const val BACKUP_SESSION = "Snapshot operation"
 private val notificationRoutes = setOf(NOTIFICATIONS, NOTIFICATION_SETTINGS, NOTIFICATION_PERMISSION, TEST_NOTIFICATION)
 private fun rootFor(route: String) = when {
     route in sections || route == "Logs" || route == FAILED || route.startsWith("unit:") ||
@@ -156,6 +160,8 @@ internal fun NexoraApp(
     onLinkHandled: (NexoraLink) -> Unit,
     updatesModel: SystemUpdatesModel,
     updatePackages: suspend (Boolean) -> JSONObject,
+    backupModel: SystemBackupModel,
+    fetchBackup: suspend () -> JSONObject,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val alerts by notifications.state.collectAsStateWithLifecycle()
@@ -229,6 +235,19 @@ internal fun NexoraApp(
         else -> null
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val backupObserved by backupModel.state.collectAsStateWithLifecycle()
+    val backup = backupObserved.takeIf { backupModel.belongsTo(auth.session.id, connection.pairing) } ?: BackupState()
+    val backupVisible = route == "Backup" || route == BACKUP_SESSION
+    val currentBackupVisible by rememberUpdatedState(backupVisible)
+    val currentBackupAccess by rememberUpdatedState(allowTerminal)
+    val currentBackupFetch by rememberUpdatedState(fetchBackup)
+    LaunchedEffect(backupModel, lifecycle, auth.session.id, connection.pairing) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            backupModel.observe(auth.session.id, connection.pairing, { currentBackupAccess() },
+                { currentBackupFetch() }, { currentBackupVisible })
+        }
+    }
+    LaunchedEffect(backupVisible) { if (backupVisible) backupModel.refresh() }
     val observedUpdates by updatesModel.state.collectAsStateWithLifecycle()
     val updates = observedUpdates.takeIf { updatesModel.belongsTo(auth.session.id, connection.pairing) }
         ?: SystemUpdatesState()
@@ -432,7 +451,7 @@ internal fun NexoraApp(
             backOffset = 0f
         }
     }
-    val terminalInsetsRoute = route == "Terminal" || route == UPDATE_SESSION
+    val terminalInsetsRoute = route == "Terminal" || route == UPDATE_SESSION || route == BACKUP_SESSION
     val terminalImeVisible = terminalInsetsRoute && WindowInsets.isImeVisible
     PredictiveBackHandler(enabled = stack.size > 1 && profile != null && !terminalImeVisible) { events ->
         previewBack(events, ::back)
@@ -554,7 +573,7 @@ internal fun NexoraApp(
                 powerMessage, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
-            if (!terminalInsetsRoute && route != "Updates" && route != "Files" && !cpuDetail && !memoryDetail && !networkDetail &&
+            if (!terminalInsetsRoute && route != "Updates" && route != "Backup" && route != "Files" && !cpuDetail && !memoryDetail && !networkDetail &&
                 !storageRoute && !servicesRoute && !processesRoute) Text(
                 if (route == "Home" || route == "Hardware") "Live resources · Management in preview" else "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
@@ -609,7 +628,8 @@ internal fun NexoraApp(
                 when {
                     route == "Home" -> HomeScreen(projected, connection, network, prefs.storageId,
                         { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, raid, ::inspectStorage,
-                        cpu = cpu, memory = memory, systemUpdates = updates)
+                        cpu = cpu, memory = memory, systemUpdates = updates,
+                        backupAlert = backup.report?.alert?.let { if (backup.error != null) "$it · Stale" else it })
                     route == "Apps" -> if (storage != null && appState != null) {
                         val actions: AppsStoreActions = storage.apps as AppsStoreActions
                         val rows = remember(appState) { StoreProjection.list(appState) }
@@ -925,9 +945,15 @@ internal fun NexoraApp(
                             }
                         }
                     }
-                    route == "Backup" -> MaintenanceScreen(model.demo, content)
+                    route == "Backup" -> SystemBackupScreen(backup.ui, backupModel::refresh, backupModel::start,
+                        onAttach = { open(BACKUP_SESSION) }, modifier = content)
+                    route == BACKUP_SESSION -> SystemUpdateTerminal(auth.session.id, connection.pairing, allowTerminal,
+                        terminalImeVisible, ::back, content, backup = true)
                     route == "Updates" -> SystemUpdatesScreen(updates, updatesModel::refresh, updatesModel::start,
-                        { open(UPDATE_SESSION) }, { switchRoot(Destination.Terminal) }, { powerSheet = true }, content)
+                        { open(UPDATE_SESSION) }, { switchRoot(Destination.Terminal) }, { powerSheet = true }, content,
+                        restorePointAvailable = backup.error == null && backup.report?.let {
+                            it.configured && it.upgradeRestoreSupported
+                        } == true)
                     route == UPDATE_SESSION -> SystemUpdateTerminal(auth.session.id, connection.pairing, allowTerminal,
                         terminalImeVisible, ::back, content)
                     route == "Reference snapshot" -> ReferenceSnapshotScreen(state.snapshot, model::reload, content)
