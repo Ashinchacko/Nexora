@@ -1,0 +1,1471 @@
+#!/usr/bin/python3 -I
+"""Nexora Files. One bounded request on stdin, under the paired SSH account."""
+
+import array
+import contextlib
+import ctypes
+import errno
+import fcntl
+import grp
+import hashlib
+import json
+import os
+import pwd
+import re
+import secrets
+import stat
+import struct
+import subprocess
+import sys
+import time
+import zipfile
+
+ENTRY = "/usr/local/bin/nexora-files"
+HEADER = 16 * 1024
+RESPONSE = 256 * 1024
+EDIT = 2 * 1024 * 1024
+UPLOAD = 64 * 1024**3
+MAX_NODES = 50000
+MAX_DEPTH = 64
+CHUNK = 512 * 1024
+UPLOAD_CHUNK = 4 * 1024**2
+UID = os.geteuid()
+ACCOUNT = pwd.getpwuid(UID)
+HOME = ACCOUNT.pw_dir
+GROUPS = sorted(set(os.getgroups()) | {os.getegid()})
+PRIVATE = {".ssh", ".gnupg", ".netbird", ".aws", ".kube", "nexora-apps", ".gnome2_private", ".nexora-files",
+           ".snapshots", "@snapshots", ".nexora-backup", ".nexora-backups", "nexora-backups",
+           "authorized_keys", "authorized_keys2", ".netrc", ".env", ".git-credentials",
+           "id_rsa", "id_dsa", "id_ed25519", "id_ecdsa"}
+HIDDEN = ("/root", "/proc", "/sys", "/dev", "/etc/nexora", "/etc/nexora-apps.json", "/var/lib/nexora",
+          "/var/lib/nexora-data", "/run/nexora", "/run/credentials", "/etc/netbird",
+          "/var/lib/nexora-backup", "/var/lib/nexora-backups", "/run/nexora-backup",
+          "/run/nexora-backup-ops", "/etc/snapper", "/etc/nexora-backup",
+          "/var/lib/netbird", "/run/netbird", "/var/lib/private", "/etc/ssl/private",
+          "/etc/sudoers.d", "/etc/polkit-1", "/etc/security", "/etc/ssh",
+          "/etc/shadow", "/etc/shadow-", "/etc/gshadow", "/etc/gshadow-", "/etc/sudoers")
+SYSTEM = ("/etc", "/boot", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/var", "/lost+found")
+VIRTUAL = {"proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "securityfs", "autofs",
+           "debugfs", "tracefs", "configfs", "bpf", "ramfs", "mqueue", "hugetlbfs", "fusectl"}
+ENV = {"PATH": "/usr/bin", "LC_ALL": "C.UTF-8", "XDG_RUNTIME_DIR": f"/run/user/{UID}"}
+O_PATH = os.O_PATH | os.O_NOFOLLOW
+NOREPLACE, EXCHANGE = 1, 2
+RENAME = ctypes.CDLL(None, use_errno=True).renameat2
+RENAME.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+RENAME.restype = ctypes.c_int
+
+
+class Failure(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def require(condition, code="invalid", message="Invalid Files request."):
+    if not condition:
+        raise Failure(code, message)
+
+
+def changed(condition):
+    require(condition, "changed", "The item or mount changed. Refresh the folder and try again.")
+
+
+def error(exc):
+    if isinstance(exc, Failure):
+        return dict(ok=False, code=exc.code, message=str(exc))
+    if isinstance(exc, OSError):
+        code = {
+            errno.EACCES: "denied", errno.EPERM: "denied", errno.EROFS: "readonly",
+            errno.ELOOP: "protected", errno.ENOENT: "missing", errno.ENOTDIR: "missing",
+            errno.EEXIST: "conflict", errno.ENOTEMPTY: "conflict", errno.EXDEV: "changed",
+            errno.ENOSPC: "space", errno.EDQUOT: "space", errno.EBUSY: "busy",
+            errno.ENOSYS: "unsupported", errno.EOPNOTSUPP: "unsupported",
+        }.get(exc.errno, "io")
+        return dict(ok=False, code=code, message=os.strerror(exc.errno or errno.EIO))
+    return dict(ok=False, code="invalid", message="Invalid or incomplete Files request.")
+
+
+def under(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def validate(path):
+    require(isinstance(path, str) and path.startswith("/") and len(path.encode()) <= 2048)
+    if path == "/":
+        return
+    for name in path[1:].split("/"):
+        require(name and name not in (".", "..") and len(name.encode()) <= 255
+                and not re.search(r"[\x00-\x1f\x7f-\x9f\ufffd]", name))
+        lower = name.lower()
+        require(lower not in PRIVATE and not lower.startswith((".nexora-files-", ".env."))
+                and not lower.endswith((".key", ".p12", ".pfx", ".pem")),
+                "protected", "This name is protected in Nexora.")
+    require(not any(under(path, item) for item in HIDDEN), "protected", "This location is protected.")
+
+
+def system_path(path):
+    return (path in ("/", "/home") or any(under(path, item) for item in SYSTEM)
+            or (under(path, "/run") and not under(path, "/run/media")))
+
+
+def writable_path(path):
+    validate(path)
+    require(not system_path(path), "protected", "System locations are read-only in Nexora.")
+
+
+def proc(fd):
+    return f"/proc/self/fd/{fd}"
+
+
+def mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        for line in info:
+            if line.startswith("mnt_id:"):
+                return int(line.split()[1])
+    raise Failure("unsupported", "Linux mount IDs are unavailable.")
+
+
+def mount_table():
+    mounts = {}
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as info:
+        for line in info:
+            fields = line.split()
+            root = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])
+            separator = fields.index("-", 6)
+            flags = fields[5].split(",") + fields[separator + 3].split(",")
+            mid = int(fields[0])
+            subtree = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[3])
+            mounts[mid] = dict(mount=root, mountId=mid, fs=fields[separator + 1], readOnly="ro" in flags,
+                               _subtree=subtree)
+    return mounts
+
+
+def safe_type(info):
+    require(stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode),
+            "protected", "Links and special files cannot be used here.")
+
+
+@contextlib.contextmanager
+def pinned(path, allow_link=False):
+    """Walk one component at a time. Never follow a user-supplied link."""
+    fd = os.open("/", O_PATH)
+    try:
+        if path != "/":
+            parts = path[1:].split("/")
+            for index, name in enumerate(parts):
+                child = os.open(name, O_PATH, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                info = os.fstat(fd)
+                if not (allow_link and index == len(parts) - 1 and stat.S_ISLNK(info.st_mode)):
+                    safe_type(info)
+        changed(os.readlink(proc(fd)) == path)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def mount_for(fd, table):
+    mount = table.get(mount_id(fd))
+    changed(mount is not None and under(os.readlink(proc(fd)), mount["mount"]))
+    require(mount["fs"] not in VIRTUAL, "protected", "Virtual filesystems are protected.")
+    # A bind alias or separately mounted snapshot must not bypass pathname policy.
+    result = mount.copy()
+    validate(result.pop("_subtree", "/"))
+    result["readOnly"] |= bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY)
+    return result
+
+
+def catalog():
+    table, roots = mount_table(), []
+    for mid, mount in table.items():
+        path = mount["mount"]
+        if mount["fs"] in VIRTUAL:
+            continue
+        try:
+            validate(path)
+            with pinned(path) as fd:
+                if mount_id(fd) == mid and stat.S_ISDIR(os.fstat(fd).st_mode):
+                    roots.append(dict(**mount_for(fd, table), protected=system_path(path)))
+        except (OSError, Failure, UnicodeError):
+            continue
+    return dict(home=HOME, uid=UID, user=ACCOUNT.pw_name, mounts=roots)
+
+
+def identity(info):
+    return f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}:{info.st_mtime_ns}:{info.st_size}"
+
+
+def same(first, second):
+    return os.path.samestat(first, second)
+
+
+def access(fd, mode):
+    return os.access(proc(fd), mode, effective_ids=True)
+
+
+def locked(fd):
+    """Linux FS_IOC_GETFLAGS. Unsupported filesystems still enforce their own policy."""
+    try:
+        readable = os.open(proc(fd), os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            flags = array.array("i", [0])
+            fcntl.ioctl(readable, 0x80006601 | (struct.calcsize("l") << 16), flags)
+            return bool(flags[0] & (0x10 | 0x20))  # immutable or append-only
+        finally:
+            os.close(readable)
+    except OSError:
+        return None
+
+
+def acl(fd):
+    try:
+        result = subprocess.run(["/usr/bin/getfacl", "-cp", "--", proc(fd)], pass_fds=(fd,),
+                                capture_output=True, timeout=2, env=ENV, check=True)
+        if len(result.stdout) <= HEADER:
+            return result.stdout.decode("utf-8", errors="replace").strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def configured_mounts():
+    # A missing data mount must never silently turn into a write to its backing directory.
+    try:
+        with open("/etc/fstab", encoding="utf-8", errors="replace") as config:
+            for line in config:
+                fields = line.partition("#")[0].split()
+                if len(fields) >= 3 and fields[1].startswith("/") and fields[2] != "swap":
+                    yield re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[1]).rstrip("/") or "/"
+    except FileNotFoundError:
+        return
+
+
+def missing_mount(path, mount):
+    return any(under(path, target) and not under(mount["mount"], target) for target in configured_mounts())
+
+
+def inspect(path):
+    validate(path)
+    with pinned(path, allow_link=True) as fd:
+        info = os.fstat(fd)
+        link = stat.S_ISLNK(info.st_mode)
+        mount = mount_for(fd, mount_table())
+        try:
+            owner = pwd.getpwuid(info.st_uid).pw_name
+        except KeyError:
+            owner = str(info.st_uid)
+        try:
+            group = grp.getgrgid(info.st_gid).gr_name
+        except KeyError:
+            group = str(info.st_gid)
+        directory = stat.S_ISDIR(info.st_mode)
+        try:
+            user_group = grp.getgrgid(os.getegid()).gr_name
+        except KeyError:
+            user_group = str(os.getegid())
+        names = {}
+        for gid in GROUPS[:128]:
+            try:
+                names[str(gid)] = grp.getgrgid(gid).gr_name
+            except KeyError:
+                continue
+        unavailable = missing_mount(path, mount)
+        protected = unavailable or system_path(path) or (not directory and info.st_nlink != 1)
+        # /proc/self/fd/N may dereference a symlink. Never use it for link access or attributes.
+        immutable = None if link else locked(fd)
+        permitted = not (mount["readOnly"] or protected or immutable)
+        parent_ok = False
+        if permitted and path not in (HOME, mount["mount"]):
+            with pinned(os.path.dirname(path)) as parent:
+                ps = os.fstat(parent)
+                parent_ok = (not system_path(os.path.dirname(path))
+                             and access(parent, os.W_OK | os.X_OK) and not locked(parent)
+                             and (not ps.st_mode & stat.S_ISVTX or UID in (ps.st_uid, info.st_uid)))
+        can_change = not link and permitted and info.st_uid == UID and path not in (HOME, mount["mount"])
+        return dict(**mount, userGroup=user_group, groupNames=names,
+                    message="A configured filesystem is not mounted." if unavailable else None,
+                    uid=UID, gid=os.getegid(), groups=GROUPS, user=ACCOUNT.pw_name, home=HOME,
+                    owner=owner, group=group, ownerUid=info.st_uid, ownerGid=info.st_gid,
+                    mode=f"{stat.S_IMODE(info.st_mode):04o}", acl=None if link else acl(fd), immutable=immutable,
+                    symlink=link, readable=not link and access(fd, os.R_OK), writable=not link and access(fd, os.W_OK),
+                    executable=not link and access(fd, os.X_OK),
+                    canCreate=permitted and directory and access(fd, os.W_OK | os.X_OK),
+                    canRename=not link and parent_ok, canDelete=parent_ok, canChmod=can_change,
+                    canChown=can_change and not info.st_mode & 0o6000,
+                    protected=protected, identity=identity(info))
+
+
+def rename(src, old, dst, new, flags=NOREPLACE):
+    if RENAME(src, os.fsencode(old), dst, os.fsencode(new), flags) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+
+
+@contextlib.contextmanager
+def child(parent, name, mid, allow_link=False):
+    fd = os.open(name, O_PATH, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        if not (allow_link and stat.S_ISLNK(info.st_mode)):
+            safe_type(info)
+        changed(mount_id(fd) == mid and info.st_dev == os.fstat(parent).st_dev)
+        require(stat.S_ISDIR(info.st_mode) or info.st_nlink == 1,
+                "protected", "Files with multiple hard links are protected.")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+class Target:
+    """A pinned parent and an optional pinned entry on the requested mount."""
+
+    def __init__(self, stack, path, mid, table, writable=True, allow_link=False, parent_only=False):
+        writable_path(path)
+        require(type(mid) is int and mid > 0)
+        self.folder, self.name = os.path.split(path)
+        self.path, self.mid, self.stack = path, mid, stack
+        self.allow_link = allow_link
+        self.parent = stack.enter_context(pinned(self.folder))
+        mount = mount_for(self.parent, table)
+        require(path != HOME and path != table.get(mid, {}).get("mount"),
+                "protected", "Home and mount roots are protected.")
+        changed(mount["mountId"] == mid and not missing_mount(path, mount))
+        if writable:
+            require(not mount["readOnly"], "readonly", "This filesystem is mounted read-only.")
+        self.fd = self.info = None
+        if not parent_only:
+            self.refresh()
+
+    def refresh(self):
+        try:
+            self.fd = self.stack.enter_context(child(self.parent, self.name, self.mid, self.allow_link))
+        except FileNotFoundError:
+            self.fd = None
+        self.info = os.fstat(self.fd) if self.fd is not None else None
+
+    def check(self):
+        changed(os.readlink(proc(self.parent)) == self.folder)
+        if self.fd is not None:
+            with child(self.parent, self.name, self.mid, self.allow_link) as current:
+                changed(identity(os.fstat(current)) == identity(self.info))
+
+    def modification(self):
+        writable_path(self.folder)
+        require(access(self.parent, os.W_OK | os.X_OK) and not locked(self.parent),
+                "denied", "The SSH account cannot write and traverse the parent folder.")
+        if self.fd is not None:
+            parent_info = os.fstat(self.parent)
+            require((stat.S_ISLNK(self.info.st_mode) or not locked(self.fd)) and (not parent_info.st_mode & stat.S_ISVTX
+                    or UID in (parent_info.st_uid, self.info.st_uid)), "denied",
+                    "The item is immutable or protected by its parent folder.")
+
+    def conflict(self, policy):
+        if self.fd is None:
+            return False
+        if policy == "skip":
+            return True
+        if policy == "keepBoth":
+            base, ext = os.path.splitext(self.name)
+            for number in range(1, 1001):
+                self.name = f"{base} ({number}){ext}"
+                self.path = os.path.join(self.folder, self.name)
+                writable_path(self.path)
+                self.refresh()
+                if self.fd is None:
+                    return False
+            raise Failure("limit", "No free numbered copy name was found.")
+        require(policy == "replace", "conflict", "An item with that name already exists.")
+        require(stat.S_ISREG(self.info.st_mode) and self.info.st_uid == UID
+                and access(self.fd, os.W_OK) and not self.info.st_mode & 0o7000,
+                "denied", "Only writable regular files owned by the SSH account can be replaced.")
+        return False
+
+
+def names(fd):
+    directory = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                yield entry.name
+    finally:
+        os.close(directory)
+
+
+def snapshot(root, mid, path, deleting=False, progress=None):
+    """Preflight the whole tree, including nested mount and credential checks."""
+    require(not any(under(target, path) for target in configured_mounts()),
+            "protected", "The selected tree contains a configured mount point.")
+    items = {}
+
+    def visit(fd, relative, depth):
+        require(depth <= MAX_DEPTH and len(items) < MAX_NODES, "limit", "The folder exceeds the scan limit.")
+        before = os.fstat(fd)
+        directory = stat.S_ISDIR(before.st_mode)
+        if deleting and not stat.S_ISLNK(before.st_mode):
+            require(not locked(fd), "denied", "The tree contains an immutable or append-only item.")
+        items[relative] = before
+        if progress is not None:
+            progress(before.st_size if stat.S_ISREG(before.st_mode) else 0)
+        if directory:
+            for name in names(fd):
+                sub = os.path.join(relative, name)
+                validate(os.path.join(path, sub))
+                with child(fd, name, mid) as nested:
+                    if deleting:
+                        require(access(fd, os.W_OK | os.X_OK) and (not before.st_mode & stat.S_ISVTX
+                                or UID in (before.st_uid, os.fstat(nested).st_uid)),
+                                "denied", "A child cannot be removed by the SSH account.")
+                    visit(nested, sub, depth + 1)
+            changed(identity(before) == identity(os.fstat(fd)))
+
+    visit(root, "", 0)
+    return items
+
+
+def remove(parent, name, mid, expected, relative="", depth=0):
+    """Remove only verified entries. New or replaced children stop removal."""
+    require(depth <= MAX_DEPTH, "limit", "The folder exceeds the depth limit.")
+    with child(parent, name, mid, allow_link=expected is not None and relative == "") as fd:
+        info = os.fstat(fd)
+        if expected is not None:
+            old = expected.get(relative)
+            changed(old is not None and identity(info) == identity(old))
+        if stat.S_ISDIR(info.st_mode):
+            # This routine can also clean up a partially staged private copy.
+            if expected is None and info.st_uid == UID:
+                os.chmod(proc(fd), 0o700)
+            pending = []
+            for entry in names(fd):
+                require(len(pending) < MAX_NODES, "limit", "The folder exceeds the scan limit.")
+                pending.append(entry)
+            for entry in pending:
+                remove(fd, entry, mid, expected, os.path.join(relative, entry), depth + 1)
+            changed(same(info, os.stat(name, dir_fd=parent, follow_symlinks=False)))
+            os.rmdir(name, dir_fd=parent)
+        else:
+            changed(identity(info) == identity(os.stat(name, dir_fd=parent, follow_symlinks=False)))
+            os.unlink(name, dir_fd=parent)
+
+
+@contextlib.contextmanager
+def staging(target):
+    """Only work under a newly created, same-mount private directory."""
+    name = ".nexora-files-" + secrets.token_hex(16)
+    os.mkdir(name, 0o700, dir_fd=target.parent)
+    with child(target.parent, name, target.mid) as folder:
+        info = os.fstat(folder)
+        try:
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == UID and not info.st_mode & 0o077,
+                    "denied", "Cannot create a private staging folder on this filesystem.")
+            yield folder
+        finally:
+            # Never recursively clean unknown or displaced entries after an ambiguous failure.
+            changed(same(info, os.stat(name, dir_fd=target.parent, follow_symlinks=False)))
+            try:
+                os.rmdir(name, dir_fd=target.parent)
+            except OSError as exc:
+                raise Failure("partial", f"Check the preserved recovery folder {name} before retrying.") from exc
+
+
+def detached_remove(source, items):
+    # Detach first so other directory writers cannot replace an entry between check and unlink.
+    with staging(source) as folder:
+        source.check()
+        rename(source.parent, source.name, folder, "item")
+        try:
+            with child(folder, "item", source.mid, source.allow_link) as held:
+                current, previous = os.fstat(held), items[""]
+                changed(same(current, previous) and current.st_size == previous.st_size
+                        and current.st_mtime_ns == previous.st_mtime_ns and current.st_mode == previous.st_mode)
+                items[""] = current  # The detach itself updates ctime.
+            remove(folder, "item", source.mid, items)
+        except (OSError, Failure) as exc:
+            rename(folder, "item", source.parent, source.name)
+            raise Failure("partial", "Removal stopped. Check the original folder before retrying.") from exc
+
+
+def sync_directory(fd):
+    handle = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+
+
+def stream(source, dest, size, progress, verify=False):
+    remaining = size
+    digest = hashlib.sha256() if verify else None
+    while remaining:
+        data = source.read(min(remaining, CHUNK))
+        require(data, "changed", "The input ended before its declared size.")
+        dest.write(data)
+        if digest:
+            digest.update(data)
+        remaining -= len(data)
+        progress(len(data))
+    dest.flush()
+    os.fsync(dest.fileno())
+    changed(os.fstat(dest.fileno()).st_size == size)
+    if digest:
+        dest.seek(0)
+        actual = hashlib.sha256()
+        while block := dest.read(CHUNK):
+            actual.update(block)
+        changed(digest.digest() == actual.digest())
+
+
+def copy_metadata(source, dest, info):
+    # Don't inherit a broader ACL or special bits from the target. Keep the source ACL if present.
+    attrs = os.listxattr(proc(source))
+    for attr in ("system.posix_acl_access", "system.posix_acl_default"):
+        if attr not in attrs and attr in os.listxattr(dest):
+            os.removexattr(dest, attr)
+    os.fchmod(dest, info.st_mode & 0o777)
+    for attr in attrs:
+        if attr.startswith("user.") or attr in ("system.posix_acl_access", "system.posix_acl_default"):
+            os.setxattr(dest, attr, os.getxattr(proc(source), attr))
+    os.utime(dest, ns=(info.st_atime_ns, info.st_mtime_ns))
+    os.fsync(dest)
+
+
+def copy_tree(root, dest, name, mid, items, progress, verify, relative=""):
+    info = os.fstat(root)
+    changed(relative in items and identity(info) == identity(items[relative]))
+    if stat.S_ISDIR(info.st_mode):
+        os.mkdir(name, 0o700, dir_fd=dest)
+        with child(dest, name, mount_id(dest)) as directory:
+            for entry in names(root):
+                with child(root, entry, mid) as nested:
+                    copy_tree(nested, directory, entry, mid, items, progress, verify, os.path.join(relative, entry))
+            handle = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=directory)
+            try:
+                copy_metadata(root, handle, info)
+            finally:
+                os.close(handle)
+    else:
+        with open(proc(root), "rb") as source, create_file(dest, name) as output:
+            stream(source, output, info.st_size, progress, verify)
+            copy_metadata(root, output.fileno(), info)
+    changed(identity(os.fstat(root)) == identity(info))
+
+
+def create_file(parent, name):
+    return os.fdopen(os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=parent), "w+b")
+
+
+def check_digest(fd, digest):
+    require(os.fstat(fd).st_size <= EDIT, "limit", "Text edits are limited to 2 MiB.")
+    with open(proc(fd), "rb") as data:
+        changed(hashlib.sha256(data.read(EDIT + 1)).hexdigest() == digest)
+
+
+def preserve(target, staged):
+    """Keep the previous permissions and extended attributes when replacing."""
+    old = target.info
+    source, output = proc(target.fd), proc(staged)
+    os.chown(output, -1, old.st_gid)
+    os.chmod(output, stat.S_IMODE(old.st_mode))
+    original = set(os.listxattr(source))
+    for attr in set(os.listxattr(output)) - original:
+        os.removexattr(output, attr)
+    for attr in original:
+        require(attr.startswith("user.") or attr == "system.posix_acl_access",
+                "unsupported", "Files with security attributes cannot be replaced.")
+        os.setxattr(output, attr, os.getxattr(source, attr))
+
+
+def staged_publish(target, produce, digest=None):
+    """Never open an existing destination for truncation. Keep displaced data on ambiguous races."""
+    with staging(target) as folder:
+        cleanup = True
+        try:
+            produce(folder, "item")
+            with child(folder, "item", target.mid) as staged:
+                if target.fd is not None:
+                    preserve(target, staged)
+                    if digest is not None:
+                        check_digest(target.fd, digest)
+                target.check()
+                if target.fd is None:
+                    rename(folder, "item", target.parent, target.name)
+                    cleanup = False
+                    return
+                rename(folder, "item", target.parent, target.name, EXCHANGE)
+                cleanup = False
+                try:
+                    with child(folder, "item", target.mid) as displaced:
+                        old = os.fstat(displaced)
+                        changed(same(target.info, old) and old.st_mtime_ns == target.info.st_mtime_ns
+                                and old.st_size == target.info.st_size)
+                        if digest is not None:
+                            check_digest(displaced, digest)
+                except (Failure, OSError):
+                    if same(os.fstat(staged), os.stat(target.name, dir_fd=target.parent, follow_symlinks=False)):
+                        rename(folder, "item", target.parent, target.name, EXCHANGE)
+                        cleanup = True
+                    raise
+                os.unlink("item", dir_fd=folder)
+        finally:
+            if cleanup:
+                with contextlib.suppress(FileNotFoundError):
+                    remove(folder, "item", target.mid, None)
+
+
+def walk_verified(root, mid, items, visit, relative=""):
+    """Apply a callback to the preflighted tree, children before their parent."""
+    before = os.fstat(root)
+    changed(relative in items and identity(before) == identity(items[relative]))
+    if stat.S_ISDIR(before.st_mode):
+        for name in names(root):
+            with child(root, name, mid) as nested:
+                walk_verified(nested, mid, items, visit, os.path.join(relative, name))
+        changed(identity(before) == identity(os.fstat(root)))
+    visit(root, relative, before)
+
+
+def permissions(req, fd, info, apply=False):
+    require(info.st_uid == UID and not locked(fd), "denied", "Only the owner can change permissions.")
+    if req["op"] == "chmod":
+        mode = req.get("fileMode", req["mode"]) if stat.S_ISREG(info.st_mode) else req["mode"]
+        require(isinstance(mode, str) and re.fullmatch("[0-7]{4}", mode))
+        if req.get("recursive"):
+            require(not int(mode, 8) & 0o7000 or (int(mode, 8) & 0o7000) == (info.st_mode & 0o7000),
+                    "denied", "Recursive changes cannot set special bits.")
+        else:
+            require((int(mode, 8) & 0o7000) == (info.st_mode & 0o7000),
+                    "denied", "Special permission bits cannot be changed here.")
+        if apply:
+            new_mode = (info.st_mode & 0o7000) | (int(mode, 8) & 0o777)
+            os.chmod(proc(fd), new_mode)
+            changed(stat.S_IMODE(os.fstat(fd).st_mode) == new_mode)
+    else:
+        uid, gid = req.get("ownerUid", UID), req.get("ownerGid", info.st_gid)
+        require(type(uid) is int and type(gid) is int and ("ownerUid" in req or "ownerGid" in req))
+        require(uid == UID and gid in GROUPS and not info.st_mode & 0o6000,
+                "denied", "Choose a group belonging to the SSH account. Ownership transfer requires an administrator.")
+        if apply:
+            os.chown(proc(fd), -1, gid)
+
+
+def change_tree(source, req, progress):
+    items = snapshot(source.fd, source.mid, source.path)
+    walk_verified(source.fd, source.mid, items, lambda fd, _, info: permissions(req, fd, info))
+    source.check()
+    completed = 0
+
+    def update(fd, _, info):
+        nonlocal completed
+        permissions(req, fd, info, apply=True)
+        completed += 1
+        progress(0)
+
+    try:
+        walk_verified(source.fd, source.mid, items, update)
+    except (Failure, OSError) as exc:
+        if completed:
+            raise Failure("partial", f"Permissions changed on {completed} items before the operation stopped.") from exc
+        raise
+    return completed
+
+
+def digest_fd(fd):
+    info = os.fstat(fd)
+    require(stat.S_ISREG(info.st_mode))
+    digest = hashlib.sha256()
+    with open(proc(fd), "rb") as stream_in:
+        remaining = info.st_size
+        while remaining:
+            block = stream_in.read(min(CHUNK, remaining))
+            changed(block)
+            digest.update(block)
+            remaining -= len(block)
+    changed(identity(info) == identity(os.fstat(fd)))
+    return digest.hexdigest()
+
+
+def download_info(req):
+    with contextlib.ExitStack() as stack:
+        source = Target(stack, req["path"], req["mountId"], mount_table(), writable=False)
+        require(source.fd is not None, "missing", "This file no longer exists.")
+        info = source.info
+        require(stat.S_ISREG(info.st_mode), "protected", "Only regular files can be downloaded.")
+        changed(req.get("identity", identity(info)) == identity(info))
+        digest = digest_fd(source.fd)
+        source.check()
+        return dict(path=source.path, size=info.st_size, sha256=digest, identity=identity(info))
+
+
+def make_archive(source, items, job_id, progress, total):
+    with private_dir(True) as folder:
+        name = job_id + ".zip"
+        with history() as records:
+            job = find(records, job_id)
+            require(job and job["status"] == "running" and not job.get("released"),
+                    "cancelled", "ZIP export cancelled.")
+            job["total"] = total
+        # An interrupted writer leaves no named partial archive, even on a hard process kill.
+        fd = os.open(".", os.O_TMPFILE | os.O_RDWR, 0o600, dir_fd=folder)
+        with os.fdopen(fd, "w+b") as output:
+            linked = False
+            try:
+                with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
+                    def add(fd, relative, info):
+                        member = os.path.join(source.name, relative) if relative else source.name
+                        require("\\" not in member and ":" not in member, "protected", "Unsafe ZIP entry name.")
+                        if stat.S_ISDIR(info.st_mode):
+                            archive.writestr(member + "/", b"")
+                            return
+                        with open(proc(fd), "rb") as data, archive.open(member, "w", force_zip64=True) as dest:
+                            remaining = info.st_size
+                            while remaining:
+                                block = data.read(min(CHUNK, remaining))
+                                changed(block)
+                                dest.write(block)
+                                remaining -= len(block)
+                                progress(len(block))
+                        changed(identity(info) == identity(os.fstat(fd)))
+
+                    walk_verified(source.fd, source.mid, items, add)
+                source.check()
+                output.flush()
+                os.fsync(output.fileno())
+                digest = digest_fd(output.fileno())
+                os.link(proc(fd), name, dst_dir_fd=folder, follow_symlinks=True)
+                linked = True
+                os.fsync(folder)
+                return dict(identity=identity(os.fstat(output.fileno())), sha256=digest,
+                            size=os.fstat(output.fileno()).st_size, path=os.path.join(HOME, ".nexora-files", name))
+            except BaseException:
+                if linked:
+                    changed(same(os.fstat(output.fileno()), os.stat(name, dir_fd=folder, follow_symlinks=False)))
+                    os.unlink(name, dir_fd=folder)
+                raise
+
+
+def mutate(req, progress=lambda count: None, enqueue=None):
+    op, path = req["op"], req["path"]
+    policy = req.get("conflict", "fail")
+    require(policy in ("fail", "replace", "skip", "keepBoth"))
+    table = mount_table()
+    with contextlib.ExitStack() as stack:
+        source = Target(stack, path, req.get("mountId"), table, writable=op not in ("copy", "zip", "size"),
+                        allow_link=op == "delete" and "identity" in req)
+        if "_sourceParent" in req:
+            changed(req["_sourceParent"] == inode_key(source.parent) and req["_boot"] == boot_id())
+        info, parent = source.info, source.parent
+        if "identity" in req:
+            changed(info is not None and req["identity"] == identity(info))
+        if op in ("create", "mkdir", "write"):
+            digest = req.get("sha256")
+            if "sha256" in req:
+                require(op == "write" and isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest))
+                changed(info is not None)
+            source.conflict("replace" if digest is not None else "fail")
+            source.modification()
+            source.check()
+            if op == "mkdir":
+                os.mkdir(source.name, 0o700, dir_fd=parent)
+            elif op == "create":
+                create_file(parent, source.name).close()
+            else:
+                size = req["size"]
+                require(type(size) is int and size >= 0)
+                require(size <= (EDIT if digest is not None else UPLOAD), "limit", "File size exceeds the transfer limit.")
+
+                def upload(folder, name):
+                    with create_file(folder, name) as output:
+                        stream(sys.stdin.buffer, output, size, progress)
+                        require(not sys.stdin.buffer.read(1), "invalid", "Unexpected bytes after the upload.")
+
+                staged_publish(source, upload, digest)
+            return dict(path=path, skipped=False)
+
+        require(info is not None, "missing", "The source no longer exists.")
+        if op in ("zip", "size"):
+            require(stat.S_ISDIR(info.st_mode), "invalid", "Select a folder.")
+            if enqueue:
+                return enqueue(source, None)
+            items = snapshot(source.fd, source.mid, path, progress=progress if op == "size" else None)
+            total = sum(item.st_size for item in items.values() if stat.S_ISREG(item.st_mode))
+            source.check()
+            if op == "size":
+                return dict(path=path, skipped=False, entries=len(items), total=total)
+            require(total <= UPLOAD, "limit", "Folder exceeds the ZIP export limit.")
+            return dict(path=path, skipped=False, entries=len(items), total=total,
+                        archive=make_archive(source, items, req["jobId"], progress, total))
+        if op in ("chmod", "chown"):
+            require(type(req.get("recursive", False)) is bool)
+            require("fileMode" not in req or req.get("recursive"))
+            permissions(req, source.fd, info)
+            if enqueue:
+                return enqueue(source, None)
+            source.check()
+            if req.get("recursive"):
+                return dict(path=path, skipped=False, entries=change_tree(source, req, progress))
+            permissions(req, source.fd, info, apply=True)
+            return dict(path=path, skipped=False)
+
+        if op != "copy":
+            source.modification()
+        if op == "delete":
+            if enqueue:
+                return enqueue(source, None)
+            items = snapshot(source.fd, source.mid, path, True)
+            source.check()
+            detached_remove(source, items)
+            return dict(path=path, skipped=False, entries=len(items))
+
+        destination = req["destination"]
+        target = Target(stack, destination, req.get("destinationMountId"), table)
+        if op == "rename":
+            require(source.folder == target.folder and policy == "fail")
+        if stat.S_ISDIR(info.st_mode):
+            require(not under(target.folder, path), "invalid", "A folder cannot be placed inside itself.")
+        require(path != destination or (op == "copy" and policy in ("skip", "keepBoth", "fail")),
+                "invalid", "Choose another destination.")
+        if target.conflict(policy):
+            return enqueue(source, target, skipped=True) if enqueue else dict(path=destination, skipped=True)
+        require(target.info is None or not same(info, target.info), "invalid",
+                "Source and destination refer to the same item.")
+        target.modification()
+        require(target.fd is None or stat.S_ISREG(info.st_mode), "conflict", "Folders cannot replace existing items.")
+        if enqueue:
+            return enqueue(source, target)
+        if "_parent" in req:
+            changed(req["_parent"] == inode_key(target.parent))
+            changed(req["_destination"] == (identity(target.info) if target.info else None))
+        direct = op in ("move", "rename") and target.fd is None and source.mid == target.mid
+        items = snapshot(source.fd, source.mid, path, deleting=op == "move" and not direct)
+        if stat.S_ISDIR(info.st_mode):
+            # Also reject a bind alias pointing back inside the source.
+            destination_parent = os.fstat(target.parent)
+            require(not any(same(item, destination_parent) for item in items.values()),
+                    "invalid", "The destination is inside the source folder.")
+        source.check()
+        target.check()
+        if direct:
+            rename(parent, source.name, target.parent, target.name)
+        else:
+            def produce(folder, name):
+                copy_tree(source.fd, folder, name, source.mid, items, progress, op == "move")
+                source.check()
+
+            staged_publish(target, produce)
+            if op == "move":
+                try:
+                    sync_directory(target.parent)
+                    source.check()
+                    detached_remove(source, items)
+                except (OSError, Failure) as exc:
+                    raise Failure("partial", "The copy is complete. Source removal was incomplete. Check both folders.") from exc
+        return dict(path=target.path, skipped=False)
+
+
+def parse(data):
+    require(len(data) <= HEADER and data.endswith(b"\n"))
+    req = json.loads(data.decode())
+    require(type(req) is dict and type(req.get("op")) is str)
+    op = req["op"]
+    fields = {
+        "mounts": set(), "jobs": set(), "inspect": {"path", "mountId", "identity"},
+        "mkdir": set(), "create": set(), "delete": {"jobId"},
+        "chmod": {"mode", "fileMode", "jobId", "recursive"},
+        "chown": {"ownerUid", "ownerGid", "jobId", "recursive"}, "write": {"size", "sha256"},
+        "zip": {"jobId"}, "size": {"jobId"}, "download_info": set(),
+        "job": {"jobId"}, "cancel_size": {"jobId"}, "archive": {"jobId"}, "archive_release": {"jobId"},
+        "upload_begin": {"transferId", "size", "sha256", "conflict"},
+        "upload_chunk": {"transferId", "size", "offset", "sha256"},
+        "upload_status": {"transferId"}, "upload_finish": {"transferId"}, "upload_cancel": {"transferId"},
+        "rename": {"destination", "destinationMountId"},
+        "copy": {"destination", "destinationMountId", "conflict", "jobId"},
+        "move": {"destination", "destinationMountId", "conflict", "jobId"},
+    }
+    require(op in fields)
+    no_path = ("mounts", "jobs", "inspect", "job", "cancel_size", "archive", "archive_release",
+               "upload_status", "upload_chunk", "upload_finish", "upload_cancel")
+    base = {"op"} if op in no_path else {"op", "mountId", "path", "identity"}
+    require(req.keys() <= (fields[op] | base))
+    if op in ("size", "zip") or req.get("recursive"):
+        require("jobId" in req)
+    return req
+
+
+def request():
+    req = parse(sys.stdin.buffer.readline(HEADER + 1))
+    op = req["op"]
+    if op == "mounts":
+        return catalog()
+    if op == "inspect":
+        result = inspect(req["path"])
+        if "mountId" in req:
+            changed(result["mountId"] == req["mountId"])
+        if "identity" in req:
+            changed(result["identity"] == req["identity"])
+        return result
+    if op == "jobs":
+        return jobs()
+    if op in ("job", "cancel_size", "archive", "archive_release"):
+        return job_request(req)
+    if op == "download_info":
+        return download_info(req)
+    if op.startswith("upload_"):
+        return upload_request(req, sys.stdin.buffer)
+    if "jobId" in req:
+        return submit(req)
+    return mutate(req)
+
+
+def main():
+    os.umask(0o077)
+    try:
+        require(UID != 0 and UID == os.getuid() and os.getgid() == os.getegid(),
+                "denied", "Run Files under the ordinary SSH account.")
+        if len(sys.argv) == 3 and sys.argv[1] == "worker":
+            worker(sys.argv[2])
+            return
+        require(sys.argv[1:] == ["request"])
+        data = json.dumps(dict(ok=True, **request()), ensure_ascii=False).encode()
+        require(len(data) <= RESPONSE, "limit", "The operation response exceeds the supported size.")
+    except (Failure, OSError, KeyError, ValueError, TypeError, RecursionError, OverflowError) as exc:
+        data = json.dumps(error(exc)).encode()
+    sys.stdout.buffer.write(data + b"\n")
+
+
+JOB_ID = re.compile("[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}")
+ACTIVE = ("queued", "running")
+HISTORY = 16
+
+
+def inode_key(fd):
+    info = os.fstat(fd)
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def installed():
+    try:
+        entry = os.stat(ENTRY, follow_symlinks=False)
+        return stat.S_ISREG(entry.st_mode) and entry.st_uid == 0 and not entry.st_mode & 0o022
+    except OSError:
+        return False
+
+
+def available():
+    if not installed() or not os.access("/usr/bin/systemd-run", os.X_OK):
+        return False
+    try:
+        linger = subprocess.run(["/usr/bin/loginctl", "show-user", str(UID), "-p", "Linger", "--value"],
+                                check=True, capture_output=True, timeout=3, env=ENV)
+        return linger.stdout.strip() == b"yes" and os.path.exists(f"/run/user/{UID}/bus")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def process_token(pid):
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as handle:
+            started = handle.read().rsplit(")", 1)[1].split()[19]
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as handle:
+            return handle.read().strip() + ":" + started
+    except (OSError, UnicodeError, IndexError):
+        return None
+
+
+@contextlib.contextmanager
+def private_dir(create=False):
+    with pinned(HOME) as home:
+        changed(not missing_mount(HOME, mount_for(home, mount_table())))
+        if create:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(".nexora-files", 0o700, dir_fd=home)
+                sync_directory(home)
+        try:
+            folder = os.open(".nexora-files", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home)
+        except FileNotFoundError:
+            if create:
+                raise
+            yield None
+            return
+        try:
+            info = os.fstat(folder)
+            require(info.st_uid == UID and not info.st_mode & 0o077 and mount_id(folder) == mount_id(home),
+                    "denied", "Unsafe Files history directory.")
+            yield folder
+        finally:
+            os.close(folder)
+
+
+def read_record(folder, name):
+    if folder is None:
+        return None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == UID and not info.st_mode & 0o077
+                and info.st_nlink == 1 and info.st_size <= RESPONSE and mount_id(fd) == mount_id(folder))
+        return json.loads(handle.read(RESPONSE + 1))
+
+
+def save_record(folder, name, record):
+    data = json.dumps(record, ensure_ascii=False).encode()
+    require(len(data) <= RESPONSE, "limit", "File history is full.")
+    temp = "pending-" + secrets.token_hex(16)
+    with create_file(folder, temp) as output:
+        try:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+            os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
+            os.fsync(folder)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temp, dir_fd=folder)
+
+
+@contextlib.contextmanager
+def history(create=False):
+    with private_dir(create) as folder:
+        if folder is None:
+            yield []
+            return
+        fcntl.flock(folder, fcntl.LOCK_EX)
+        records = read_record(folder, "jobs.json")
+        if records is None:
+            records = []
+        require(isinstance(records, list) and len(records) <= HISTORY)
+        original = json.dumps(records, ensure_ascii=False)
+        for job in records:
+            require(isinstance(job, dict) and JOB_ID.fullmatch(job["jobId"]))
+            interrupted = job["status"] == "queued" and time.time() - job["created"] > 120
+            if job["status"] == "running":
+                interrupted = process_token(job["pid"]) != job["token"]
+            if interrupted:
+                job.update(status="interrupted" if job["status"] == "running" else "failed",
+                           updated=time.time(),
+                           message="Worker interrupted. Check the affected items before retrying.")
+                job.pop("task", None)
+        yield records
+        if json.dumps(records, ensure_ascii=False) != original:
+            save_record(folder, "jobs.json", records)
+
+
+def boot_id():
+    with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as handle:
+        return handle.read().strip()
+
+
+@contextlib.contextmanager
+def upload_lock(transfer_id, create):
+    # Lock one transfer, never the whole job queue while streaming or hashing.
+    with private_dir(create) as folder:
+        require(folder is not None, "missing", "The upload was not found.")
+        name = "upload-" + transfer_id
+        if create:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(name, 0o700, dir_fd=folder)
+                os.fsync(folder)
+        handle = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+        try:
+            info = os.fstat(handle)
+            changed(info.st_uid == UID and not info.st_mode & 0o077 and mount_id(handle) == mount_id(folder))
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield handle
+        finally:
+            os.close(handle)
+
+
+def upload_view(state, prefix=None):
+    fields = ("transferId", "path", "mountId", "size", "sha256", "offset", "status")
+    result = {field: state[field] for field in fields}
+    if prefix is not None:
+        result["prefixSha256"] = prefix
+    elif state["status"] == "succeeded":
+        result["prefixSha256"] = state["sha256"]
+    return result
+
+
+def upload_begin(req, ledger):
+    require(type(req["size"]) is int and 0 <= req["size"] <= UPLOAD, "limit", "File exceeds the upload limit.")
+    require(isinstance(req["sha256"], str) and re.fullmatch("[a-f0-9]{64}", req["sha256"]))
+    policy = req.get("conflict", "fail")
+    require(policy in ("fail", "replace", "skip", "keepBoth"))
+    with contextlib.ExitStack() as stack:
+        target = Target(stack, req["path"], req["mountId"], mount_table())
+        if policy == "replace" or "identity" in req:
+            changed(target.info is not None and req.get("identity") == identity(target.info))
+        skipped = target.conflict(policy)
+        state = dict(transferId=req["transferId"], path=target.path, mountId=target.mid, size=req["size"],
+                     sha256=req["sha256"], offset=0, status="skipped" if skipped else "running",
+                     receipt=request_receipt(req), parent=inode_key(target.parent), boot=boot_id(),
+                     destination=identity(target.info) if target.info else None)
+        if not skipped:
+            target.modification()
+            target.check()
+            name = ".nexora-files-" + secrets.token_hex(16)
+            os.mkdir(name, 0o700, dir_fd=target.parent)
+            with child(target.parent, name, target.mid) as folder:
+                check_private_stage(folder)
+                state.update(stage=name, folder=inode_key(folder))
+                with create_file(folder, "item") as output:
+                    state.update(item=inode_key(output.fileno()))
+                    os.fsync(output.fileno())
+                sync_directory(folder)
+                sync_directory(target.parent)
+        save_record(ledger, "state.json", state)
+        return upload_view(state, hashlib.sha256().hexdigest())
+
+
+def check_private_stage(folder):
+    info = os.fstat(folder)
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == UID and not info.st_mode & 0o077,
+            "denied", "Unsafe upload staging folder.")
+
+
+def upload_payload(req, stream_in):
+    size = req["size"]
+    require(type(size) is int and 0 < size <= UPLOAD_CHUNK)
+    require(type(req["offset"]) is int and req["offset"] >= 0)
+    data = stream_in.read(size + 1)
+    require(len(data) == size and hashlib.sha256(data).hexdigest() == req["sha256"],
+            "checksum", "The upload chunk is incomplete or its checksum differs.")
+    return data
+
+
+def append_chunk(ledger, state, fd, offset, data):
+    end = offset + len(data)
+    require(end <= state["size"] and (offset == state["offset"] or end <= state["offset"]),
+            "offset", "Resume from the last confirmed upload offset.")
+    with open(proc(fd), "r+b") as output:
+        if offset == state["offset"]:
+            output.seek(offset)
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        output.seek(offset)
+        changed(output.read(len(data)) == data)
+    if end > state["offset"]:
+        state["offset"] = end
+        save_record(ledger, "state.json", state)
+    return upload_view(state)
+
+
+def displaced_matches(info, expected):
+    # RENAME_EXCHANGE changes ctime but preserves device, inode, mtime and size.
+    current = identity(info).split(":")
+    previous = expected.split(":")
+    return current[:2] == previous[:2] and current[3:] == previous[3:]
+
+
+def complete_upload(ledger, state, target, folder):
+    # The pre-rename record covers a process dying after publication but before the acknowledgement.
+    changed(target.fd is not None and inode_key(target.fd) == state["item"])
+    changed(target.info.st_size == state["size"] and digest_fd(target.fd) == state["sha256"])
+    target.check()
+    sync_directory(target.parent)
+    if folder is not None:
+        if state["destination"]:
+            with contextlib.suppress(FileNotFoundError):
+                with child(folder, "item", target.mid) as displaced:
+                    changed(displaced_matches(os.fstat(displaced), state["destination"]))
+                    os.unlink("item", dir_fd=folder)
+        remove_stage(target, folder, state)
+    state.update(status="succeeded")
+    save_record(ledger, "state.json", state)
+    return upload_view(state)
+
+
+def remove_stage(target, folder, state):
+    changed(same(os.fstat(folder), os.stat(state["stage"], dir_fd=target.parent, follow_symlinks=False)))
+    os.rmdir(state["stage"], dir_fd=target.parent)
+    sync_directory(target.parent)
+
+
+def publish_upload(ledger, state, target, folder, fd):
+    changed(state["offset"] == state["size"])
+    require(digest_fd(fd) == state["sha256"], "checksum", "Upload checksum verification failed.")
+    if target.fd is not None:
+        target.conflict("replace")
+        preserve(target, fd)
+        with open(proc(fd), "rb") as output:
+            os.fsync(output.fileno())
+    state["status"] = "publishing"
+    save_record(ledger, "state.json", state)
+    target.check()
+    changed(same(os.fstat(fd), os.stat("item", dir_fd=folder, follow_symlinks=False)))
+    rename(folder, "item", target.parent, target.name, EXCHANGE if target.fd is not None else NOREPLACE)
+    if target.fd is not None:
+        try:
+            with child(folder, "item", target.mid) as old:
+                changed(displaced_matches(os.fstat(old), state["destination"]))
+        except (Failure, OSError):
+            if same(os.fstat(fd), os.stat(target.name, dir_fd=target.parent, follow_symlinks=False)):
+                rename(folder, "item", target.parent, target.name, EXCHANGE)
+            raise
+    target.refresh()
+    return complete_upload(ledger, state, target, folder)
+
+
+def upload_request(req, stream_in):
+    transfer_id = validate_id(req["transferId"])
+    op = req["op"]
+    data = upload_payload(req, stream_in) if op == "upload_chunk" else None
+    with upload_lock(transfer_id, op == "upload_begin") as ledger, contextlib.ExitStack() as stack:
+        state = read_record(ledger, "state.json")
+        if state is None:
+            require(op == "upload_begin", "missing", "The upload was not found.")
+            return upload_begin(req, ledger)
+        changed(state["transferId"] == transfer_id)
+        if op == "upload_begin":
+            require(state["receipt"] == request_receipt(req), "conflict", "This upload ID was already used.")
+        if state["status"] in ("succeeded", "cancelled", "skipped"):
+            return upload_view(state)
+        cancelling = op == "upload_cancel" or state["status"] == "cancelling"
+        target = Target(stack, state["path"], state["mountId"], mount_table(),
+                        parent_only=cancelling and state["status"] != "publishing")
+        changed(boot_id() == state["boot"] and inode_key(target.parent) == state["parent"])
+        changed(re.fullmatch(r"\.nexora-files-[a-f0-9]{32}", state["stage"]))
+        folder = None
+        try:
+            folder = stack.enter_context(child(target.parent, state["stage"], target.mid))
+        except FileNotFoundError:
+            changed(state["status"] in ("publishing", "cancelling"))
+        if folder is not None:
+            check_private_stage(folder)
+            changed(inode_key(folder) == state["folder"])
+        if state["status"] == "publishing" and target.fd is not None and inode_key(target.fd) == state["item"]:
+            return complete_upload(ledger, state, target, folder)
+        if cancelling:
+            state.update(status="cancelling")
+            save_record(ledger, "state.json", state)
+            if folder is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    with child(folder, "item", target.mid) as item:
+                        changed(inode_key(item) == state["item"])
+                        os.unlink("item", dir_fd=folder)
+                remove_stage(target, folder, state)
+            state.update(status="cancelled")
+            save_record(ledger, "state.json", state)
+            return upload_view(state)
+        changed(folder is not None)
+        changed((identity(target.info) if target.info else None) == state["destination"])
+        target.modification()
+        target.check()
+        with child(folder, "item", target.mid) as fd:
+            info = os.fstat(fd)
+            changed(inode_key(fd) == state["item"] and stat.S_ISREG(info.st_mode) and info.st_uid == UID)
+            changed(info.st_size >= state["offset"])
+            if info.st_size > state["offset"]:
+                # Crash after data write but before receipt: discard only the unacknowledged tail.
+                with open(proc(fd), "r+b") as output:
+                    output.truncate(state["offset"])
+                    os.fsync(output.fileno())
+            if op == "upload_finish":
+                return publish_upload(ledger, state, target, folder, fd)
+            if op == "upload_chunk":
+                return append_chunk(ledger, state, fd, req["offset"], data)
+            require(op in ("upload_begin", "upload_status"))
+            state["status"] = "running"
+            return upload_view(state, digest_fd(fd))
+
+
+def public(job):
+    return {key: job[key] for key in ("jobId", "op", "path", "destination", "status", "bytes", "message",
+                                      "total", "entries", "code", "released", "created", "updated") if key in job}
+
+
+def jobs():
+    enabled = available()
+    with history() as records:
+        return dict(available=enabled, jobs=[public(entry) for entry in records])
+
+
+def find(records, job_id):
+    return next((item for item in records if item["jobId"] == job_id), None)
+
+
+def validate_id(value):
+    require(isinstance(value, str) and JOB_ID.fullmatch(value))
+    return value
+
+
+def lookup(records, job_id):
+    job = find(records, job_id)
+    if job is None:
+        with private_dir() as folder:
+            job = read_record(folder, "job-" + job_id + ".json")
+    return job
+
+
+def unlink_archive(folder, job):
+    name = job["jobId"] + ".zip"
+    try:
+        with child(folder, name, mount_id(folder)) as fd:
+            info = os.fstat(fd)
+            changed(stat.S_ISREG(info.st_mode) and info.st_uid == UID
+                    and identity(info) == job["archive"]["identity"])
+            os.unlink(name, dir_fd=folder)
+            os.fsync(folder)
+    except FileNotFoundError:
+        pass
+
+
+def job_request(req):
+    job_id = validate_id(req["jobId"])
+    with history() as records:
+        job = lookup(records, job_id)
+        require(job is not None, "missing", "No Files job was recorded for this ID.")
+        if req["op"] == "job":
+            return dict(job=public(job))
+        if req["op"] == "cancel_size":
+            require(job["op"] == "size", "invalid", "Only folder size jobs can be cancelled here.")
+            if job["status"] == "queued":
+                job.update(status="cancelled", updated=time.time())
+                job.pop("task", None)
+            elif job["status"] == "running":
+                job.update(cancelRequested=True, updated=time.time())
+            return dict(job=public(job))
+        require(job["op"] == "zip")
+        with private_dir() as folder:
+            if req["op"] == "archive_release":
+                if "archive" in job:
+                    unlink_archive(folder, job)
+                    job.pop("archive")
+                job["released"] = True
+                if find(records, job_id) is None:
+                    save_record(folder, "job-" + job_id + ".json", job)
+                return dict(released=True)
+            require("archive" in job and job["status"] == "succeeded", "missing", "The ZIP is not available.")
+            name = job_id + ".zip"
+            with child(folder, name, mount_id(folder)) as fd:
+                info = os.fstat(fd)
+                changed(stat.S_ISREG(info.st_mode) and info.st_uid == UID and not info.st_mode & 0o077
+                        and identity(info) == job["archive"]["identity"])
+                result = dict(job["archive"], path=os.path.join(HOME, ".nexora-files", name))
+                changed(os.readlink(proc(fd)) == result["path"])
+                return result
+
+
+def request_receipt(req):
+    return hashlib.sha256(json.dumps(req, sort_keys=True).encode()).hexdigest()
+
+
+def submit(req):
+    job_id = validate_id(req["jobId"])
+    receipt = request_receipt(req)
+    with history(create=True) as records:
+        previous = lookup(records, job_id)
+        if previous:
+            require(previous["receipt"] == receipt, "conflict", "This transfer ID was already used.")
+            return dict(job=public(previous))
+        require(available(), "unsupported", "Background transfers need the installed helper and a persistent user manager.")
+        require("identity" in req)
+        active = [job for job in records if job["status"] in ACTIVE]
+        require(len(active) < 3, "busy", "Wait for an active Files transfer to finish.")
+        require(all(job["path"] != req["path"] or job["requestedDestination"] != req.get("destination", "")
+                    for job in active), "busy", "This transfer is already in progress.")
+        if req["op"] == "zip":
+            with private_dir() as folder:
+                # Count submitted jobs that have not yet created their archive as well.
+                pending = {job["jobId"] + ".zip" for job in active if job["op"] == "zip"}
+                for entry in names(folder):
+                    if entry.endswith(".zip") and JOB_ID.fullmatch(entry[:-4]):
+                        pending.add(entry)
+                        require(len(pending) < HISTORY, "busy", "Release an existing Files ZIP before exporting another.")
+
+        def enqueue(source, target, skipped=False):
+            task = dict(req, identity=identity(source.info), _sourceParent=inode_key(source.parent), _boot=boot_id())
+            if target:
+                task.update(destination=target.path, _parent=inode_key(target.parent),
+                            _destination=identity(target.info) if target.info else None,
+                            conflict="replace" if target.info else "fail")
+            total = source.info.st_size if target and stat.S_ISREG(source.info.st_mode) else None
+            job = dict(jobId=job_id, op=req["op"], path=req["path"], destination=task.get("destination", ""),
+                       receipt=receipt, requestedDestination=req.get("destination", ""), created=time.time(),
+                       status="skipped" if skipped else "queued", bytes=0, message="", total=total)
+            if not skipped:
+                job["task"] = task
+            if len(records) == HISTORY:
+                # Keep a compact receipt for explicit lookup, even after the recent list rolls over.
+                old = records.pop(max(index for index, item in enumerate(records) if item["status"] not in ACTIVE))
+                old.pop("task", None)
+                with private_dir() as folder:
+                    save_record(folder, "job-" + validate_id(old["jobId"]) + ".json", old)
+            records.insert(0, job)
+            return dict(job=public(job))
+
+        result = mutate(req, enqueue=enqueue)
+    if result["job"]["status"] == "queued":
+        try:
+            subprocess.run(["/usr/bin/systemd-run", "--user", "--collect", "--quiet",
+                            "--unit=nexora-files-" + job_id, "--property=NoNewPrivileges=yes",
+                            "--property=UMask=0077", "--", ENTRY, "worker", job_id],
+                           stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=8, env=ENV)
+        except (OSError, subprocess.SubprocessError):
+            with history() as records:
+                job = lookup(records, job_id)
+                if job and job["status"] == "queued":
+                    job.update(status="failed", code="io", updated=time.time(),
+                               message="The systemd user manager could not start this transfer.")
+                    job.pop("task", None)
+                if job:
+                    # A timeout can also happen after the worker has already claimed the job.
+                    return dict(job=public(job))
+            raise Failure("io", "The worker did not confirm startup. Check transfer history before retrying.") from None
+    return result
+
+
+def worker(job_id):
+    require(installed() and JOB_ID.fullmatch(job_id))
+    pid = os.getpid()
+    token = process_token(pid)
+    require(token)
+    with history() as records:
+        job = find(records, job_id)
+        if job and job["status"] == "cancelled":
+            return
+        require(job and job["status"] == "queued")
+        job.update(status="running", pid=pid, token=token, updated=time.time())
+        task = job["task"]
+    count, last = 0, time.monotonic()
+    result = {}
+
+    def progress(size):
+        nonlocal count, last
+        count += size
+        if time.monotonic() - last >= 1:
+            with history() as records:
+                current = find(records, job_id)
+                require(not current.get("released"), "cancelled", "ZIP export cancelled.")
+                require(not current.get("cancelRequested"), "cancelled", "Folder size calculation cancelled.")
+                current.update(bytes=count, updated=time.time())
+            last = time.monotonic()
+
+    try:
+        require(task["op"] in ("copy", "move", "delete", "chmod", "chown", "zip", "size"))
+        require(not job.get("released"), "cancelled", "ZIP export cancelled.")
+        result = mutate(task, progress)
+        status, message = ("skipped" if result["skipped"] else "succeeded"), ""
+    except (Failure, OSError, ValueError, KeyError, TypeError, RuntimeError, OverflowError, zipfile.LargeZipFile) as exc:
+        status, message = "failed", error(exc)["message"]
+        result = dict(code=error(exc)["code"])
+    with history() as records:
+        job = find(records, job_id)
+        if job and job["status"] == "running":
+            if job.get("cancelRequested"):
+                status, message, result = "cancelled", "Folder size calculation cancelled.", {}
+            job.update(status=status, message=message, bytes=count, updated=time.time())
+            job.update({key: result[key] for key in ("entries", "total", "archive", "code") if key in result})
+            if job.get("released") and "archive" in job:
+                with private_dir() as folder:
+                    unlink_archive(folder, job)
+                job.pop("archive")
+                job.update(status="failed", code="cancelled", message="ZIP export cancelled.")
+            job.pop("task", None)
+
+
+if __name__ == "__main__":
+    main()

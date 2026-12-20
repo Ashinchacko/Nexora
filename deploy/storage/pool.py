@@ -277,7 +277,12 @@ def create_mount(uuid: str, mode: str, paths: list[str]):
         with _new_mount(top, uuid, "/", "-t", "btrfs", "-o", "rw,subvolid=5", "UUID=" + uuid) as top_id:
             _verify_pool(top, uuid, expected, mode)
             _check(not os.path.lexists(top / SUBVOL), "Storage subvolume already exists.")
-            run("btrfs", "subvolume", "create", str(top / SUBVOL))
+            # The fresh subvolume needs normal traversal for dedicated user directories.
+            previous_umask = os.umask(0o022)
+            try:
+                run("btrfs", "subvolume", "create", str(top / SUBVOL))
+            finally:
+                os.umask(previous_umask)
             _verify_subvolume(top / SUBVOL)
             _check(_mounted(top, uuid, "/") == top_id, "Temporary mount changed.")
             run("umount", str(top))
@@ -287,7 +292,12 @@ def create_mount(uuid: str, mode: str, paths: list[str]):
             top.rmdir()
             private.rmdir()
     target = Path(TARGET)
-    target.parent.mkdir(mode=0o755, exist_ok=True)
+    try:
+        target.parent.mkdir(mode=0o755)
+    except FileExistsError:
+        pass
+    else:
+        target.parent.chmod(0o755)
     _directory(target.parent)
     target.mkdir(mode=0o755, exist_ok=True)
     _check_target()

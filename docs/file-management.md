@@ -1,16 +1,67 @@
 # Live Files
 
-## Native SFTP on Android
+## Native Files over NetBird
 
-Files connects directly to the paired server's OpenSSH SFTP subsystem over the Android NetBird VPN. It requires an active Nexora administrator session and Android screen-lock confirmation. It reuses the Terminal's Ed25519 key, Linux account, port and trusted host fingerprint. Files keeps its own SSH connection so browsing and Terminal can run side by side.
+Files uses the paired Linux account for Root, Home and all mounted locations. Android verifies its administrator session, device screen lock, VPN route and pinned SSH host key before opening the existing SFTP subsystem. The Go service supplies optional storage labels, capacity and RAID information. It remains unprivileged and is outside the new file operation path.
 
-**Root filesystem** opens `/`. **Home** opens the initial directory returned by the authenticated SFTP subsystem. Named data volumes use the Go storage monitor for labels, mount paths, filesystem type, capacity and RAID mode. All directory entries and item metadata come from SFTP. OpenSSH enforces the account's Linux permissions. Existing favorites and recent-item controls use a new account-scoped store because the old HTTPS location identifiers cannot safely authorize SFTP paths.
+Root opens the real `/`; Home uses the authenticated SFTP home. A live mount catalog identifies additional local filesystems and subvolumes. Opening a path from a storage card, Root, a breadcrumb or an absolute bookmark resolves to the same underlying directory. Browse Linux-readable system directories normally. Nexora restricts graphical modification of system paths, mount roots, sensitive credentials and its private application state. Use the existing Terminal for approved system administration.
 
-Root and data mounts are read-only in the Android browser. You can create folders within Home if OpenSSH permits it and SFTP reports the same writable filesystem as the home root. The app disables rename because OpenSSH SFTP v3 and the JSch POSIX rename extension cannot guarantee a no-overwrite directory rename. SFTP pathname checks and a separate mount inventory also cannot atomically bind a write to a specific data mount. Use Terminal and normal Linux permissions for these operations.
+The Files home lists storage and saved locations. Inside a directory, a compact toolbar provides breadcrumbs, search, sorting, hidden files, list/grid and file actions without storage summary cards. Long-press starts selection. Search defaults to the current listing and can explicitly scan a bounded subtree without following links or crossing mounts. The browser caches listings under the verified pairing and shows refresh failures separately. Counts come from successful listings, with hidden and protected names filtered according to the view.
 
-The browser shows symbolic links as metadata and does not follow them. It filters known sensitive credential locations and blocks navigation into `/proc`, `/sys` and `/dev`. These are app safeguards for accidental access. Linux permissions remain the server-side security boundary.
+## Enable native changes
 
-New installer-managed OpenSSH instances enable `internal-sftp`. Existing services are checked and preserved. If the installer reports an unavailable subsystem, have the server administrator review OpenSSH from the console, then use **Retry** in Files. See [SSH setup](ssh-setup.md).
+From a trusted complete checkout, sign in as the paired Linux account and run the standalone helper installer with your interactive administrator credentials.
+
+```sh
+sudo bash deploy/files-sftp/install.sh "$(id -un)"
+```
+
+The installer provisions a root-owned fixed command and offers per-user lingering for background jobs. The command itself runs as the same ordinary Linux UID as SFTP and rejects root. Nexora opens a sibling exec channel in the pinned SSH session, sends bounded structured requests on stdin and never constructs commands from paths. The helper enables real access diagnostics, file and folder creation, rename, copy and move, permanent deletion, mode and permitted group changes, and guarded upload and text writes. No SSH daemon, firewall, HTTPS service, sudo policy or existing storage ownership changes are required. Existing SFTP browsing remains available before installing the helper.
+
+The helper verifies expected live mount IDs, checks configured missing mounts and uses descriptor-relative operations. Kernels authorize ACL, sticky-directory and effective permissions. Rename and new data publication use no-replace semantics. An explicitly approved Replace is limited to eligible files. Directory conflicts offer Keep both, Skip or Cancel. Cross-filesystem moves stage and verify the copy before attempting to remove the source. The helper may leave completed copies or quarantined data if a source changes or disappears during the operation. Inspect both folders before retrying a partial result.
+
+## Transfers and recovery
+
+Install the matching helper before using the new transfer controls. Persistent copy, move, delete, folder size, recursive permissions and ZIP jobs run under the paired account’s systemd user manager. Enable lingering to keep it available after logout. The helper permits three concurrent jobs and shows 16 recent entries. Open **Transfers** after reconnecting to check a submitted request before repeating an operation. The phone records a request ID before dispatch so that an interrupted response can be reconciled without resubmitting the change. Recursive changes can partially complete if individual entries change or permissions are denied.
+
+Select files with Android’s document picker. A foreground service transfers data over verified SSH while the browser is closed. Transfers can pause, retry or resume from verified checkpoints. After an interruption, unlock Files and check **Transfers**. If a provider revokes access, select the document again. A restart discards progress. Check available phone space for private download staging and server space for uploads and ZIP archives. If publication to a document provider is interrupted, inspect the destination before trying again.
+
+Reads and previews use SFTP. Uploads use a size-bounded stream to the fixed helper because raw SFTP write modes cannot guarantee no-clobber publication on a still-mounted filesystem. The helper stages a private file until completion. Text saves compare the SHA-256 digest of the original downloaded text, preserve compatible metadata, and verify changes before replacing the file. Directory exports create a bounded ZIP on the server, download it through SFTP and refuse unsafe entries or nested mounts. Android uses the system document picker and private staging for downloads. A provider that refuses cleanup may retain an incomplete local document after a write error.
+
+## Diagnose a folder
+
+Open its **Properties → Permissions** for the effective SSH account, owner, group, mode, mount status and ACL where available. Linux can allow a directory listing while denying creation, rename or delete in the same directory. A writable filesystem flag does not establish directory permissions.
+
+Compare from Nexora Terminal under the paired account. Paste the actual path from Files between the quotes and repeat for each mount or folder.
+
+```sh
+target='/actual/mounted/data/path'
+id
+findmnt --target "$target" --output TARGET,SOURCE,FSTYPE,VFS-OPTIONS
+namei -l -- "$target"
+stat --format='%U %G %a %n' -- "$target"
+ls -ld -- "$target"
+getfacl -p -- "$target"
+test -w "$target" && test -x "$target" && printf 'Account can write and traverse this directory\n'
+```
+
+If a mount is absent, restore the expected mount before making changes. If the device is mounted read-only, review that filesystem locally. If the mount is read-write and the user lacks permission, have the administrator review the app's storage access instructions and create a dedicated writable child directory in Terminal with interactive sudo. Keep the mount root and existing application directories under their current ownership. The graphical editor changes modes for eligible owners and group only within the account's allowed groups. For a folder, review separate file and folder modes before applying permissions recursively. Group changes can also include descendants. Ownership transfers and special mode-bit changes require separate administration.
+
+**Configure access** prepares a command for review in Terminal. The installed storage access utility requires interactive administrator approval and verifies the selected mount before creating a new private directory for the paired user. It does not take over existing files or change the mount root. Refresh Files after running it.
+
+### Installer enrollment and recovery
+
+After SSH pairing, the main installer offers the same-user Files helper and installs missing Python and ACL tooling through the existing Arch dependency workflow. Background jobs require a persistent user manager. The helper installer asks before enabling lingering. Updating an existing server requires the matching helper release. The app keeps confirmed and unconfirmed operation IDs and queries them while Files is active. It never resubmits uncertain deletes or moves.
+
+Only Properties starts folder-size calculations. Persistent calculations can be cancelled there without affecting other job types. Transfers reports the last verified state. Android can show generic Files completion and recovery notifications according to the system channel settings.
+
+When an administrator has already created a writable `Files` child, the mount root offers a shortcut after verifying the same mount and effective create permission. The mount root retains its Linux permissions. For eligible regular files requiring administrator action, Properties displays the exact target for permanent deletion review and can copy its path to the existing interactive Terminal. The administrator confirms and executes the operation there and can refresh Files after returning.
+
+### Home-server findings
+
+The paired SSH account was `strangeship` (UID and GID 1000). Root, Home, General Storage and Temp Storage all enumerated through native SFTP under that identity. The two data mounts returned only dot entries at inspection time. Both are Btrfs mounted read-write, with `root:root` mode `0755` mount roots and no additional ACL write access for the paired account. Home is owned by the paired user and writable. No evidence indicated an SFTP identity mismatch or a read-only Btrfs mount.
+
+The previous client additionally marked every data volume read-only, inferred Home writability from generic mode bits, and used the entry route's location to gate mutations. A Home descendant opened from Root therefore behaved differently. Native SFTP v3 could not guarantee a no-overwrite rename or bind mutations to a mount, so the old UI omitted those actions. The old metadata sheet had no permission change implementation. Protected and hidden entries, and valid existing filenames rejected by the creation-name validator, could reduce the visible count. These findings are separate from the actual empty listings on the two inspected pools. The previous Go path allowlists apply to legacy HTTP clients only.
 
 ## Legacy HTTPS compatibility
 

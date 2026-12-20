@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -11,6 +12,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -20,6 +22,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.nexora.mock.design.MotionDestination
+import io.nexora.mock.design.MotionTextButton
+import io.nexora.mock.design.NexoraBottomSheet
+import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.MotionFloatingActionButton
 import io.nexora.mock.design.rememberNexoraHaptics
 import io.nexora.mock.files.live.*
@@ -34,16 +39,22 @@ private val navigationSaver = listSaver<List<FileTarget>, String>(
     restore = { values -> values.chunked(2).map { FileTarget(it[0], it[1]) } }
 )
 
-private data class NameChange(val target: FileTarget, val originalName: String? = null)
-private enum class LocationPicker { Browse, CreateFolder }
+private data class NameChange(val target: FileTarget, val originalName: String? = null, val file: Boolean = false)
+private data class PasteRequest(val sources: List<FileTarget>, val destination: FileTarget, val move: Boolean)
+private data class FileInspection(val target: FileTarget, val permissions: Boolean = false)
+
 
 /** The paired route mounts only inside the verified server's existing navigation scope. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun FilesScreen(
     client: FilesDataSource,
     history: LiveFilesHistory,
     serverName: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    beginDocumentPicker: () -> Boolean = { false },
+    endDocumentPicker: () -> Boolean = { false },
+    openTerminal: () -> Unit = {},
 ) {
     val localHistory by history.state.collectAsStateWithLifecycle()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -52,6 +63,8 @@ internal fun FilesScreen(
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val haptic = rememberNexoraHaptics()
+    val context = LocalContext.current
+    val thumbnails = remember(client) { LiveThumbnails() }
 
     var stack by rememberSaveable(stateSaver = navigationSaver) { mutableStateOf(emptyList<FileTarget>()) }
     val target = stack.lastOrNull()
@@ -64,18 +77,36 @@ internal fun FilesScreen(
     var hidden by rememberSaveable { mutableStateOf(false) }
     var grid by rememberSaveable { mutableStateOf(false) }
     var sortDialog by remember { mutableStateOf(false) }
-    var locationPicker by remember { mutableStateOf<LocationPicker?>(null) }
-    var pendingCreate by remember { mutableStateOf<FileTarget?>(null) }
+    var locationPicker by remember { mutableStateOf(false) }
+    var addMenu by remember(target) { mutableStateOf(false) }
+    var showTransfers by rememberSaveable { mutableStateOf(false) }
+    var foldersFirst by rememberSaveable { mutableStateOf(true) }
+    var searchActive by rememberSaveable(target?.locationId, target?.path) { mutableStateOf(false) }
+    var clipboard by rememberSaveable(stateSaver = navigationSaver) { mutableStateOf(emptyList<FileTarget>()) }
+    var cut by rememberSaveable { mutableStateOf(false) }
+    var conflict by remember { mutableStateOf<PasteRequest?>(null) }
+    var delete by remember { mutableStateOf<List<LiveDownload>>(emptyList()) }
+    var batchMode by remember { mutableStateOf<List<FileTarget>>(emptyList()) }
+    var edit by remember(target) { mutableStateOf<LiveDownload?>(null) }
     var options by remember(target) { mutableStateOf(false) }
-    var info by remember(target) { mutableStateOf<FileTarget?>(null) }
+    var info by remember(target) { mutableStateOf<FileInspection?>(null) }
     var change by remember(target) { mutableStateOf<NameChange?>(null) }
     var changing by remember { mutableStateOf(false) }
     var changeError by remember(change) { mutableStateOf<String?>(null) }
     var revision by remember { mutableIntStateOf(0) }
+    var query by rememberSaveable(target?.locationId, target?.path) { mutableStateOf("") }
+    var selection by remember(target) { mutableStateOf(emptySet<FileTarget>()) }
+    var pathDialog by remember { mutableStateOf(false) }
+    var pathIssue by remember { mutableStateOf<String?>(null) }
+    var preview by remember(target) { mutableStateOf<LiveDownload?>(null) }
+    var scanQuery by remember(target) { mutableStateOf<String?>(null) }
+    var scan by remember(target, scanQuery) { mutableStateOf<LiveScan?>(null) }
+    var scanIssue by remember(target, scanQuery) { mutableStateOf<String?>(null) }
 
     var catalog by remember(client) { mutableStateOf(client.cachedLocations()) }
     var catalogIssue by remember(client) { mutableStateOf<LiveFilesFailure?>(null) }
     var catalogRevision by remember { mutableIntStateOf(0) }
+    val locations = catalog?.locations.orEmpty()
 
     fun notice(message: String) {
         scope.launch {
@@ -91,26 +122,30 @@ internal fun FilesScreen(
     }
 
     fun open(destination: FileTarget) {
-        pendingCreate = null
-        if (target == destination) return
-        direction = if (target != null && target.locationId == destination.locationId &&
-            (destination.path.isEmpty() || target.path.startsWith("${destination.path}/"))
+        val candidate = locations.firstOrNull { it.id == destination.locationId }?.let { location ->
+            try {
+                SftpPathPolicy.targetFor(location.absolutePath(destination), locations)
+            } catch (_: LiveFilesFailure) {
+                destination
+            }
+        } ?: destination
+        if (target == candidate) return
+        direction = if (target != null && target.locationId == candidate.locationId &&
+            (candidate.path.isEmpty() || target.path.startsWith("${candidate.path}/"))
         ) -1 else 1
-        pendingRecent = destination
-        stack = (stack + destination).takeLast(48)
+        pendingRecent = candidate
+        stack = (stack + candidate).takeLast(48)
     }
 
     fun back() {
         direction = -1
         pendingRecent = null
-        pendingCreate = null
         if (target != null) stack = stack.dropLast(1)
     }
 
     fun home() {
         direction = -1
         pendingRecent = null
-        pendingCreate = null
         stack = emptyList()
     }
 
@@ -129,8 +164,16 @@ internal fun FilesScreen(
         revision++
     }
 
+    fun navigateBack() {
+        when {
+            selection.isNotEmpty() -> selection = emptySet()
+            searchActive -> { searchActive = false; scanQuery = null; query = "" }
+            else -> back()
+        }
+    }
+
     val canGoBack = target != null
-    BackHandler(enabled = canGoBack) { back() }
+    BackHandler(enabled = canGoBack, onBack = ::navigateBack)
 
     LaunchedEffect(client, foreground, catalogRevision) {
         if (!foreground) return@LaunchedEffect
@@ -149,7 +192,19 @@ internal fun FilesScreen(
         }
     }
 
-    val locations = catalog?.locations.orEmpty()
+    LaunchedEffect(client, foreground, catalogIssue, showTransfers) {
+        if (!foreground || catalogIssue != null || showTransfers) return@LaunchedEffect
+        while (true) {
+            try {
+                if (client.refreshPendingJobs()) revision++
+            } catch (failure: LiveFilesFailure) {
+                disconnected(failure)
+                if (failure.code in setOf("host_key", "key_missing", "key_rejected", "sftp_unavailable")) return@LaunchedEffect
+            }
+            delay(LOCATION_POLL_MS)
+        }
+    }
+
     val location = locations.firstOrNull { it.id == target?.locationId }
     val canList = foreground && location != null && catalogIssue == null
     var page by remember(client, target, order, descending, hidden) {
@@ -198,25 +253,133 @@ internal fun FilesScreen(
     val currentCatalogIssue = catalogIssue
     val currentBrowseIssue = browseIssue
     val currentPage = page
-    val currentEntries = currentPage?.entries.orEmpty()
-    val writable = canList && freshPage && currentCatalogIssue == null && location?.readOnly == false && currentPage?.writable == true
+    val contentAllowed = client.supportsContent && canList && freshPage
+    var managedFolder by remember(client, target, revision, canList) { mutableStateOf<FileTarget?>(null) }
+    LaunchedEffect(client, target, location, canList, freshPage, revision) {
+        managedFolder = null
+        if (!canList || !freshPage || !client.supportsManagement || target?.path != "" ||
+            location == null || location.system || location.isHome || location.mountId == null ||
+            currentPage?.writable != false || currentPage.filesystemReadOnly != false) return@LaunchedEffect
+        val folder = target.copy(path = "Files")
+        try {
+            val access = client.diagnostics(folder)
+            if (access.canWrite && access.mountId == location.mountId && access.mountPath == location.mountPath) {
+                managedFolder = folder
+            }
+        } catch (failure: LiveFilesFailure) {
+            currentCoroutineContext().ensureActive()
+            disconnected(failure)
+        }
+    }
+    LaunchedEffect(client, target, scanQuery, hidden, contentAllowed) {
+        val term = scanQuery ?: return@LaunchedEffect
+        if (target == null || !contentAllowed) return@LaunchedEffect
+        try {
+            scan = client.scan(target, term, hidden)
+        } catch (failure: LiveFilesFailure) {
+            scanIssue = fileMessage(failure)
+            disconnected(failure)
+        }
+    }
+    val currentEntries = remember(currentPage, query, scanQuery, scan, order, descending, foldersFirst) {
+        val entries = if (scanQuery == null) currentPage?.entries.orEmpty().filter { it.name.contains(query.trim(), ignoreCase = true) }
+            else scan?.matches.orEmpty()
+        if (foldersFirst) sortLiveEntries(entries, order, descending) else sortedFiles(entries, order, descending)
+    }
+    val download = rememberLiveDownload(client, contentAllowed, ::notice, beginDocumentPicker, endDocumentPicker)
+    val selectedDownloads = (if (scanQuery == null) currentPage?.entries.orEmpty() else scan?.matches.orEmpty()).filter {
+        FileTarget(target?.locationId.orEmpty(), it.path) in selection
+    }.map { LiveDownload(FileTarget(target?.locationId.orEmpty(), it.path), it) }
+    val writable = canList && freshPage && currentPage?.writable == true
+    val management = client.supportsManagement && canList && freshPage
+    val mutableRows = management && currentPage?.canRename == true && scanQuery == null && !changing
+    val upload = rememberLiveUpload(client, beginDocumentPicker, endDocumentPicker, ::notice, ::refresh)
     val favoriteTargets = localHistory.favorites.mapTo(mutableSetOf()) { it.target }
     val selectedInfo = info
-    val writableLocations = locations.filterNot { it.readOnly }
     val directoryKey = target?.let { "${it.locationId}:${it.path}" } ?: "files-home"
+    fun copyText(value: String) {
+        val systemClipboard = context.getSystemService(android.content.ClipboardManager::class.java) ?: return
+        systemClipboard.setPrimaryClip(android.content.ClipData.newPlainText("Nexora Files", value))
+        notice("Copied to clipboard.")
+    }
+
+    fun copyPath(file: FileTarget) {
+        val path = locations.firstOrNull { it.id == file.locationId }?.absolutePath(file) ?: return
+        copyText(path)
+    }
+
+    fun queueClipboard(sources: List<FileTarget>, move: Boolean) {
+        clipboard = sources.distinct().take(50)
+        cut = move
+        selection = emptySet()
+        notice("${clipboard.size} selected for ${if (move) "move" else "copy"}.")
+    }
+
+    fun paste(request: PasteRequest, policy: FileConflict = FileConflict.Ask, fromClipboard: Boolean = true) {
+        if (changing) return
+        changing = true
+        scope.launch {
+            var completed = 0
+            var queued = 0
+            var skipped = 0
+            var unconfirmed = 0
+            val failed = mutableListOf<String>()
+            try {
+                for ((index, source) in request.sources.withIndex()) {
+                    try {
+                        val result = client.paste(source, request.destination, request.move,
+                            if (index == 0) policy else FileConflict.Ask)
+                        when {
+                            result.skipped -> skipped++
+                            result.jobId != null -> queued++
+                            else -> completed++
+                        }
+                        if (fromClipboard && request.move && !result.skipped) clipboard = clipboard - source
+                    } catch (failure: LiveFilesFailure) {
+                        disconnected(failure)
+                        if (failure.code == "conflict") {
+                            conflict = request.copy(sources = request.sources.drop(index))
+                            break
+                        }
+                        if (failure.code == "unconfirmed") {
+                            unconfirmed++
+                            break
+                        }
+                        failed += fileMessage(failure)
+                        if (failure.code == "disconnected") break
+                    }
+                }
+                if ((queued > 0 || unconfirmed > 0) && conflict == null) showTransfers = true
+                if (completed > 0 || queued > 0) refresh()
+                val counts = listOfNotNull(
+                    completed.takeIf { it > 0 }?.let { "$it completed" },
+                    queued.takeIf { it > 0 }?.let { "$it queued" },
+                    skipped.takeIf { it > 0 }?.let { "$it skipped" },
+                    unconfirmed.takeIf { it > 0 }?.let { "$it unconfirmed · check Transfers" },
+                    failed.size.takeIf { it > 0 }?.let { "$it failed · ${failed.first()}" },
+                )
+                if (counts.isNotEmpty()) notice(counts.joinToString(" · "))
+            } finally {
+                changing = false
+            }
+        }
+    }
+
+    fun fileAction(action: LiveFileAction, file: FileTarget, entry: LiveEntry) {
+        when (action) {
+            LiveFileAction.Copy -> queueClipboard(listOf(file), false)
+            LiveFileAction.Cut -> queueClipboard(listOf(file), true)
+            LiveFileAction.Duplicate -> target?.let { paste(PasteRequest(listOf(file), it, false), FileConflict.KeepBoth, false) }
+            LiveFileAction.Edit -> edit = LiveDownload(file, entry)
+            LiveFileAction.Permissions -> info = FileInspection(file, permissions = true)
+            LiveFileAction.Delete -> delete = listOf(LiveDownload(file, entry))
+        }
+    }
     LaunchedEffect(directoryKey) {
         val keys = (stateKeys - directoryKey) + directoryKey
         val retained = keys.takeLast(48)
         (keys - retained.toSet()).forEach(directoryStates::removeState)
         stateKeys = ArrayList(retained)
-    }
-
-    LaunchedEffect(pendingCreate, target, currentPage, writable) {
-        if (target != null && pendingCreate == target && freshPage && currentPage != null) {
-            pendingCreate = null
-            if (writable) change = NameChange(target)
-            else notice("This folder is read-only.")
-        }
     }
 
     Box(modifier.fillMaxSize()) {
@@ -225,32 +388,38 @@ internal fun FilesScreen(
                 Modifier.fillMaxWidth().padding(start = if (canGoBack) 4.dp else 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (canGoBack) Tool(Mark.Back, "Back in Files", ::back)
+                if (canGoBack) Tool(Mark.Back, "Back in Files", ::navigateBack)
                 Text(
-                    "Files",
+                    if (selection.isNotEmpty()) "${selection.size} selected" else target?.let { location?.nameFor(it) } ?: "Files",
                     Modifier.weight(1f).semantics { heading() },
-                    style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold
+                    style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 )
-                if (target != null) {
+                if (target != null && selection.isNotEmpty()) {
+                    Tool(Mark.Close, "Exit selection", { selection = emptySet() })
+                } else {
+                    if (target != null) Tool(if (searchActive) Mark.Close else Mark.Search,
+                        if (searchActive) "Close search" else "Search this folder", {
+                            searchActive = !searchActive
+                            if (!searchActive) { query = ""; scanQuery = null }
+                        })
                     Box {
-                        Tool(Mark.More, "Folder options", { options = true })
+                        Tool(Mark.More, "Files options", { options = true })
                         DropdownMenu(options, { options = false }) {
-                            DropdownMenuItem(text = { Text("Sort & display") }, onClick = {
-                                options = false
-                                sortDialog = true
-                            })
-                            DropdownMenuItem(text = { Text(if (hidden) "Hide hidden files" else "Show hidden files") }, onClick = {
-                                options = false
-                                hidden = !hidden
-                            })
-                            DropdownMenuItem(text = { Text("Refresh folder") }, onClick = {
-                                options = false
-                                refresh()
-                            })
-                            DropdownMenuItem(text = { Text("Folder properties") }, enabled = currentPage != null, onClick = {
-                                options = false
-                                info = target
-                            })
+                            if (target != null) DropdownMenuItem(text = { Text("Files home") }, onClick = { options = false; home() })
+                            DropdownMenuItem(text = { Text("Go to path") }, enabled = locations.isNotEmpty(),
+                                onClick = { options = false; pathIssue = null; pathDialog = true })
+                            DropdownMenuItem(text = { Text("Storage locations") }, enabled = locations.isNotEmpty(),
+                                onClick = { options = false; locationPicker = true })
+                            DropdownMenuItem(text = { Text("Transfers") }, onClick = { options = false; showTransfers = true })
+                            if (target != null) {
+                                DropdownMenuItem(text = { Text("Sort & display") }, onClick = { options = false; sortDialog = true })
+                                DropdownMenuItem(text = { Text(if (hidden) "Hide hidden files" else "Show hidden files") },
+                                    onClick = { options = false; hidden = !hidden })
+                                DropdownMenuItem(text = { Text("Refresh folder") }, onClick = { options = false; refresh() })
+                                DropdownMenuItem(text = { Text("Properties and permissions") }, enabled = currentPage != null,
+                                    onClick = { options = false; info = FileInspection(target, permissions = true) })
+                            }
                         }
                     }
                 }
@@ -267,34 +436,39 @@ internal fun FilesScreen(
                             recents = localHistory.recent,
                             onRetry = ::refresh,
                             open = ::open,
-                            showInfo = { info = it },
+                            showInfo = { info = FileInspection(it) },
                             toggleFavorite = { bookmark -> saveHistory { history.toggle(bookmark) } },
                             clearRecent = { saveHistory { history.clearRecent() } }
                         )
                     } else {
                         Column(Modifier.fillMaxSize()) {
-                            LiveLocationSelector(location, enabled = locations.isNotEmpty(), onClick = { locationPicker = LocationPicker.Browse })
-                            Crumbs(
-                                path = location?.absolutePath(target) ?: "/" + target.path,
-                                go = { path ->
-                                    val base = location?.mountPath?.trimEnd('/') ?: return@Crumbs
-                                    if (canList && (base.isEmpty() || path == base || path.startsWith("$base/"))) {
-                                        open(target.copy(path = path.removePrefix(base).trimStart('/')))
-                                    } else if (canList) {
-                                        locations.firstOrNull { it.mountPath == "/" && !it.isHome }?.let { root ->
-                                            open(FileTarget(root.id, path.trimStart('/')))
-                                        }
-                                    }
-                                },
-                                home = ::home,
-                                favorite = target in favoriteTargets,
-                                star = {
-                                    val bookmark = LiveBookmark(target, location?.nameFor(target).orEmpty(), true)
-                                    saveHistory { history.toggle(bookmark) }
-                                },
-                                canNavigate = canList,
-                                canFavorite = currentPage != null
-                            )
+                            if (selection.isEmpty()) {
+                                Crumbs(
+                                    path = location?.absolutePath(target) ?: "/" + target.path,
+                                    go = { path ->
+                                        if (canList) try {
+                                            open(SftpPathPolicy.targetFor(path, locations))
+                                        } catch (failure: LiveFilesFailure) { notice(fileMessage(failure)) }
+                                    },
+                                    home = ::home,
+                                    favorite = target in favoriteTargets,
+                                    star = {
+                                        val bookmark = LiveBookmark(target, location?.nameFor(target).orEmpty(), true)
+                                        saveHistory { history.toggle(bookmark) }
+                                    },
+                                    canNavigate = canList,
+                                    canFavorite = currentPage != null
+                                )
+                            }
+                            if (clipboard.isNotEmpty()) {
+                                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text("${clipboard.size} to ${if (cut) "move" else "copy"}", Modifier.weight(1f),
+                                        style = MaterialTheme.typography.labelMedium)
+                                    MotionTextButton(enabled = management && writable && !changing,
+                                        onClick = { paste(PasteRequest(clipboard, target, cut)) }) { Text("Paste here") }
+                                    Tool(Mark.Close, "Cancel clipboard", { clipboard = emptyList() })
+                                }
+                            }
 
                             when {
                                 currentPage != null && (!foreground || location == null || currentCatalogIssue != null || currentBrowseIssue != null) -> {
@@ -306,7 +480,7 @@ internal fun FilesScreen(
                             }
                             when {
                                 currentPage != null -> {
-                                    LiveFolderToolbar(
+                                    if (selection.isEmpty() && freshPage && (scanQuery == null || scan != null)) LiveFolderToolbar(
                                         count = currentEntries.size,
                                         hasMore = currentPage.nextCursor != null,
                                         order = order,
@@ -318,15 +492,69 @@ internal fun FilesScreen(
                                         onSort = { sortDialog = true },
                                         onGrid = { grid = !grid }
                                     )
-                                    if (!writable) EmptyNote("Read-only folder")
-                                    key(target) {
+                                    if (!writable && freshPage && selection.isEmpty()) {
+                                        managedFolder?.let { folder ->
+                                            MotionTextButton(onClick = { open(folder) }, modifier = Modifier.padding(horizontal = 6.dp)) {
+                                                Text("Open writable Files folder")
+                                            }
+                                        }
+                                        MotionTextButton(onClick = { info = FileInspection(target, permissions = true) },
+                                            modifier = Modifier.padding(horizontal = 6.dp)) {
+                                            Text(when {
+                                                currentPage.filesystemReadOnly == true -> "Read-only filesystem"
+                                                managedFolder != null -> "Mount root permissions"
+                                                else -> "Folder access"
+                                            })
+                                        }
+                                    }
+                                    if (searchActive && selection.isEmpty()) {
+                                        LiveFolderSearch(query) {
+                                            query = it
+                                            scanQuery = null
+                                            selection = emptySet()
+                                        }
+                                        if (query.isNotBlank() && scanQuery == null && contentAllowed) {
+                                            MotionTextButton(onClick = { scanQuery = query.trim() }) { Text("Search subfolders") }
+                                        }
+                                    }
+                                    if (scanQuery != null) {
+                                        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Text(when {
+                                                scanIssue != null -> requireNotNull(scanIssue)
+                                                scan == null -> "Searching subfolders…"
+                                                scan?.partial == true -> "Partial results · Search limit or unreadable folders"
+                                                else -> "Subfolder search results"
+                                            }, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                            io.nexora.mock.design.MotionTextButton(onClick = { scanQuery = null; selection = emptySet() }) {
+                                                Text(if (scan == null) "Cancel" else "Clear")
+                                            }
+                                        }
+                                    }
+                                    if (selection.isNotEmpty()) LiveSelectionToolbar(
+                                        selection.size,
+                                        contentAllowed && selectedDownloads.isNotEmpty() &&
+                                            selectedDownloads.size == selection.size && selectedDownloads.all { it.entry.kind in setOf(RemoteEntryKind.File, RemoteEntryKind.Directory) },
+                                        selectAll = { selection = currentEntries.mapTo(mutableSetOf()) { FileTarget(target.locationId, it.path) } },
+                                        deselectAll = { selection = emptySet() },
+                                        download = { download(selectedDownloads) },
+                                        copy = if (management) {{ queueClipboard(selection.toList(), false) }} else null,
+                                        cut = if (mutableRows) {{ queueClipboard(selection.toList(), true) }} else null,
+                                        delete = if (mutableRows) {{ delete = selectedDownloads }} else null,
+                                        permissions = if (management) {{
+                                            if (selection.size == 1) info = FileInspection(selection.single(), permissions = true)
+                                            else batchMode = selection.toList()
+                                        }} else null,
+                                    )
+                                    PullToRefreshBox(isRefreshing = !freshPage && canList && browseIssue == null,
+                                        onRefresh = ::refresh, modifier = Modifier.weight(1f)) {
+                                        key(target) {
                                         LiveDirectory(
                                             entries = currentEntries,
                                             locationId = target.locationId,
                                             grid = grid,
                                             favorites = favoriteTargets,
-                                            writable = writable && !changing,
-                                            canRename = writable && currentPage.canRename && !changing,
+                                            writable = mutableRows,
+                                            canRename = mutableRows,
                                             hasMore = currentPage.nextCursor != null,
                                             loadingMore = loadMore == currentPage.nextCursor && loadMore != null && pagingIssue == null,
                                             pagingMessage = pagingIssue?.let(::fileMessage),
@@ -335,10 +563,21 @@ internal fun FilesScreen(
                                                 else loadMore = currentPage.nextCursor
                                             },
                                             open = ::open,
-                                            showInfo = { info = it },
+                                            showInfo = { info = FileInspection(it) },
                                             toggleFavorite = { bookmark -> saveHistory { history.toggle(bookmark) } },
-                                            rename = { fileTarget, name -> change = NameChange(fileTarget, name) }
+                                            rename = { fileTarget, name -> change = NameChange(fileTarget, name) },
+                                            download = if (contentAllowed) {{ file, entry -> download(listOf(LiveDownload(file, entry))) }} else null,
+                                            preview = if (contentAllowed) {{ file, entry -> preview = LiveDownload(file, entry) }} else null,
+                                            selected = selection,
+                                            toggleSelection = { file -> selection = if (file in selection) selection - file else selection + file },
+                                            copyPath = ::copyPath,
+                                            onAction = ::fileAction,
+                                            writableOperations = management,
+                                            isCurrent = freshPage && (scanQuery == null || scan != null),
+                                            searchActive = searchActive,
+                                            thumbnailFor = if (contentAllowed) {{ file, entry -> thumbnails.get(client, file, entry) }} else null,
                                         )
+                                        }
                                     }
                                 }
                                 currentCatalogIssue != null -> LiveFilesStatus(fileMessage(currentCatalogIssue), ::refresh)
@@ -353,74 +592,186 @@ internal fun FilesScreen(
             }
         }
 
-        if (writable || (target == null && currentCatalogIssue == null && writableLocations.isNotEmpty())) {
+        if (writable && target != null && selection.isEmpty()) {
             MotionFloatingActionButton(
-                onClick = {
-                    if (target == null) locationPicker = LocationPicker.CreateFolder
-                    else if (!changing) change = NameChange(target)
-                },
+                onClick = { if (!changing) addMenu = true },
                 shape = RoundedCornerShape(17.dp),
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp).semantics {
-                    contentDescription = "Create folder"
+                    contentDescription = "Add to folder"
                 }
             ) { Glyph(Mark.Plus) }
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
     }
 
-    locationPicker?.let { picker ->
-        val creating = picker == LocationPicker.CreateFolder
-        LiveLocationPicker(
-            locations = if (creating) writableLocations else locations,
-            active = target?.locationId,
-            title = if (creating) "Create folder in" else "Storage locations",
-            dismiss = { locationPicker = null }
-        ) { location ->
-            locationPicker = null
-            val destination = FileTarget(location.id)
-            open(destination)
-            if (creating) pendingCreate = destination
+    if (locationPicker) {
+        LiveLocationPicker(locations, target?.locationId, "Storage locations", dismiss = { locationPicker = false }) { selected ->
+            locationPicker = false
+            open(FileTarget(selected.id))
         }
     }
 
+    if (addMenu && target != null) NexoraBottomSheet(onDismissRequest = { addMenu = false }) {
+        DropdownMenuItem(text = { Text("New folder") }, leadingIcon = { Glyph(Mark.Folder) },
+            onClick = { addMenu = false; change = NameChange(target) })
+        DropdownMenuItem(text = { Text("New file") }, leadingIcon = { Glyph(Mark.File) }, enabled = management,
+            onClick = { addMenu = false; change = NameChange(target, file = true) })
+        DropdownMenuItem(text = { Text("Upload files") }, leadingIcon = { Glyph(Mark.Transfer) }, enabled = management,
+            onClick = { addMenu = false; upload(target) })
+        if (clipboard.isNotEmpty()) DropdownMenuItem(text = { Text("Paste here") }, leadingIcon = { Glyph(Mark.Link) },
+            enabled = management, onClick = { addMenu = false; paste(PasteRequest(clipboard, target, cut)) })
+    }
+
     if (sortDialog) {
-        LiveSortDialog(order, descending, { order = it }, { descending = it }, { sortDialog = false })
+        LiveSortDialog(order, descending, { order = it }, { descending = it }, foldersFirst,
+            { foldersFirst = it }, { sortDialog = false })
+    }
+
+    if (pathDialog) LivePathDialog(location?.let { base -> target?.let(base::absolutePath) } ?: "/",
+        pathIssue, { pathDialog = false }) { path ->
+        scope.launch {
+            try {
+                val destination = SftpPathPolicy.targetFor(path, locations)
+                val entry = client.stat(destination)
+                if (!entry.directory) throw LiveFilesFailure("invalid_path", "This path is not a folder.")
+                pathDialog = false
+                open(destination)
+            } catch (failure: LiveFilesFailure) {
+                pathIssue = fileMessage(failure)
+                disconnected(failure)
+            }
+        }
+    }
+    preview?.takeIf { contentAllowed }?.let { active ->
+        LivePreview(client, active.target, active.entry, onOpened = {
+            saveHistory { history.record(LiveBookmark(active.target, active.entry.name, false)) }
+        }, dismiss = { preview = null })
     }
 
     if (selectedInfo != null) {
         LiveInfoDialog(
+            openTerminal = openTerminal,
             client = client,
-            target = selectedInfo,
-            location = locations.firstOrNull { it.id == selectedInfo.locationId },
+            target = selectedInfo.target,
+            location = locations.firstOrNull { it.id == selectedInfo.target.locationId },
             ready = foreground && catalog != null,
             dismiss = { info = null },
             onFailure = ::disconnected,
+            permissions = selectedInfo.permissions,
+            onChanged = ::refresh,
+            copyToClipboard = ::copyText,
             onLoaded = { entry ->
-                val name = locations.firstOrNull { it.id == selectedInfo.locationId }?.nameFor(selectedInfo) ?: entry.name
-                saveHistory { history.record(LiveBookmark(selectedInfo, name, entry.directory)) }
+                val name = locations.firstOrNull { it.id == selectedInfo.target.locationId }?.nameFor(selectedInfo.target) ?: entry.name
+                saveHistory { history.record(LiveBookmark(selectedInfo.target, name, entry.directory)) }
             }
         )
     }
 
+    conflict?.let { pending ->
+        LiveConflictDialog(pending.sources.firstOrNull()?.path?.substringAfterLast('/').orEmpty(),
+            dismiss = { conflict = null }) { policy ->
+            conflict = null
+            paste(pending, policy)
+        }
+    }
+    if (delete.isNotEmpty()) LiveDeleteDialog(delete.map { item ->
+        locations.firstOrNull { it.id == item.target.locationId }?.absolutePath(item.target) ?: item.entry.name
+    }, changing, dismiss = { delete = emptyList() }) {
+        if (!changing && management) {
+            val items = delete
+            changing = true
+            scope.launch {
+                val failures = mutableListOf<String>()
+                var queued = 0
+                var unknown = false
+                try {
+                    for (item in items) {
+                        try {
+                            val accepted = client.enqueueDelete(item.target, item.entry)
+                            if (accepted.jobId != null) queued++
+                        } catch (failure: LiveFilesFailure) {
+                            disconnected(failure)
+                            if (failure.code == "unconfirmed") {
+                                unknown = true
+                                break
+                            }
+                            failures += "${item.entry.name} · ${fileMessage(failure)}"
+                            if (failure.code == "disconnected") break
+                        }
+                    }
+                    delete = emptyList()
+                    selection = emptySet()
+                    if (queued > 0 || unknown) showTransfers = true
+                    refresh()
+                    val report = listOfNotNull(
+                        queued.takeIf { it > 0 }?.let { "$it queued for permanent deletion" },
+                        "Deletion acceptance unconfirmed · check Transfers".takeIf { unknown },
+                        failures.firstOrNull(),
+                    )
+                    if (report.isNotEmpty()) notice(report.joinToString(" · "))
+                } finally { changing = false }
+            }
+        }
+    }
+    if (batchMode.isNotEmpty()) LiveBatchModeDialog(batchMode.size, changing, dismiss = { batchMode = emptyList() }) { mode ->
+        if (!changing && management) {
+            val targets = batchMode
+            changing = true
+            scope.launch {
+                var completed = 0
+                val failures = mutableListOf<String>()
+                try {
+                    for (item in targets) {
+                        try {
+                            val current = client.diagnostics(item)
+                            val bits = current.mode ?: throw LiveFilesFailure("unsupported", "Could not verify existing mode.")
+                            if (!current.canChmod) throw LiveFilesFailure("permission_denied", current.message ?: "Linux denied this permission change.")
+                            client.chmod(item, mode or (bits and 0xE00))
+                            completed++
+                        } catch (failure: LiveFilesFailure) {
+                            failures += "${item.path.substringAfterLast('/')} · ${fileMessage(failure)}"
+                            disconnected(failure)
+                            if (failure.code == "disconnected") break
+                        }
+                    }
+                    batchMode = emptyList()
+                    selection = emptySet()
+                    refresh()
+                    notice(if (failures.isEmpty()) "$completed permissions updated"
+                        else "$completed updated · ${failures.first()}")
+                } finally { changing = false }
+            }
+        }
+    }
+    if (showTransfers) LiveTransferQueue(client, ready = foreground && catalog != null && currentCatalogIssue == null, dismiss = {
+        showTransfers = false
+        refresh()
+    }, onUpdate = ::refresh)
+    edit?.let { item ->
+        LiveTextEditor(client, item, dismiss = { edit = null }, onSaved = { edit = null; refresh(); notice("File saved.") })
+    }
+
     change?.let { request ->
-        val submitAllowed = writable && target?.locationId == request.target.locationId &&
-            (request.originalName == null || currentPage?.canRename == true)
+        val submitAllowed = target?.locationId == request.target.locationId &&
+            if (request.originalName == null) writable && (!request.file || management) else mutableRows
         LiveNameDialog(
             originalName = request.originalName,
             busy = changing,
             writable = submitAllowed,
             error = changeError,
             onEdit = { changeError = null },
-            dismiss = { change = null }
+            dismiss = { change = null },
+            createFile = request.file,
         ) { name ->
             if (!changing && submitAllowed) {
                 changing = true
                 scope.launch {
                     try {
-                        if (request.originalName == null) client.mkdir(request.target, name)
-                        else {
+                        if (request.originalName == null) {
+                            if (request.file) client.createFile(request.target, name) else client.mkdir(request.target, name)
+                        } else {
                             val renamed = client.rename(request.target, name)
                             currentCoroutineContext().ensureActive()
                             val old = request.target
@@ -436,7 +787,7 @@ internal fun FilesScreen(
                         change = null
                         refresh()
                         haptic(HapticFeedbackType.Confirm)
-                        notice(if (request.originalName == null) "Folder created" else "Renamed")
+                        notice(if (request.originalName != null) "Renamed" else if (request.file) "File created" else "Folder created")
                     } catch (failure: LiveFilesFailure) {
                         currentCoroutineContext().ensureActive()
                         disconnected(failure)
@@ -459,3 +810,14 @@ internal fun LiveLocation.absolutePath(target: FileTarget): String =
 internal fun fileMessage(failure: LiveFilesFailure): String =
     if (failure.code == "disconnected") "Server connection lost. Reconnecting…"
     else failure.message ?: "The server could not complete the Files request."
+
+private fun sortedFiles(entries: List<LiveEntry>, order: FileOrder, descending: Boolean): List<LiveEntry> {
+    val names = compareBy<LiveEntry> { it.name.lowercase(java.util.Locale.ROOT) }.thenBy { it.path }
+    val comparator = when (order) {
+        FileOrder.Name -> names
+        FileOrder.Size -> compareBy<LiveEntry> { it.sizeBytes }.then(names)
+        FileOrder.Modified -> compareBy<LiveEntry> { it.modifiedMs }.then(names)
+        FileOrder.Type -> compareBy<LiveEntry> { it.name.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT) }.then(names)
+    }
+    return entries.sortedWith(if (descending) comparator.reversed() else comparator)
+}

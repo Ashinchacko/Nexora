@@ -161,6 +161,7 @@ internal fun BrowserFileTile(
     selected: Boolean = false,
     selecting: Boolean = false,
     longClick: (() -> Unit)? = null,
+    thumbnail: androidx.compose.ui.graphics.ImageBitmap? = null,
     overflow: @Composable () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -195,7 +196,9 @@ internal fun BrowserFileTile(
     if (grid) {
         Column(tile.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                FileIconBadge(mark, selected)
+                if (thumbnail == null || selected) FileIconBadge(mark, selected)
+                else androidx.compose.foundation.Image(thumbnail, contentDescription = null, modifier = Modifier.size(48.dp),
+                    contentScale = androidx.compose.ui.layout.ContentScale.Crop)
                 Spacer(Modifier.weight(1f))
                 overflow()
             }

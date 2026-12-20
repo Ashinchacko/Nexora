@@ -1,5 +1,7 @@
 package io.nexora.mock.files.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -13,17 +15,22 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.unit.dp
 import io.nexora.mock.design.MotionTextButton
+import io.nexora.mock.design.NexoraBottomSheet
 import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.NexoraMotion
 import io.nexora.mock.design.ShadedCard
 import io.nexora.mock.design.formatBytes
+import io.nexora.mock.design.rememberNexoraHaptics
 import io.nexora.mock.files.live.*
+import java.util.Locale
 
 @Composable
 internal fun LiveFilesHome(
@@ -155,21 +162,16 @@ internal fun LocationCard(
                 val capacity = location.totalBytes?.let { total ->
                     "${location.usedBytes?.let(::formatBytes) ?: "—"} used / ${formatBytes(total)} total"
                 }
-                val access = if (location.readOnly) "Read only" else "Linux permissions apply"
+                val access = when {
+                    location.filesystemReadOnly == true -> "Read-only filesystem"
+                    location.filesystemReadOnly == false -> "Read-write filesystem · Linux permissions apply"
+                    else -> null
+                }
                 Text(listOfNotNull(capacity, access).joinToString(" · "), style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Glyph(Mark.Next, Modifier.size(16.dp))
         }
-    }
-}
-
-@Composable
-internal fun LiveLocationSelector(location: LiveLocation?, enabled: Boolean, onClick: () -> Unit) {
-    if (location != null) {
-        LocationCard(location, Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp), onClick = onClick)
-    } else if (enabled) {
-        MotionTextButton(onClick, Modifier.padding(horizontal = 12.dp)) { Text("Choose storage location") }
     }
 }
 
@@ -226,6 +228,7 @@ private val FileOrder.label: String get() = when (this) {
     FileOrder.Name -> "Name"
     FileOrder.Size -> "Size"
     FileOrder.Modified -> "Modified"
+    FileOrder.Type -> "Type"
 }
 
 @Composable
@@ -234,6 +237,8 @@ internal fun LiveSortDialog(
     descending: Boolean,
     select: (FileOrder) -> Unit,
     setDescending: (Boolean) -> Unit,
+    foldersFirst: Boolean,
+    setFoldersFirst: (Boolean) -> Unit,
     dismiss: () -> Unit
 ) {
     NexoraDialog(
@@ -252,7 +257,10 @@ internal fun LiveSortDialog(
                     Checkbox(descending, setDescending)
                     Text("Descending")
                 }
-                EmptyNote("Folders appear first.")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(foldersFirst, setFoldersFirst)
+                    Text("Folders first")
+                }
             }
         },
         confirmButton = { MotionTextButton(onClick = dismiss) { Text("Done") } }
@@ -274,25 +282,38 @@ internal fun LiveDirectory(
     open: (FileTarget) -> Unit,
     showInfo: (FileTarget) -> Unit,
     toggleFavorite: (LiveBookmark) -> Unit,
-    rename: (FileTarget, String) -> Unit
+    rename: (FileTarget, String) -> Unit,
+    download: ((FileTarget, LiveEntry) -> Unit)? = null,
+    selected: Set<FileTarget> = emptySet(),
+    toggleSelection: ((FileTarget) -> Unit)? = null,
+    copyPath: ((FileTarget) -> Unit)? = null,
+    preview: ((FileTarget, LiveEntry) -> Unit)? = null,
+    onAction: ((LiveFileAction, FileTarget, LiveEntry) -> Unit)? = null,
+    writableOperations: Boolean = false,
+    isCurrent: Boolean = true,
+    searchActive: Boolean = false,
+    thumbnailFor: (suspend (FileTarget, LiveEntry) -> android.graphics.Bitmap?)? = null,
 ) {
     LazyVerticalGrid(
         columns = if (grid) GridCells.Adaptive(145.dp) else GridCells.Fixed(1),
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 88.dp, top = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(7.dp),
-        verticalArrangement = Arrangement.spacedBy(if (grid) 7.dp else 5.dp)
+        verticalArrangement = Arrangement.spacedBy(if (grid) 7.dp else 0.dp)
     ) {
         if (entries.isEmpty()) item(key = "empty-directory", span = { GridItemSpan(maxLineSpan) }) {
-            EmptyNote("No items to show.")
+            EmptyNote(if (!isCurrent) "Folder contents have not been verified." else if (searchActive) "No matching items." else "This folder is empty.")
         }
         items(entries, key = { "entry:${it.path}" }) { entry ->
             val target = FileTarget(locationId, entry.path)
             val bookmark = LiveBookmark(target, entry.name, entry.directory)
+            val thumbnail by produceState<android.graphics.Bitmap?>(null, target, entry, grid, isCurrent) {
+                value = if (grid && isCurrent) thumbnailFor?.invoke(target, entry) else null
+            }
             LiveFileTile(
                 bookmark = bookmark,
                 subtitle = listOfNotNull(
                     entry.kind.label,
-                    formatBytes(entry.sizeBytes).takeIf { entry.kind == RemoteEntryKind.File },
+                    formatBytes(entry.sizeBytes).takeIf { entry.kind == RemoteEntryKind.File && entry.sizeKnown },
                     entry.modifiedMs.takeIf { it > 0 }?.let(::dateLabel),
                 ).joinToString(" · "),
                 grid = grid,
@@ -301,10 +322,34 @@ internal fun LiveDirectory(
                 open = open,
                 info = showInfo,
                 toggleFavorite = toggleFavorite,
-                rename = if (entry.kind == RemoteEntryKind.Directory || entry.kind == RemoteEntryKind.File)
+                rename = if (writable && canRename && entry.kind in setOf(RemoteEntryKind.Directory, RemoteEntryKind.File))
                     ({ rename(target, entry.name) }) else null,
-                writable = writable && canRename,
                 kind = entry.kind,
+                selected = target in selected,
+                selecting = selected.isNotEmpty(),
+                select = toggleSelection?.let { toggle -> { toggle(target) } },
+                copyPath = copyPath?.let { action -> { action(target) } },
+                download = download?.takeIf { entry.kind in setOf(RemoteEntryKind.File, RemoteEntryKind.Directory) }?.let { action -> { action(target, entry) } },
+                preview = preview?.takeIf { entry.kind == RemoteEntryKind.File && supportedPreview(entry.name) }
+                    ?.let { action -> { action(target, entry) } },
+                actions = onAction?.takeIf { isCurrent }?.let { action ->
+                    buildList {
+                        if (entry.kind in setOf(RemoteEntryKind.File, RemoteEntryKind.Directory)) {
+                            if (writableOperations) add(LiveFileAction.Copy)
+                            if (writable) {
+                                add(LiveFileAction.Cut)
+                                add(LiveFileAction.Duplicate)
+                                if (entry.kind == RemoteEntryKind.File && supportedTextPreview(entry.name)) add(LiveFileAction.Edit)
+                            }
+                        }
+                        if (writableOperations) add(LiveFileAction.Permissions)
+                        if (writable && entry.kind in setOf(RemoteEntryKind.File, RemoteEntryKind.Directory, RemoteEntryKind.Link))
+                            add(LiveFileAction.Delete)
+                    }.map { it to { action(it, target, entry) } }
+                }.orEmpty(),
+                compact = true,
+                thumbnail = thumbnail?.asImageBitmap(),
+                executable = entry.permissions.toIntOrNull(8)?.let { it and 0b001001001 != 0 } == true,
                 modifier = Modifier.animateItem(
                     NexoraMotion.spec(NexoraMotion.Fast), NexoraMotion.placement, NexoraMotion.spec(NexoraMotion.Fast)
                 )
@@ -332,6 +377,15 @@ internal val RemoteEntryKind.label: String get() = when (this) {
     RemoteEntryKind.Other -> "Special object"
 }
 
+internal enum class LiveFileAction(val label: String, val mark: Mark) {
+    Copy("Copy", Mark.File),
+    Cut("Cut", Mark.Transfer),
+    Duplicate("Duplicate", Mark.Plus),
+    Edit("Edit text", Mark.Script),
+    Permissions("Manage permissions", Mark.Config),
+    Delete("Delete permanently", Mark.Close),
+}
+
 @Composable
 private fun BookmarkTile(
     bookmark: LiveBookmark,
@@ -351,6 +405,7 @@ private fun BookmarkTile(
 }
 
 @Composable
+@OptIn(ExperimentalMaterial3Api::class)
 private fun LiveFileTile(
     bookmark: LiveBookmark,
     subtitle: String,
@@ -362,44 +417,115 @@ private fun LiveFileTile(
     toggleFavorite: (LiveBookmark) -> Unit,
     modifier: Modifier = Modifier,
     rename: (() -> Unit)? = null,
-    writable: Boolean = false,
     kind: RemoteEntryKind = if (bookmark.directory) RemoteEntryKind.Directory else RemoteEntryKind.File,
+    selected: Boolean = false,
+    selecting: Boolean = false,
+    select: (() -> Unit)? = null,
+    copyPath: (() -> Unit)? = null,
+    download: (() -> Unit)? = null,
+    preview: (() -> Unit)? = null,
+    actions: List<Pair<LiveFileAction, () -> Unit>> = emptyList(),
+    compact: Boolean = false,
+    thumbnail: androidx.compose.ui.graphics.ImageBitmap? = null,
+    executable: Boolean = false,
 ) {
     var menu by remember { mutableStateOf(false) }
-    BrowserFileTile(
-        name = bookmark.name,
-        subtitle = subtitle,
-        mark = when (kind) {
-            RemoteEntryKind.Directory -> Mark.Folder
-            RemoteEntryKind.File -> Mark.File
-            RemoteEntryKind.Link -> Mark.Link
-            RemoteEntryKind.Other -> Mark.Binary
-        },
-        grid = grid,
-        starred = favorite,
-        modifier = modifier,
-        enabled = available,
-        click = { if (bookmark.directory) open(bookmark.target) else info(bookmark.target) }
-    ) {
-        Box {
-            Tool(Mark.More, "Actions for ${bookmark.name}", { menu = true })
-            DropdownMenu(menu, { menu = false }) {
+    val haptic = rememberNexoraHaptics()
+    val mark = when (kind) {
+        RemoteEntryKind.Directory -> Mark.Folder
+        RemoteEntryKind.File -> if (executable) Mark.Script else liveFileMark(bookmark.name)
+        RemoteEntryKind.Link -> Mark.Link
+        RemoteEntryKind.Other -> Mark.Binary
+    }
+    val click: () -> Unit = {
+        when {
+            selecting && select != null -> select()
+            bookmark.directory -> open(bookmark.target)
+            preview != null -> preview()
+            else -> info(bookmark.target)
+        }
+    }
+    val longClick: (() -> Unit)? = select?.let { action ->
+        { haptic(HapticFeedbackType.LongPress); action() }
+    }
+    val overflow: @Composable () -> Unit = {
+        if (!selecting) Tool(Mark.More, "Actions for ${bookmark.name}", { menu = true })
+    }
+    if (compact && !grid) {
+        Row(
+            modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .background(if (selected) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.background)
+                .combinedClickable(enabled = available, onClick = click, onLongClick = longClick)
+                .padding(start = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Glyph(if (selected) Mark.Check else mark, Modifier.size(22.dp))
+            Column(Modifier.weight(1f)) {
+                Text(bookmark.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                Text(subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            overflow()
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+    } else {
+        BrowserFileTile(
+            name = bookmark.name, subtitle = subtitle, mark = mark, grid = grid, starred = favorite,
+            modifier = modifier, enabled = available, selected = selected, selecting = selecting,
+            longClick = longClick, click = click, thumbnail = thumbnail, overflow = overflow,
+        )
+    }
+    if (menu && !selecting) {
+        NexoraBottomSheet(onDismissRequest = { menu = false }) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+                Text(
+                    bookmark.name, Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                fun run(action: () -> Unit) { menu = false; action() }
+                DropdownMenuItem(text = { Text("Open") }, leadingIcon = { Glyph(Mark.Next) },
+                    enabled = available, onClick = { run(click) })
+                if (preview != null) DropdownMenuItem(text = { Text("Preview") }, leadingIcon = { Glyph(Mark.Image) },
+                    onClick = { run(preview) })
+                if (rename != null) DropdownMenuItem(text = { Text("Rename") }, leadingIcon = { Glyph(Mark.Script) },
+                    onClick = { run(rename) })
+                actions.filter { it.first != LiveFileAction.Delete }.forEach { (action, handler) ->
+                    DropdownMenuItem(text = { Text(action.label) }, leadingIcon = { Glyph(action.mark) },
+                        onClick = { run(handler) })
+                }
+                if (download != null) DropdownMenuItem(text = { Text(if (kind == RemoteEntryKind.Directory) "Export folder as ZIP" else "Download") }, leadingIcon = { Glyph(Mark.Transfer) },
+                    onClick = { run(download) })
+                if (select != null) DropdownMenuItem(text = { Text("Select") }, leadingIcon = { Glyph(Mark.Check) },
+                    onClick = { run(select) })
                 DropdownMenuItem(
                     text = { Text(if (favorite) "Remove from favorites" else "Add to favorites") },
-                    enabled = available || favorite,
-                    onClick = { menu = false; toggleFavorite(bookmark) }
+                    leadingIcon = { Glyph(Mark.Star) }, enabled = available || favorite,
+                    onClick = { run { toggleFavorite(bookmark) } },
                 )
-                DropdownMenuItem(text = { Text("Properties & permissions") }, enabled = available, onClick = {
-                    menu = false
-                    info(bookmark.target)
-                })
-                if (rename != null) {
-                    DropdownMenuItem(text = { Text("Rename") }, enabled = writable, onClick = {
-                        menu = false
-                        rename()
-                    })
+                if (copyPath != null) DropdownMenuItem(text = { Text("Copy absolute path") },
+                    leadingIcon = { Glyph(Mark.Link) }, onClick = { run(copyPath) })
+                DropdownMenuItem(text = { Text("Properties") }, leadingIcon = { Glyph(Mark.ListView) },
+                    enabled = available, onClick = { run { info(bookmark.target) } })
+                actions.firstOrNull { it.first == LiveFileAction.Delete }?.let { (action, handler) ->
+                    HorizontalDivider()
+                    DropdownMenuItem(text = { Text(action.label, color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = { Glyph(action.mark, color = MaterialTheme.colorScheme.error) },
+                        onClick = { run(handler) })
                 }
             }
         }
     }
+}
+
+private fun liveFileMark(name: String): Mark = when (name.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "avif", "svg" -> Mark.Image
+    "mp4", "mkv", "webm", "avi", "mov" -> Mark.Media
+    "mp3", "wav", "ogg", "flac", "m4a" -> Mark.Audio
+    "pdf", "doc", "docx", "odt", "rtf" -> Mark.Log
+    "zip", "tar", "gz", "xz", "zst", "bz2", "7z", "rar" -> Mark.Archive
+    "json", "yaml", "yml", "toml", "ini", "conf", "cfg", "xml", "properties" -> Mark.Config
+    "sh", "bash", "zsh", "fish" -> Mark.Script
+    "log" -> Mark.Log
+    else -> Mark.File
 }
