@@ -18,6 +18,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import io.nexora.mock.apps.live.LauncherRegistry
+import io.nexora.mock.apps.live.LiveAppsRepository
+import io.nexora.mock.apps.live.PreferencesLauncherStore
+import io.nexora.mock.apps.live.launcherServerId
+import io.nexora.mock.apps.live.observePodmanNotifications
 import io.nexora.mock.auth.AuthState
 import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.demo.InMemoryDemoRepository
@@ -92,6 +97,10 @@ class MainActivity : ComponentActivity() {
                     BundledSnapshotSource(assets), profiles, display, InMemoryDemoRepository(),
                     PreferencesFilesStore(applicationContext), io.nexora.mock.raid.data.PreferencesRaidStore(applicationContext),
                     development, io.nexora.mock.apps.data.PreferencesAppsStore(applicationContext), id, ServerMetrics(auth),
+                    LiveAppsRepository(
+                        LauncherRegistry(PreferencesLauncherStore(getSharedPreferences("apps_launcher_v1", Context.MODE_PRIVATE))),
+                        auth,
+                    ),
                 ) as T
             }
         })[DashboardViewModel::class.java]
@@ -99,6 +108,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             auth.state.collect {
                 model.metrics.retainOnly(auth.cachedSessionId())
+                model.liveApps.retainOnly(auth.cachedSessionId())
                 terminal.retainOnly((it as? AuthState.SignedIn)?.session?.id?.takeIf { auth.hasCurrentAccess() })
                 if (it !is AuthState.SignedIn) sftp.clear()
             }
@@ -144,12 +154,17 @@ class MainActivity : ComponentActivity() {
                             while (isActive) {
                                 delay(5_000)
                                 if (!auth.hasCurrentAccess()) continue
-                                val profile = model.state.value.profile ?: continue
-                                model.demo.advance(5)
-                                if (model.demo.state.value.powerState == "Running") model.storageFor(profile.id).apps.advance(5)
+                                if (model.state.value.profile != null) model.demo.advance(5)
                             }
                         }
                         launch { observeWidgetSnapshots(applicationContext, model) }
+                        launch {
+                            val connection = auth.connection.value ?: return@launch
+                            val serverName = connection.server?.name ?: "Server"
+                            val notifications = withContext(Dispatchers.IO) { notificationsFor(applicationContext) }
+                            observePodmanNotifications(model.liveApps, notifications, session,
+                                launcherServerId(connection.pairing), serverName)
+                        }
                     }
                 }
             }

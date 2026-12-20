@@ -910,6 +910,20 @@ configure_storage() {
     as_root /usr/bin/python3 -I -B "$source_dir/deploy/storage/stage.py" <&3 || return 1
 }
 
+configure_podman() {
+    heading 'Optional Podman integration'
+    if ! confirm 'Enable Nexora inventory and authorized management for Podman?'; then
+        printf '%s\n' 'Podman setup skipped.'
+        return 0
+    fi
+
+    local source_dir
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    [[ -f $source_dir/deploy/podman/install.sh ]] || { error 'Run from a complete Nexora checkout.'; return 1; }
+    ensure_arch_packages podman podman || return 1
+    as_root bash "$source_dir/deploy/podman/install.sh"
+}
+
 configure_ssh_terminal() {
     local source_dir server choice
     local -a ssh_options=()
@@ -999,6 +1013,32 @@ configure_system_updates() {
     fi
 }
 
+configure_discover() {
+    local source_dir owner ip
+    heading 'Optional Discover app deployment'
+    if ! confirm 'Enable Immich deployment using rootless Podman Compose?'; then
+        printf '%s\n' 'Discover deployment skipped.'
+        return 0
+    fi
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    [[ -f $source_dir/deploy/apps/install.sh ]] || { error 'Run from a complete Nexora checkout.'; return 1; }
+    if [[ -n $pairing_ssh ]]; then
+        owner=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
+    else
+        printf '%s' 'Existing paired rootless SSH username: '
+        IFS= read -r -u 3 owner || return 1
+    fi
+    [[ $owner =~ ^[a-z_][a-z0-9_-]{0,31}$ && $owner != root && $owner != nexora ]] ||
+        { error 'Discover requires a paired rootless SSH account.'; return 1; }
+    ip=$(jq -er '.ip' <<< "$nb_status") || return 1
+    ensure_arch_packages python3 python sshd openssh podman podman podman-compose podman-compose \
+        /usr/lib/podman/aardvark-dns aardvark-dns systemd-run systemd findmnt util-linux newuidmap shadow || return 1
+    if ! /usr/bin/python3 -I -c 'import yaml; from zoneinfo import ZoneInfo; ZoneInfo("Etc/UTC")' 2>/dev/null; then
+        as_root pacman -S --needed python-yaml tzdata <&3 || return 1
+    fi
+    as_root /usr/bin/bash "$source_dir/deploy/apps/install.sh" "$owner" "$ip" <&3
+}
+
 main() {
     local result=0
     case "${1:-}" in
@@ -1055,6 +1095,12 @@ main() {
     setup_tls defer-qr || return 1
     deploy_backend || return 1
     configure_backup_infrastructure --initial
+    if ! configure_podman; then
+        error 'Optional Podman setup did not complete. HTTPS pairing remains available.'
+    fi
+    if ! configure_discover; then
+        error 'Optional Discover deployment setup did not complete. Existing server services remain available.'
+    fi
     return "$result"
 }
 

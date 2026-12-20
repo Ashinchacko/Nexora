@@ -55,6 +55,9 @@ private val iconKeys = setOf(
 
 fun knownIconKeys(): Set<String> = iconKeys
 
+/** Launcher artwork uses the existing Nexora-drawn category glyphs. */
+internal val launcherIconCategories = AppCategory.entries.associateBy { "category-${it.name}" }
+
 /** The integration provides a hash of the current profile ID so another profile's icon cannot render. */
 val LocalAppIconProfileHash = staticCompositionLocalOf<String?> { null }
 private val localIconPattern = Regex("^local-icon:([a-f0-9]{64})/([a-f0-9-]{36}\\.png)$")
@@ -124,7 +127,8 @@ fun ApplicationIcon(iconKey: String?, name: String, size: Dp = 48.dp, modifier: 
         } else if (resource != null) {
             Icon(painterResource(resource), contentDescription = null, artwork, tint = Color.Unspecified)
         } else {
-            val category = iconKey?.let(AppsCatalog::find)?.category
+            val category = iconKey?.let(launcherIconCategories::get)
+                ?: iconKey?.let(AppsCatalog::find)?.category
                 ?: AppsCatalog.find(name.trim())?.category
                 ?: AppsCatalog.entries.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }?.category
                 ?: AppCategory.Utilities

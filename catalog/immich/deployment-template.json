@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "application": "immich",
+  "adapter": "immich-v4-compose",
+  "project": "nexora-immich",
+  "execution": "rootless-podman-compose",
+  "services": {
+    "immich-server": {"required": true, "container": "immich_server"},
+    "immich-machine-learning": {"requiredWhen": "ml", "container": "immich_machine_learning"},
+    "database": {"required": true, "container": "immich_postgres"},
+    "redis": {"required": true, "container": "immich_redis"}
+  },
+  "generatedSecrets": [
+    {"id": "database-password", "encoding": "hex", "randomBytes": 24, "file": ".db-password", "mode": "0600"}
+  ],
+  "storage": {
+    "media": {"environment": "UPLOAD_LOCATION", "target": "/data"},
+    "database": {"environment": "DB_DATA_LOCATION", "target": "/var/lib/postgresql/data", "filesystems": ["btrfs", "ext4", "xfs"]},
+    "backups": {"uses": "pg_dump", "enabledByDefault": true}
+  },
+  "environment": {"timezone": "TZ"},
+  "health": {"containers": "all", "application": "/api/server/ping"},
+  "access": {"publishAddress": "127.0.0.1", "trustedPrivateHttpsRequired": true},
+  "startup": {"systemdUserUnit": "nexora-immich.service", "verifyMounts": true},
+  "updates": "coordinated-manual",
+  "cleanup": {"preserveProject": true, "preserveUserData": true, "deleteOnlyJobTemporaryFiles": true}
+}

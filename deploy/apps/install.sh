@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Install the reviewed worker and admit exactly one existing unprivileged SSH account.
+set -euo pipefail
+umask 077
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+[[ $EUID == 0 && $# == 2 ]] || fail 'Run as root with the paired Linux account and server NetBird IPv4 address.'
+owner=$1
+netbird_ip=$2
+[[ $owner =~ ^[a-z_][a-z0-9_-]{0,31}$ && $owner != root && $owner != nexora ]] || fail 'Use an existing rootless SSH account.'
+source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+repo=$(cd -- "$source_dir/../.." && pwd -P)
+entry=$(/usr/bin/getent -s files passwd "$owner") || fail 'The paired account does not exist.'
+IFS=: read -r login _ uid _ _ user_home shell <<< "$entry"
+[[ $login == "$owner" && $uid =~ ^[1-9][0-9]*$ && $uid -ge 1000 && $uid -ne 65534 && $user_home == /* && $user_home != / &&
+    -d $user_home && ! -L $user_home && $(stat -c %u -- "$user_home") == "$uid" &&
+    $shell != */nologin && $shell != */false ]] || fail 'The paired account or its home directory cannot be used.'
+for file in /etc/subuid /etc/subgid; do
+    awk -F: -v name="$owner" -v uid="$uid" '
+        ($1 == name || $1 == uid) && $2 ~ /^[0-9]+$/ && $3 >= 65536 {found=1}
+        END {exit !found}
+    ' "$file" || fail "The rootless account needs a subordinate ID range in $file."
+done
+/usr/bin/python3 -I -c 'import ipaddress, sys, yaml; assert ipaddress.IPv4Address(sys.argv[1]) in ipaddress.IPv4Network("100.64.0.0/10")' "$netbird_ip" ||
+    fail 'Discover needs Python YAML and a verified NetBird address.'
+
+config_dir=/etc/nexora
+config=/etc/nexora-apps.json
+lib=/usr/local/lib/nexora/apps
+bin=/usr/local/bin/nexora-apps
+policy="$config_dir/podman/contexts.json"
+if [[ -e $config || -L $config ]]; then
+    [[ -f $config && ! -L $config && $(stat -c %u:%a -- "$config") == 0:644 ]] ||
+        fail 'Review the existing Discover configuration ownership and mode.'
+    jq -e --arg owner "$owner" --arg ip "$netbird_ip" '.owner == $owner and .netbird_ip == $ip' "$config" > /dev/null ||
+        fail 'The existing Discover account or NetBird address differs. Review the configuration locally.'
+fi
+as_owner() {
+    /usr/bin/runuser -u "$owner" -- /usr/bin/env -i HOME="$user_home" USER="$owner" LOGNAME="$owner" PATH=/usr/bin         XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"
+}
+
+[[ -x /usr/bin/podman && -x /usr/bin/podman-compose ]] || fail 'Rootless Podman Compose dependencies are missing.'
+if [[ ! -f /var/lib/systemd/linger/$owner ]]; then
+    printf '%s\n' "Discover needs the systemd user manager for $owner to remain available after SSH logout and start at boot."
+    printf '%s' "Enable lingering for $owner? [y/N] "
+    IFS= read -r answer
+    [[ ${answer,,} == y || ${answer,,} == yes ]] || fail 'Discover setup was skipped.'
+    /usr/bin/loginctl enable-linger "$owner"
+fi
+/usr/bin/systemctl start "user@$uid.service"
+for (( attempt = 0; attempt < 10; attempt++ )); do
+    if as_owner /usr/bin/systemctl --user show-environment > /dev/null 2>&1; then break; fi
+    sleep 1
+done
+as_owner /usr/bin/systemctl --user show-environment > /dev/null ||
+    fail 'The rootless account user manager is not available.'
+rootless=$(as_owner /usr/bin/podman info --format '{{.Host.Security.Rootless}}') ||
+    fail 'Podman could not initialize for the paired account.'
+[[ $rootless == true ]] || fail 'The paired account did not initialize rootless Podman.'
+as_owner /usr/bin/env PODMAN_COMPOSE_PROVIDER=/usr/bin/podman-compose /usr/bin/podman compose version > /dev/null ||
+    fail 'The rootless Podman Compose provider could not be verified.'
+
+secure_directory() {
+    local directory=$1
+    if [[ ! -e $directory && ! -L $directory ]]; then
+        install -d -o root -g root -m 0755 -- "$directory"
+    fi
+    [[ -d $directory && ! -L $directory && $(stat -c %u:%a -- "$directory") == 0:755 ]] ||
+        fail "Review the existing directory $directory."
+}
+
+replace_file() {
+    local source=$1 target=$2 mode=$3
+    [[ ! -L $target && ( ! -e $target || ( -f $target && $(stat -c %u:%a -- "$target") == 0:"${mode#0}" ) ) ]] ||
+        fail "Review the existing file $target."
+    local stage
+    stage=$(mktemp "${target%/*}/.nexora-apps.XXXXXXXX")
+    if ! install -o root -g root -m "$mode" -T -- "$source" "$stage" || ! mv -fT -- "$stage" "$target"; then
+        unlink -- "$stage"
+        fail "Could not install $target."
+    fi
+}
+
+for directory in /usr/local/lib/nexora "$lib" "$lib/catalog" "$lib/catalog/immich"; do
+    secure_directory "$directory"
+done
+replace_file "$source_dir/nexora-deploy.conf" /etc/tmpfiles.d/nexora-deploy.conf 0644
+/usr/bin/systemd-tmpfiles --create /etc/tmpfiles.d/nexora-deploy.conf
+[[ -f /run/nexora-deploy.lock && ! -L /run/nexora-deploy.lock &&
+    $(stat -c %u:%a /run/nexora-deploy.lock) == 0:644 ]] || fail 'Discover maintenance lock is unavailable.'
+exec {lock} < /run/nexora-deploy.lock
+flock -xn "$lock" || fail 'Another deployment or maintenance operation is active.'
+
+shopt -s nullglob
+modules=("$source_dir/"*.py)
+catalog=("$repo/catalog/immich/"*.json)
+(("${#modules[@]}" && "${#catalog[@]}")) || fail 'Run setup from the complete Nexora checkout.'
+for module in "${modules[@]}"; do
+    replace_file "$module" "$lib/${module##*/}" 0644
+done
+for asset in "${catalog[@]}"; do
+    replace_file "$asset" "$lib/catalog/immich/${asset##*/}" 0644
+done
+replace_file "$source_dir/nexora-apps" "$bin" 0755
+
+if [[ ! -e $config ]]; then
+    stage=$(mktemp "/etc/.nexora-apps.XXXXXXXX")
+    trap 'unlink -- "$stage"' EXIT
+    jq -n --arg owner "$owner" --arg netbird_ip "$netbird_ip" \
+        '{owner:$owner,netbird_ip:$netbird_ip,url:"",first_run_restricted:false,mounts:[]}' > "$stage"
+    chmod 0644 "$stage"
+    ln -T -- "$stage" "$config"
+    unlink -- "$stage"
+    trap - EXIT
+fi
+
+if jq -e '.url == ""' "$config" > /dev/null; then
+    printf '%s\n' 'Immich listens on localhost. Discover can open it remotely only through an existing trusted HTTPS proxy on this NetBird address.'
+    printf '%s' 'Configure an existing private HTTPS Immich address now? [y/N] '
+    IFS= read -r answer
+    if [[ ${answer,,} == y || ${answer,,} == yes ]]; then
+        printf '%s' 'Trusted HTTPS origin for Immich: '
+        IFS= read -r url
+        if /usr/bin/timeout 10 /usr/bin/python3 -I - "$url" "$netbird_ip" <<'PYTHON'
+import ipaddress
+import socket
+import sys
+from urllib.parse import urlsplit
+
+value, expected = sys.argv[1:]
+try:
+    assert len(value) <= 512 and not any(ord(character) <= 32 or ord(character) >= 127 for character in value)
+    origin = urlsplit(value)
+    assert origin.scheme == "https" and origin.hostname and origin.username is None and origin.password is None
+    assert origin.path in ("", "/") and not origin.query and not origin.fragment and chr(92) not in value
+    port = origin.port or 443
+    assert 0 < port <= 65535
+    addresses = {ipaddress.ip_address(row[4][0]) for row in socket.getaddrinfo(origin.hostname, port, type=socket.SOCK_STREAM)}
+    assert addresses == {ipaddress.ip_address(expected)}
+except (AssertionError, OSError, ValueError):
+    sys.exit(1)
+PYTHON
+        then
+            printf '%s\n' 'Confirm your proxy and NetBird policy restrict first-run registration to authorized administrator devices.'
+            printf '%s' 'Type PRIVATE IMMICH to confirm: '
+            IFS= read -r approval
+            if [[ $approval == 'PRIVATE IMMICH' ]]; then
+                stage=$(mktemp /etc/.nexora-apps.XXXXXXXX)
+                trap 'unlink -- "$stage"' EXIT
+                jq --arg url "${url%/}" '.url=$url | .first_run_restricted=true' "$config" > "$stage"
+                chmod 0644 "$stage"
+                mv -fT -- "$stage" "$config"
+                trap - EXIT
+            fi
+        else
+            printf '%s\n' 'The HTTPS origin could not be verified as this server’s NetBird address. Access remains unconfigured.' >&2
+        fi
+    fi
+fi
+
+if [[ -f $policy && ! -L $policy && $(stat -c %u:%a -- "$policy") == 0:600 ]]; then
+    if jq -e --arg owner "$owner" --argjson uid "$uid" '.contexts | any(.owner == $owner and .uid == $uid)' "$policy" > /dev/null; then
+        printf '%s\n' 'Keeping the existing Podman inventory policy for the Discover account.'
+    elif jq -e '.contexts | length < 8 and all(.id != "nexora-discover")' "$policy" > /dev/null; then
+        printf '%s' 'Add read-only Podman inventory for the Discover account? [y/N] '
+        IFS= read -r answer
+        if [[ ${answer,,} == y || ${answer,,} == yes ]]; then
+            stage=$(mktemp "${policy%/*}/.nexora-apps.XXXXXXXX")
+            trap 'unlink -- "$stage"' EXIT
+            jq --arg owner "$owner" --argjson uid "$uid" \
+                '.contexts += [{id:"nexora-discover",owner:$owner,uid:$uid}]' "$policy" > "$stage"
+            /usr/local/bin/nexora-server --mode=podman-policy-check --podman-config="$stage"
+            mv -fT -- "$stage" "$policy"
+            trap - EXIT
+        fi
+    fi
+fi
+printf '%s\n' 'Discover is enabled for the paired rootless account.' \
+    'Immich binds to loopback. See docs/immich.md to configure an existing private trusted HTTPS proxy.'
