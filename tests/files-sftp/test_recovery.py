@@ -159,6 +159,53 @@ class RecoveryTest(RecoveryFixture):
         result = self.run_job("size", self.arguments(self.base))
         self.assertEqual((result["bytes"], result["total"], result["entries"]), (4, 4, 3))
 
+    def test_folder_size_cancellation_is_persistent_and_scoped(self):
+        path = self.base / "measure"
+        path.mkdir()
+        (path / "file").write_bytes(b"data")
+        size = self.arguments(path)
+        self.call("size", **size)
+        self.assertEqual(self.call("cancel_size", jobId=size["jobId"])["job"]["status"], "cancelled")
+        self.worker(size["jobId"])
+        self.assertEqual(self.call("size", **size)["job"]["status"], "cancelled")
+        deletion = self.arguments(path)
+        self.call("delete", **deletion)
+        self.rejected(["invalid"], "cancel_size", jobId=deletion["jobId"])
+        self.assertTrue(path.is_dir())
+
+    def test_running_size_honors_cancellation_and_keeps_the_tree(self):
+        path = self.base / "measure"
+        path.mkdir()
+        data = path / "file"
+        data.write_bytes(b"data")
+        size = self.arguments(path)
+        self.call("size", **size)
+        mutate = self.env["mutate"]
+
+        def cancel_while_running(req, progress):
+            self.assertEqual(self.call("cancel_size", jobId=size["jobId"])["job"]["status"], "running")
+            return mutate(req, progress)
+
+        with mock.patch.dict(self.env, {"mutate": cancel_while_running}):
+            self.worker(size["jobId"])
+        result = self.call("job", jobId=size["jobId"])["job"]
+        self.assertEqual(result["status"], "cancelled")
+        self.assertGreaterEqual(result["updated"], result["created"])
+        self.assertEqual(data.read_bytes(), b"data")
+
+    def test_lost_worker_keeps_an_interrupted_receipt_without_restarting(self):
+        path = self.make_file("unprocessed")
+        args = self.arguments(path)
+        self.call("delete", **args)
+        with self.env["history"]() as records:
+            records[0].update(status="running", pid=2**30, token="previous-boot")
+        job = self.call("job", jobId=args["jobId"])["job"]
+        self.assertEqual(job["status"], "interrupted")
+        self.assertGreaterEqual(job["updated"], job["created"])
+        self.assertEqual(self.call("delete", **args)["job"], job)
+        self.dispatch.assert_called_once()
+        self.assertTrue(path.exists())
+
     def test_zip_contents_are_exact_private_and_releasable(self):
         entry = self.make_file("unicode ' に")
         (self.base / "empty").mkdir()

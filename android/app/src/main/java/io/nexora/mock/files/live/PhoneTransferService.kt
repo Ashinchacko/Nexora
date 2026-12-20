@@ -41,6 +41,28 @@ internal class PhoneTransferService : Service() {
     companion object {
         private const val CHANNEL = "nexora.files.transfer"
         private const val STATUS_ID = 47512
+        private const val RESULT_ID = 47513
+
+        fun report(context: Context, id: String, title: String, message: String, kind: String) {
+            runCatching {
+                val manager = context.getSystemService(NotificationManager::class.java)
+                if (!manager.areNotificationsEnabled()) return
+                manager.createNotificationChannel(NotificationChannel(CHANNEL, "File transfers", NotificationManager.IMPORTANCE_LOW))
+                if (kind != "waiting") manager.cancel("$id:waiting", RESULT_ID)
+                val notification = Notification.Builder(context, CHANNEL)
+                    .setSmallIcon(R.drawable.ic_server_notification)
+                    .setContentTitle(title)
+                    .setContentText(message)
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setOnlyAlertOnce(true)
+                    .setAutoCancel(true)
+                    .setContentIntent(PendingIntent.getActivity(context, 0,
+                        Intent(context, io.nexora.mock.MainActivity::class.java),
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+                    .build()
+                manager.notify("$id:$kind", RESULT_ID, notification)
+            }
+        }
         @Volatile private var owner: PhoneTransferQueue? = null
 
         fun start(context: Context, queue: PhoneTransferQueue) {

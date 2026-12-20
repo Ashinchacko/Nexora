@@ -961,6 +961,21 @@ configure_ssh_terminal() {
     fi
 }
 
+configure_files_management() {
+    local source_dir account
+    [[ -n $pairing_ssh ]] || return 0
+    if ! confirm 'Install same-user Files operations and resumable transfers?'; then
+        return 0
+    fi
+    account=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    if ensure_arch_packages python3 python getfacl acl loginctl systemd systemd-run systemd &&
+        as_root /usr/bin/bash "$source_dir/deploy/files-sftp/install.sh" "$account" --approved <&3; then
+        return 0
+    fi
+    printf '%s\n' 'Files operation setup was incomplete. HTTPS and SSH setup continue.' >&2
+}
+
 configure_system_updates() {
     local source_dir account=''
     source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
@@ -1027,6 +1042,7 @@ main() {
     show_summary
     configure_ssh_terminal || return 1
     configure_storage || return 1
+    configure_files_management || return 1
     configure_system_updates || return 1
     setup_tls defer-qr || return 1
     deploy_backend || return 1

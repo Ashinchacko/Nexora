@@ -49,6 +49,14 @@ If a mount is absent, restore the expected mount before making changes. If the d
 
 **Configure access** prepares a command for review in Terminal. The installed storage access utility requires interactive administrator approval and verifies the selected mount before creating a new private directory for the paired user. It does not take over existing files or change the mount root. Refresh Files after running it.
 
+### Installer enrollment and recovery
+
+After SSH pairing, the main installer offers the same-user Files helper and installs missing Python and ACL tooling through the existing Arch dependency workflow. Background jobs require a persistent user manager. The helper installer asks before enabling lingering. Updating an existing server requires the matching helper release. The app keeps confirmed and unconfirmed operation IDs and queries them while Files is active. It never resubmits uncertain deletes or moves.
+
+Only Properties starts folder-size calculations. Persistent calculations can be cancelled there without affecting other job types. Transfers reports the last verified state. Android can show generic Files completion and recovery notifications according to the system channel settings.
+
+When an administrator has already created a writable `Files` child, the mount root offers a shortcut after verifying the same mount and effective create permission. The mount root retains its Linux permissions. For eligible regular files requiring administrator action, Properties displays the exact target for permanent deletion review and can copy its path to the existing interactive Terminal. The administrator confirms and executes the operation there and can refresh Files after returning.
+
 ### Home-server findings
 
 The paired SSH account was `strangeship` (UID and GID 1000). Root, Home, General Storage and Temp Storage all enumerated through native SFTP under that identity. The two data mounts returned only dot entries at inspection time. Both are Btrfs mounted read-write, with `root:root` mode `0755` mount roots and no additional ACL write access for the paired account. Home is owned by the paired user and writable. No evidence indicated an SFTP identity mismatch or a read-only Btrfs mount.

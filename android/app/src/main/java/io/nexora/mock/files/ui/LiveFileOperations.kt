@@ -107,7 +107,7 @@ internal fun LiveTransferQueue(client: FilesDataSource, ready: Boolean, dismiss:
                 if (loaded && fresh.any { current ->
                     val previous = jobs.firstOrNull { it.id == current.id }
                     previous != null && previous.state != current.state &&
-                        current.state in setOf("succeeded", "skipped", "failed")
+                        current.state in setOf("succeeded", "skipped", "failed", "cancelled", "interrupted")
                 }) refresh()
                 jobs = fresh
                 loaded = true
@@ -137,10 +137,10 @@ internal fun LiveTransferQueue(client: FilesDataSource, ready: Boolean, dismiss:
                         }
                         val state = when (item.state) {
                             "succeeded" -> "Completed"
-                            "running" -> "Active"
+                            "running" -> if (item.id in phone) "Active" else "Running on server"
                             "blocked" -> "Authentication required"
-                            "waiting" -> "Waiting"
-                            "unconfirmed" -> "Checking server status"
+                            "waiting" -> "Waiting for connection"
+                            "unconfirmed" -> "Acceptance unconfirmed"
                             else -> item.state.replaceFirstChar(Char::uppercaseChar)
                         }
                         Text("$verb · $state", style = MaterialTheme.typography.titleSmall)

@@ -10,7 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Records requests before dispatch. Reconnection only queries this receipt, never issues the operation again. */
-internal class ServerFileReceipts(context: Context, pairing: Pairing) {
+internal class ServerFileReceipts(private val context: Context, pairing: Pairing) {
     private val scope = listOf(pairing.address, pairing.fingerprint, pairing.ssh?.username,
         pairing.ssh?.port, pairing.ssh?.hostKeyFingerprint).joinToString("|")
     private val key = MessageDigest.getInstance("SHA-256").digest(scope.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -19,7 +19,7 @@ internal class ServerFileReceipts(context: Context, pairing: Pairing) {
     @Synchronized
     fun create(operation: String, path: String, destination: String?, conflict: String?): String {
         val entries = load()
-        if (entries.count { it.optString("status") == "unconfirmed" } >= 48) {
+        if (entries.count { it.optString("status") in setOf("unconfirmed", "queued", "running") } >= 48) {
             throw LiveFilesFailure("busy", "Resolve outstanding Files requests before submitting more.")
         }
         val id = UUID.randomUUID().toString()
@@ -39,9 +39,39 @@ internal class ServerFileReceipts(context: Context, pairing: Pairing) {
     fun interrupted(id: String) {
         val entries = load()
         val item = entries.firstOrNull { it.optString("jobId") == id } ?: return
-        item.put("status", "interrupted").put("updatedAt", System.currentTimeMillis())
+        val now = System.currentTimeMillis()
+        if (now - item.optLong("created", now) < 120_000) return
+        item.put("status", "interrupted").put("updatedAt", now)
             .put("message", "No receipt was found. Check both folders before creating a new request.")
         store(entries)
+    }
+
+    @Synchronized
+    fun observe(job: LiveFileJob) {
+        val entries = load()
+        val item = entries.firstOrNull { it.optString("jobId") == job.id } ?: return
+        if (item.optString("op") != job.operation || item.optString("path") != job.source) return
+        when (job.state) {
+            "queued", "running" -> {
+                val lastUpdate = job.updatedAt ?: System.currentTimeMillis()
+                if (item.optString("status") == job.state && item.optLong("bytes") == job.bytes &&
+                    item.optLong("updatedAt") == lastUpdate) return
+                item.put("status", job.state).put("bytes", job.bytes).put("total", job.total ?: JSONObject.NULL)
+                    .put("updatedAt", lastUpdate).put("message", JSONObject.NULL)
+                store(entries)
+            }
+            "succeeded", "skipped", "failed", "cancelled", "interrupted" -> {
+                store(entries.filterNot { it === item })
+                val title = when (job.state) {
+                    "succeeded" -> "Server file operation completed"
+                    "failed", "interrupted" -> "Server file operation needs attention"
+                    else -> null
+                }
+                if (job.operation != "size" && title != null) {
+                    PhoneTransferService.report(context, job.id, title, "Open Files → Transfers for details.", "result")
+                }
+            }
+        }
     }
 
     @Synchronized

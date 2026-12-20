@@ -116,6 +116,8 @@ internal interface FilesDataSource {
     suspend fun transferEndpoint(target: FileTarget, expected: LiveEntry? = null): TransferEndpoint = managementUnavailable()
     suspend fun enqueueDelete(target: FileTarget, expected: LiveEntry? = null): LivePasteResult = managementUnavailable()
     suspend fun enqueueSize(target: FileTarget): LivePasteResult = managementUnavailable()
+    suspend fun sizeJob(id: String): LiveFileJob = managementUnavailable()
+    suspend fun cancelSize(id: String): LiveFileJob = managementUnavailable()
     suspend fun enqueueRecursiveMode(target: FileTarget, mode: Int, fileMode: Int): LivePasteResult = managementUnavailable()
     suspend fun enqueueRecursiveGroup(target: FileTarget, gid: Long): LivePasteResult = managementUnavailable()
     fun recordTransfer(transfer: LiveFileJob) = Unit
@@ -138,6 +140,7 @@ internal interface FilesDataSource {
     suspend fun saveText(target: FileTarget, expected: LiveEntry, bytes: ByteArray,
         originalSha256: String? = null): Unit = managementUnavailable()
     suspend fun jobs(): List<LiveFileJob> = emptyList()
+    suspend fun refreshPendingJobs(): Boolean = false
     suspend fun copyTo(target: FileTarget, expected: LiveEntry, output: java.io.OutputStream,
         limit: Long, progress: (Long, Long) -> Unit) {
         throw LiveFilesFailure("unsupported", "This connection does not support file contents.")

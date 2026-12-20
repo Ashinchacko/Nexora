@@ -6,7 +6,8 @@ umask 077
 
 fail() { printf 'Nexora Files: %s\n' "$*" >&2; exit 1; }
 
-[[ $EUID == 0 && $# == 1 && $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ||
+[[ $EUID == 0 && ( $# == 1 || ( $# == 2 && $2 == --approved ) ) &&
+    $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ||
     fail 'Run as root with the paired local Linux username.'
 [[ -f /etc/arch-release ]] || fail 'This installer targets Arch Linux.'
 account=$1
@@ -22,9 +23,11 @@ source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 [[ -f $source_dir/nexora-files && ! -L $source_dir/nexora-files ]] || fail 'Missing helper source.'
 access_source=$source_dir/../storage/storage_access.py
 [[ -f $access_source && ! -L $access_source ]] || fail 'Use a complete Nexora checkout including deploy/storage/storage_access.py.'
-printf 'Install the unprivileged Nexora Files helper in /usr/local/bin? [y/N] '
-read -r answer || exit 1
-[[ $answer == [yY] || $answer == [yY][eE][sS] ]] || fail 'No changes were made.'
+if [[ ${2:-} != --approved ]]; then
+    printf 'Install the unprivileged Nexora Files helper in /usr/local/bin? [y/N] '
+    read -r answer || exit 1
+    [[ $answer == [yY] || $answer == [yY][eE][sS] ]] || fail 'No changes were made.'
+fi
 for directory in /usr/local /usr/local/bin; do
     if [[ ! -e $directory ]]; then
         install -d -o root -g root -m 0755 "$directory"

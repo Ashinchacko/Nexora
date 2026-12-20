@@ -192,6 +192,19 @@ internal fun FilesScreen(
         }
     }
 
+    LaunchedEffect(client, foreground, catalogIssue, showTransfers) {
+        if (!foreground || catalogIssue != null || showTransfers) return@LaunchedEffect
+        while (true) {
+            try {
+                if (client.refreshPendingJobs()) revision++
+            } catch (failure: LiveFilesFailure) {
+                disconnected(failure)
+                if (failure.code in setOf("host_key", "key_missing", "key_rejected", "sftp_unavailable")) return@LaunchedEffect
+            }
+            delay(LOCATION_POLL_MS)
+        }
+    }
+
     val location = locations.firstOrNull { it.id == target?.locationId }
     val canList = foreground && location != null && catalogIssue == null
     var page by remember(client, target, order, descending, hidden) {
@@ -241,6 +254,23 @@ internal fun FilesScreen(
     val currentBrowseIssue = browseIssue
     val currentPage = page
     val contentAllowed = client.supportsContent && canList && freshPage
+    var managedFolder by remember(client, target, revision, canList) { mutableStateOf<FileTarget?>(null) }
+    LaunchedEffect(client, target, location, canList, freshPage, revision) {
+        managedFolder = null
+        if (!canList || !freshPage || !client.supportsManagement || target?.path != "" ||
+            location == null || location.system || location.isHome || location.mountId == null ||
+            currentPage?.writable != false || currentPage.filesystemReadOnly != false) return@LaunchedEffect
+        val folder = target.copy(path = "Files")
+        try {
+            val access = client.diagnostics(folder)
+            if (access.canWrite && access.mountId == location.mountId && access.mountPath == location.mountPath) {
+                managedFolder = folder
+            }
+        } catch (failure: LiveFilesFailure) {
+            currentCoroutineContext().ensureActive()
+            disconnected(failure)
+        }
+    }
     LaunchedEffect(client, target, scanQuery, hidden, contentAllowed) {
         val term = scanQuery ?: return@LaunchedEffect
         if (target == null || !contentAllowed) return@LaunchedEffect
@@ -463,9 +493,18 @@ internal fun FilesScreen(
                                         onGrid = { grid = !grid }
                                     )
                                     if (!writable && freshPage && selection.isEmpty()) {
+                                        managedFolder?.let { folder ->
+                                            MotionTextButton(onClick = { open(folder) }, modifier = Modifier.padding(horizontal = 6.dp)) {
+                                                Text("Open writable Files folder")
+                                            }
+                                        }
                                         MotionTextButton(onClick = { info = FileInspection(target, permissions = true) },
                                             modifier = Modifier.padding(horizontal = 6.dp)) {
-                                            Text(if (currentPage.filesystemReadOnly == true) "Read-only filesystem" else "Permission required · Configure access")
+                                            Text(when {
+                                                currentPage.filesystemReadOnly == true -> "Read-only filesystem"
+                                                managedFolder != null -> "Mount root permissions"
+                                                else -> "Folder access"
+                                            })
                                         }
                                     }
                                     if (searchActive && selection.isEmpty()) {

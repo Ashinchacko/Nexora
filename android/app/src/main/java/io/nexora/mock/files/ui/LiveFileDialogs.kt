@@ -133,12 +133,17 @@ internal fun LiveInfoDialog(
     var accessIssue by remember(client, target, readable) { mutableStateOf<String?>(null) }
     var recorded by remember(target) { mutableStateOf(false) }
     var measure by remember(target) { mutableStateOf(false) }
+    var sizeJobId by remember(target) { mutableStateOf<String?>(null) }
+    var scanning by remember(target) { mutableStateOf(false) }
+    var cancelSizePending by remember(target) { mutableStateOf(false) }
+    var cancelSizeError by remember(target) { mutableStateOf<String?>(null) }
     var measured by remember(target, readable) { mutableStateOf<String?>(null) }
     var tab by rememberSaveable(target.locationId, target.path) { mutableIntStateOf(if (permissions) 1 else 0) }
     var mode by remember(target) { mutableStateOf("") }
     var backupMode by remember(target) { mutableStateOf("") }
     var applying by remember(target) { mutableStateOf(false) }
     var configure by remember(target) { mutableStateOf(false) }
+    var reviewAdminDelete by remember(target) { mutableStateOf(false) }
     var recursiveMode by remember(target) { mutableStateOf(false) }
     var recursiveGroup by remember(target) { mutableStateOf(false) }
     var queued by remember(target) { mutableStateOf<String?>(null) }
@@ -150,6 +155,11 @@ internal fun LiveInfoDialog(
             it.mountPath == absolute && it.filesystem in setOf("btrfs", "ext2", "ext3", "ext4", "f2fs", "xfs") &&
             !it.canWrite && it.readOnly == false && it.username != null && it.uid != null && it.gid != null && it.mountId != null
     }
+
+    val canReviewAdminDelete = readable && absolute != null && target.path.isNotEmpty() &&
+        details?.kind == RemoteEntryKind.File && info?.let {
+            !it.protected && !it.canDelete && it.readOnly == false && it.identity != null
+        } == true
 
     LaunchedEffect(client, target, readable) {
         if (!readable) return@LaunchedEffect
@@ -193,24 +203,34 @@ internal fun LiveInfoDialog(
                     null
                 }
                 if (jobId != null) {
+                    sizeJobId = jobId
                     measured = "Calculating on server · See Transfers"
                     while (true) {
                         kotlinx.coroutines.delay(1500)
-                        val job = client.jobs().firstOrNull { it.id == jobId } ?: break
-                        if (job.state in setOf("queued", "running")) continue
-                        measured = if (job.state == "succeeded" && job.total != null) formatBytes(job.total)
-                            else job.message ?: "Size unavailable"
+                        val job = client.sizeJob(jobId)
+                        if (job.state in setOf("queued", "running")) {
+                            if (job.bytes > 0) measured = "${formatBytes(job.bytes)} scanned"
+                            continue
+                        }
+                        measured = when {
+                            job.state == "succeeded" && job.total != null -> formatBytes(job.total)
+                            job.state == "cancelled" -> "Calculation cancelled"
+                            else -> job.message ?: "Size unavailable"
+                        }
                         break
                     }
                     return@LaunchedEffect
                 }
             }
+            scanning = true
             val result = client.scan(target, query = null, hidden = true)
             measured = if (result.partial) "At least ${formatBytes(result.bytes)} · Partial result" else formatBytes(result.bytes)
         } catch (failure: LiveFilesFailure) {
             measured = fileMessage(failure)
             reportFailure(failure)
         } finally {
+            scanning = false
+            sizeJobId = null
             measure = false
         }
     }
@@ -267,9 +287,31 @@ internal fun LiveInfoDialog(
                         }
                     }
                     if (entry.directory && client.supportsContent) {
-                        MotionTextButton(enabled = !measure, onClick = { measure = true }) {
-                            Text(if (measure) "Calculating…" else "Calculate size")
+                        MotionTextButton(enabled = !measure, onClick = { cancelSizeError = null; measure = true }) {
+                            Text(if (measure) "Calculating…" else "Calculate folder size")
                         }
+                        val jobId = sizeJobId
+                        if (jobId != null || scanning) {
+                            MotionTextButton(enabled = !cancelSizePending, onClick = {
+                                if (jobId == null) {
+                                    measure = false
+                                    measured = "Calculation cancelled"
+                                } else {
+                                    cancelSizePending = true
+                                    scope.launch {
+                                        try {
+                                            client.cancelSize(jobId)
+                                        } catch (failure: LiveFilesFailure) {
+                                            cancelSizeError = fileMessage(failure)
+                                            reportFailure(failure)
+                                        } finally {
+                                            cancelSizePending = false
+                                        }
+                                    }
+                                }
+                            }) { Text("Cancel calculation") }
+                        }
+                        cancelSizeError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     }
                 }
                 else -> {
@@ -333,6 +375,9 @@ internal fun LiveInfoDialog(
                         }
                         queued?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                     }
+                    if (canReviewAdminDelete) {
+                        MotionTextButton(onClick = { reviewAdminDelete = true }) { Text("Review administrator deletion") }
+                    }
                     if (storageSetup != null) {
                         MotionTextButton(onClick = { configure = true }) { Text("Configure access") }
                     } else if (access?.protected == true || access?.canChmod == false) {
@@ -346,6 +391,23 @@ internal fun LiveInfoDialog(
             }
             MotionTextButton(enabled = !applying, onClick = dismiss) { Text("Close") }
         }
+    }
+
+    if (reviewAdminDelete && canReviewAdminDelete && absolute != null) {
+        NexoraDialog(onDismissRequest = { reviewAdminDelete = false },
+            title = { Text("Review permanent deletion") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Property("Target", absolute, monospace = true)
+                    Text("This is one file. Permanent deletion cannot be undone. Verify the exact target and authenticate with sudo in Terminal. Check the result there, then return to Files.")
+                }
+            },
+            dismissButton = { MotionTextButton(onClick = { reviewAdminDelete = false }) { Text("Cancel") } },
+            confirmButton = { PrimaryButton(onClick = {
+                copyToClipboard(absolute)
+                dismiss()
+                openTerminal()
+            }) { Text("Copy path and open Terminal") } })
     }
 
     if (configure && absolute != null && storageSetup != null) {

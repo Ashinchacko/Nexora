@@ -392,7 +392,7 @@ def names(fd):
         os.close(directory)
 
 
-def snapshot(root, mid, path, deleting=False):
+def snapshot(root, mid, path, deleting=False, progress=None):
     """Preflight the whole tree, including nested mount and credential checks."""
     require(not any(under(target, path) for target in configured_mounts()),
             "protected", "The selected tree contains a configured mount point.")
@@ -405,6 +405,8 @@ def snapshot(root, mid, path, deleting=False):
         if deleting and not stat.S_ISLNK(before.st_mode):
             require(not locked(fd), "denied", "The tree contains an immutable or append-only item.")
         items[relative] = before
+        if progress is not None:
+            progress(before.st_size if stat.S_ISREG(before.st_mode) else 0)
         if directory:
             for name in names(fd):
                 sub = os.path.join(relative, name)
@@ -785,11 +787,10 @@ def mutate(req, progress=lambda count: None, enqueue=None):
             require(stat.S_ISDIR(info.st_mode), "invalid", "Select a folder.")
             if enqueue:
                 return enqueue(source, None)
-            items = snapshot(source.fd, source.mid, path)
+            items = snapshot(source.fd, source.mid, path, progress=progress if op == "size" else None)
             total = sum(item.st_size for item in items.values() if stat.S_ISREG(item.st_mode))
             source.check()
             if op == "size":
-                progress(total)
                 return dict(path=path, skipped=False, entries=len(items), total=total)
             require(total <= UPLOAD, "limit", "Folder exceeds the ZIP export limit.")
             return dict(path=path, skipped=False, entries=len(items), total=total,
@@ -873,7 +874,7 @@ def parse(data):
         "chmod": {"mode", "fileMode", "jobId", "recursive"},
         "chown": {"ownerUid", "ownerGid", "jobId", "recursive"}, "write": {"size", "sha256"},
         "zip": {"jobId"}, "size": {"jobId"}, "download_info": set(),
-        "job": {"jobId"}, "archive": {"jobId"}, "archive_release": {"jobId"},
+        "job": {"jobId"}, "cancel_size": {"jobId"}, "archive": {"jobId"}, "archive_release": {"jobId"},
         "upload_begin": {"transferId", "size", "sha256", "conflict"},
         "upload_chunk": {"transferId", "size", "offset", "sha256"},
         "upload_status": {"transferId"}, "upload_finish": {"transferId"}, "upload_cancel": {"transferId"},
@@ -882,7 +883,7 @@ def parse(data):
         "move": {"destination", "destinationMountId", "conflict", "jobId"},
     }
     require(op in fields)
-    no_path = ("mounts", "jobs", "inspect", "job", "archive", "archive_release",
+    no_path = ("mounts", "jobs", "inspect", "job", "cancel_size", "archive", "archive_release",
                "upload_status", "upload_chunk", "upload_finish", "upload_cancel")
     base = {"op"} if op in no_path else {"op", "mountId", "path", "identity"}
     require(req.keys() <= (fields[op] | base))
@@ -905,7 +906,7 @@ def request():
         return result
     if op == "jobs":
         return jobs()
-    if op in ("job", "archive", "archive_release"):
+    if op in ("job", "cancel_size", "archive", "archive_release"):
         return job_request(req)
     if op == "download_info":
         return download_info(req)
@@ -1043,7 +1044,9 @@ def history(create=False):
             if job["status"] == "running":
                 interrupted = process_token(job["pid"]) != job["token"]
             if interrupted:
-                job.update(status="failed", message="Worker interrupted. Check the affected items before retrying.")
+                job.update(status="interrupted" if job["status"] == "running" else "failed",
+                           updated=time.time(),
+                           message="Worker interrupted. Check the affected items before retrying.")
                 job.pop("task", None)
         yield records
         if json.dumps(records, ensure_ascii=False) != original:
@@ -1271,7 +1274,7 @@ def upload_request(req, stream_in):
 
 def public(job):
     return {key: job[key] for key in ("jobId", "op", "path", "destination", "status", "bytes", "message",
-                                      "total", "entries", "code", "released", "created") if key in job}
+                                      "total", "entries", "code", "released", "created", "updated") if key in job}
 
 
 def jobs():
@@ -1316,6 +1319,14 @@ def job_request(req):
         job = lookup(records, job_id)
         require(job is not None, "missing", "No Files job was recorded for this ID.")
         if req["op"] == "job":
+            return dict(job=public(job))
+        if req["op"] == "cancel_size":
+            require(job["op"] == "size", "invalid", "Only folder size jobs can be cancelled here.")
+            if job["status"] == "queued":
+                job.update(status="cancelled", updated=time.time())
+                job.pop("task", None)
+            elif job["status"] == "running":
+                job.update(cancelRequested=True, updated=time.time())
             return dict(job=public(job))
         require(job["op"] == "zip")
         with private_dir() as folder:
@@ -1397,7 +1408,8 @@ def submit(req):
             with history() as records:
                 job = lookup(records, job_id)
                 if job and job["status"] == "queued":
-                    job.update(status="failed", code="io", message="The systemd user manager could not start this transfer.")
+                    job.update(status="failed", code="io", updated=time.time(),
+                               message="The systemd user manager could not start this transfer.")
                     job.pop("task", None)
                 if job:
                     # A timeout can also happen after the worker has already claimed the job.
@@ -1413,8 +1425,10 @@ def worker(job_id):
     require(token)
     with history() as records:
         job = find(records, job_id)
+        if job and job["status"] == "cancelled":
+            return
         require(job and job["status"] == "queued")
-        job.update(status="running", pid=pid, token=token)
+        job.update(status="running", pid=pid, token=token, updated=time.time())
         task = job["task"]
     count, last = 0, time.monotonic()
     result = {}
@@ -1426,7 +1440,8 @@ def worker(job_id):
             with history() as records:
                 current = find(records, job_id)
                 require(not current.get("released"), "cancelled", "ZIP export cancelled.")
-                current["bytes"] = count
+                require(not current.get("cancelRequested"), "cancelled", "Folder size calculation cancelled.")
+                current.update(bytes=count, updated=time.time())
             last = time.monotonic()
 
     try:
@@ -1440,7 +1455,9 @@ def worker(job_id):
     with history() as records:
         job = find(records, job_id)
         if job and job["status"] == "running":
-            job.update(status=status, message=message, bytes=count)
+            if job.get("cancelRequested"):
+                status, message, result = "cancelled", "Folder size calculation cancelled.", {}
+            job.update(status=status, message=message, bytes=count, updated=time.time())
             job.update({key: result[key] for key in ("entries", "total", "archive", "code") if key in result})
             if job.get("released") and "archive" in job:
                 with private_dir() as folder:

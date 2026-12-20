@@ -458,6 +458,15 @@ internal class SftpFilesClient(
         submit(channel, "size", path, args = guarded(path, inspect(channel, path)))
     }
 
+    override suspend fun sizeJob(id: String): LiveFileJob = readSizeJob("job", id)
+
+    override suspend fun cancelSize(id: String): LiveFileJob = readSizeJob("cancel_size", id)
+
+    private suspend fun readSizeJob(operation: String, id: String): LiveFileJob = remote { channel ->
+        channel.files(operation, JSONObject().put("jobId", id)).optJSONObject("job")?.sshJob()
+            ?: throw LiveFilesFailure("invalid_response", "The server could not identify the folder size job.")
+    }
+
     override suspend fun enqueueRecursiveGroup(target: FileTarget, gid: Long): LivePasteResult = remote { channel ->
         val path = absolute(target)
         val details = inspect(channel, path)
@@ -508,21 +517,31 @@ internal class SftpFilesClient(
         if (result == null || result.id != id || result.operation != op || result.source != path) {
             throw LiveFilesFailure("unconfirmed", "The server did not confirm job acceptance. Open Transfers to check the receipt.")
         }
-        receipts.forget(id)
+        receipts.observe(result)
         if (result.state == "failed") throw LiveFilesFailure("job_failed", result.message ?: "The server could not start this job.")
         if (result.state == "skipped") return LivePasteResult(skipped = true)
         if (op != "size") invalidateListings()
         return LivePasteResult(id)
     }
 
+    override suspend fun refreshPendingJobs(): Boolean {
+        val watching = withContext(Dispatchers.IO) {
+            receipts?.pending().orEmpty().filter { it.state in setOf("queued", "running", "unconfirmed") }
+        }
+        if (watching.isEmpty()) return false
+        val ids = watching.mapTo(mutableSetOf(), LiveFileJob::id)
+        return jobs().any { it.id in ids && it.state in setOf("succeeded", "skipped", "failed", "cancelled", "interrupted") }
+    }
+
     override suspend fun jobs(): List<LiveFileJob> = remote { channel ->
         if (!supportsManagement) return@remote emptyList()
         val jobs = channel.files("jobs").sshJobs().associateByTo(linkedMapOf(), LiveFileJob::id)
-        receipts?.pending()?.take(48)?.forEach { pending ->
+        receipts?.pending()?.filter { it.state in setOf("queued", "running", "unconfirmed") }?.take(48)?.forEach { pending ->
             val recent = jobs[pending.id]
             if (recent != null) {
-                receipts.forget(pending.id)
-            } else if (pending.state == "unconfirmed") {
+                receipts.observe(recent)
+                if (recent.state !in setOf("queued", "running") && recent.operation != "size") invalidateListings()
+            } else {
                 val resolved = try {
                     channel.files("job", JSONObject().put("jobId", pending.id)).optJSONObject("job")?.sshJob()
                 } catch (failure: LiveFilesFailure) {
@@ -532,7 +551,8 @@ internal class SftpFilesClient(
                 }
                 if (resolved != null) {
                     jobs[resolved.id] = resolved
-                    receipts.forget(resolved.id)
+                    receipts.observe(resolved)
+                    if (resolved.state !in setOf("queued", "running") && resolved.operation != "size") invalidateListings()
                 }
             }
         }

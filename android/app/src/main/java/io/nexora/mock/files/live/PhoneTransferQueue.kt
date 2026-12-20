@@ -175,6 +175,18 @@ internal class PhoneTransferQueue(
     private fun replace(old: PhoneTransfer, next: PhoneTransfer): PhoneTransfer {
         val value = next.copy(updated = System.currentTimeMillis())
         persist(records.value.map { if (it === old) value else it })
+        val title = when {
+            old.state == value.state -> null
+            value.state == "succeeded" -> if (value.upload) "Upload completed" else "Download completed"
+            value.state == "waiting" && value.failures == 1 && value.error?.startsWith("Connection interrupted") == true ->
+                "Transfer waiting for connection"
+            value.state in setOf("failed", "blocked") -> "Transfer needs attention"
+            else -> null
+        }
+        if (title != null) {
+            PhoneTransferService.report(application, value.id, title, "Open Files → Transfers for details.",
+                if (value.state == "waiting") "waiting" else "result")
+        }
         return records.value.first { it.id == value.id }
     }
 
