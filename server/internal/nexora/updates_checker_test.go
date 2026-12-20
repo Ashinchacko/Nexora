@@ -149,6 +149,25 @@ func TestCheckerPrivatePacmanConfig(t *testing.T) {
 	if err := syncArchDatabases(t.Context(), dir, run); err != nil {
 		t.Fatal(err)
 	}
+	for _, tc := range []struct {
+		link  string
+		valid bool
+	}{
+		{"/var/lib/pacman//local", true},
+		{"/var/lib/pacman-other/local", false},
+		{"/var/lib/link/../pacman/local", false},
+	} {
+		link := filepath.Join(dir, "local")
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(tc.link, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncArchDatabases(t.Context(), dir, run); (err == nil) != tc.valid {
+			t.Fatal(tc.link, err)
+		}
+	}
 	if err := syncArchDatabases(t.Context(), "/var/lib/pacman", run); err == nil {
 		t.Fatal("accepted host database")
 	}

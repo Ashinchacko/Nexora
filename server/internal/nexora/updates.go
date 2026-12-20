@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -239,6 +240,7 @@ func (m *archUpdateMonitor) packages(ctx context.Context) ([]archPackageUpdate, 
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	if err := syncArchDatabases(ctx, dir, m.run); err != nil {
+		log.Printf("Arch update check: %v", err)
 		return nil, "repository_unavailable", "repository_check_failed"
 	}
 	output, diagnostic, code := m.run(ctx, []string{"CHECKUPDATES_DB=" + dir}, "/usr/bin/checkupdates", "--nosync", "--nocolor")
@@ -288,7 +290,9 @@ func syncArchDatabases(ctx context.Context, dir string, run archCommand) error {
 	link := filepath.Join(dir, "local")
 	target := filepath.Join(localDB, "local")
 	if err := os.Symlink(target, link); err != nil {
-		if existing, err := os.Readlink(link); err != nil || existing != target {
+		// checkupdates appends /local to a DBPath that often ends in /.
+		// Accept redundant separators but never reinterpret traversal.
+		if existing, err := os.Readlink(link); err != nil || strings.Contains(existing, "/../") || filepath.Clean(existing) != target {
 			return errors.New("unexpected local package database link")
 		}
 	}
