@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | Manual backup and simplified UI (2026-12-20 15:13:21 UTC) | deploy/backup/ and tests/backup/ (descendants), server/internal/nexora/backup*.go, install.sh (Backup-only hunks), Android app/src/{main,test}/java/io/nexora/mock/backup/ (descendants), Android NexoraApp.kt and AuthenticatedApp.kt (Backup-only hunks), ssh/SshTransport.kt, terminal/SshTerminalModel.kt and updates/SystemUpdateTerminal.kt (Backup-only hunks), docs/{system-backup,backup-infrastructure}.md, NEXORA_CONTEXT.md (Backup section), NEXORA_COLLABORATION.md | codex/manual-backup | In progress | 2026-12-20 15:13:21 UTC |
 | Codex/ship-files-admin (storage, helper, UI, integration) | Scoped Files administration (2026-12-20 15:04 UTC) | deploy/files-sftp/ and tests/files-sftp/ descendants, tests/test_storage_stage.py (access fixtures only), deploy/storage-provision/ and tests/storage-provision/ descendants (access integration only), deploy/storage/storage_access.py, deploy/storage/pool.py and stage.py (access only), install.sh (access only), android/app/src/{main,test}/java/io/nexora/mock/files/ descendants, android/app/src/main/java/io/nexora/mock/ssh/SftpConnection.kt, docs/file-management.md, NEXORA_CONTEXT.md (Files only) | codex/files-admin and codex/files-provision-access (provisioning-only companion) | In progress | 2026-12-20 15:04 UTC |
 
 ## Handle conflicts
