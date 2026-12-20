@@ -95,7 +95,9 @@ internal class PairedApi(context: Context) : PairedTransport {
             connection.instanceFollowRedirects = false
             connection.useCaches = false
             connection.connectTimeout = 3_000
-            connection.readTimeout = if (path.startsWith("power/")) 5_000 else 3_000
+            val filesRequest = path.startsWith("files/")
+            val powerRequest = path.startsWith("power/")
+            connection.readTimeout = if (powerRequest || filesRequest) 5_000 else 3_000
             connection.setRequestProperty("Accept", if (path == "tls/ca") "application/x-pem-file" else "application/json")
             if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
             if (payload != null || path == "auth/logout") connection.requestMethod = "POST"
@@ -113,7 +115,7 @@ internal class PairedApi(context: Context) : PairedTransport {
             }
             val status = connection.responseCode
             if (status != 200 && !(status == 202 && (path == "power/reboot" || path == "power/shutdown"))) {
-                val code = if (path.startsWith("power/")) runCatching {
+                val code = if (powerRequest || filesRequest) runCatching {
                     connection.errorStream?.use { input ->
                         val buffer = ByteArray(1025)
                         var bytes = 0
@@ -137,7 +139,7 @@ internal class PairedApi(context: Context) : PairedTransport {
             val body = connection.inputStream.use { input ->
                 val output = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(1024)
-                val maxBytes = if (path.startsWith("metrics/") || path.startsWith("storage/")) 512 * 1024 else 8192
+                val maxBytes = if (path.startsWith("metrics/") || path.startsWith("storage/") || filesRequest) 512 * 1024 else 8192
                 val started = System.nanoTime()
                 while (true) {
                     val length = input.read(buffer)

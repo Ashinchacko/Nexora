@@ -25,6 +25,7 @@ const Version = "0.1.0"
 
 type api struct {
 	cpu      *cpu.Sampler
+	files    http.Handler
 	store    *Store
 	ca       []byte
 	name     string
@@ -36,8 +37,11 @@ type api struct {
 	hashing  chan struct{}
 }
 
-func Handler(store *Store, ca []byte, name string, sampler *cpu.Sampler) http.Handler {
+func Handler(store *Store, ca []byte, name string, sampler *cpu.Sampler, fileService ...http.Handler) http.Handler {
 	a := &api{cpu: sampler, store: store, ca: ca, name: name, now: time.Now, hashing: make(chan struct{}, 2)}
+	if len(fileService) != 0 {
+		a.files = fileService[0]
+	}
 	return a.routes()
 }
 
@@ -52,6 +56,16 @@ func (a *api) routes() http.Handler {
 	})
 	mux.HandleFunc("POST /api/v1/auth/login", a.login)
 	a.powerRoutes(mux)
+	serveFiles := a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+		if a.files == nil {
+			apiError(w, http.StatusServiceUnavailable, "location_unavailable")
+			return
+		}
+		a.files.ServeHTTP(w, r)
+	})
+	for _, route := range []string{"GET /api/v1/files/locations", "GET /api/v1/files/list", "GET /api/v1/files/info", "POST /api/v1/files/mkdir", "POST /api/v1/files/rename"} {
+		mux.HandleFunc(route, serveFiles)
+	}
 	mux.HandleFunc("GET /api/v1/metrics/cpu", a.authenticated(func(w http.ResponseWriter, _ *http.Request, _ administrator, _ []byte) {
 		snapshot := a.cpu.Current()
 		if snapshot.TimestampMS == 0 || time.Since(time.UnixMilli(snapshot.TimestampMS)) > 10*time.Second {

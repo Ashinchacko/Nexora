@@ -12,10 +12,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"nexora/server/internal/cpu"
+	"nexora/server/internal/files"
 	"nexora/server/internal/nexora"
 )
 
@@ -30,6 +32,7 @@ func run() error {
 	configPath := flag.String("config", "/etc/nexora/config.json", "server configuration path")
 	dbPath := flag.String("db", "/var/lib/nexora-data/nexora.db", "administrator and session database")
 	tlsDir := flag.String("tls-dir", os.Getenv("CREDENTIALS_DIRECTORY"), "directory with HTTPS credentials")
+	fileRootsPath := flag.String("file-roots", "", "authorized Files roots JSON (defaults to an optional files.json credential)")
 	flag.Parse()
 	switch *mode {
 	case "check", "serve":
@@ -39,6 +42,24 @@ func run() error {
 		}
 		if err = config.CheckInterface(); err != nil {
 			return err
+		}
+		var roots []files.RootConfig
+		if *fileRootsPath != "" || *tlsDir != "" {
+			policy := *fileRootsPath
+			if policy == "" {
+				policy = filepath.Join(*tlsDir, "files.json")
+			}
+			roots, err = nexora.ReadFileRoots(policy, *fileRootsPath == "")
+			if err != nil {
+				return err
+			}
+		}
+		sampler := cpu.NewSampler(cpu.NewReader("/"), config.Interface)
+		fileService, err := files.New(roots, func() []cpu.StorageDevice {
+			return sampler.CurrentStorage().Devices
+		})
+		if err != nil {
+			return fmt.Errorf("configure file roots: %w", err)
 		}
 		pair, ca, err := nexora.LoadTLS(*tlsDir, config.Address)
 		if err != nil || *mode == "check" {
@@ -53,8 +74,7 @@ func run() error {
 			return errors.New("provision the initial administrator before starting the server")
 		}
 		address := net.JoinHostPort(config.Address, "8443")
-		sampler := cpu.NewSampler(cpu.NewReader("/"), config.Interface)
-		server := nexora.HTTPServer(address, pair, nexora.Handler(store, ca, config.Name, sampler))
+		server := nexora.HTTPServer(address, pair, nexora.Handler(store, ca, config.Name, sampler, fileService))
 		listener, err := net.Listen("tcp4", address)
 		if err != nil {
 			return err

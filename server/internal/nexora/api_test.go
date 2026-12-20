@@ -25,6 +25,28 @@ import (
 	"nexora/server/internal/cpu"
 )
 
+func TestFileRootPolicyDistinguishesDefaultsFromDisabled(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "files.json")
+	if roots, err := ReadFileRoots(path, true); err != nil || roots != nil {
+		t.Fatalf("missing optional policy: %v, %v", roots, err)
+	}
+	if _, err := ReadFileRoots(path, false); err == nil {
+		t.Fatal("missing explicit policy accepted")
+	}
+	if err := os.WriteFile(path, []byte(`[]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if roots, err := ReadFileRoots(path, false); err != nil || roots == nil || len(roots) != 0 {
+		t.Fatalf("empty policy did not disable default roots: %v, %v", roots, err)
+	}
+	if err := os.WriteFile(path, []byte(`null`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFileRoots(path, true); err == nil {
+		t.Fatal("invalid policy enabled defaults")
+	}
+}
+
 func TestAdministratorSessionLifecycle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nexora.db")
 	store, err := OpenStore(path)
@@ -45,7 +67,11 @@ func TestAdministratorSessionLifecycle(t *testing.T) {
 	}
 
 	now := time.Now()
-	a := &api{cpu: cpu.NewSampler(cpu.NewReader(t.TempDir())), store: store, name: "Test Server", now: func() time.Time { return now }, hashing: make(chan struct{}, 2)}
+	fileCalls := 0
+	a := &api{cpu: cpu.NewSampler(cpu.NewReader(t.TempDir())), store: store, name: "Test Server", now: func() time.Time { return now }, hashing: make(chan struct{}, 2), files: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fileCalls++
+		reply(w, http.StatusOK, map[string]string{"path": r.URL.Path})
+	})}
 	handler := a.routes()
 	request := func(method, path, body, token string, want int) *httptest.ResponseRecorder {
 		t.Helper()
@@ -86,7 +112,23 @@ func TestAdministratorSessionLifecycle(t *testing.T) {
 	const devices = "/api/v1/storage/devices"
 	request("GET", devices, "", "", 401)
 	request("GET", devices+"/history?range=1h&id=foo", "", "", 401)
+	fileRoutes := []struct{ method, path string }{
+		{"GET", "locations"}, {"GET", "list"}, {"GET", "info"}, {"POST", "mkdir"}, {"POST", "rename"},
+	}
+	for _, route := range fileRoutes {
+		request(route.method, "/api/v1/files/"+route.path, "", "", 401)
+	}
+	if fileCalls != 0 {
+		t.Fatalf("unauthenticated requests reached Files %d times", fileCalls)
+	}
 	first := login()
+	for _, route := range fileRoutes {
+		request(route.method, "/api/v1/files/"+route.path, "", first, 200)
+	}
+	request("DELETE", "/api/v1/files/info", "", first, 405)
+	if fileCalls != len(fileRoutes) {
+		t.Fatalf("authenticated Files requests reached service %d times, expected %d", fileCalls, len(fileRoutes))
+	}
 	request("GET", devices, "", first, 503)
 	request("POST", devices, "", first, 405)
 	for _, query := range []string{"", "?id=/dev/sda&range=1m", "?id=../&range=5m", "?id=00000000000000000000000000000000&range=1h", "?range=1m&id=x&id=y"} {
@@ -114,6 +156,7 @@ func TestAdministratorSessionLifecycle(t *testing.T) {
 	request("GET", "/api/v1/metrics/memory", "", first, 401)
 	request("GET", network, "", first, 401)
 	request("GET", devices, "", first, 401)
+	request("POST", "/api/v1/files/rename", "", first, 401)
 	second := login()
 	if first == second {
 		t.Fatal("session tokens are repeated")

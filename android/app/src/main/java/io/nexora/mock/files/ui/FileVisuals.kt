@@ -52,7 +52,12 @@ internal enum class Mark(val path: String) {
         drawPath(path, color, style = Stroke(if (mark == Mark.More) 3f else 1.7f, cap = StrokeCap.Round, join = StrokeJoin.Round))
     } }
 }
-@Composable internal fun Tool(mark: Mark, label: String, onClick: () -> Unit, filled: Boolean = false) = MotionIconButton(onClick = onClick, modifier = Modifier.semantics { contentDescription = label }) { Glyph(mark, filled = filled) }
+@Composable
+internal fun Tool(
+    mark: Mark, label: String, onClick: () -> Unit, filled: Boolean = false, enabled: Boolean = true
+) = MotionIconButton(
+    onClick = onClick, modifier = Modifier.semantics { contentDescription = label }, enabled = enabled
+) { Glyph(mark, filled = filled) }
 internal val FileKind.mark: Mark get() = when (this) {
     FileKind.Folder -> Mark.Folder; FileKind.Text -> Mark.File; FileKind.Config -> Mark.Config; FileKind.Script -> Mark.Script; FileKind.Log -> Mark.Log; FileKind.Image -> Mark.Image; FileKind.Archive -> Mark.Archive; FileKind.Media -> Mark.Media; FileKind.Binary -> Mark.Binary
 }
