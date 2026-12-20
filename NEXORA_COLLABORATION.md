@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | Native SFTP browse and basic management (2026-12-20 07:01:53 UTC) | android/ including descendants, install.sh, deploy/ssh/ and tests/ssh/ including descendants, README.md, docs/{ssh-setup,file-management}.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/native-sftp | In progress | 2026-12-20 07:01:53 UTC |
 
 ## Handle conflicts
 
