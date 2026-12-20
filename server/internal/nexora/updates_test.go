@@ -31,8 +31,14 @@ func TestArchUpdateChecksSeparateEmptyAndFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			m := archUpdateMonitor{stateDir: dir, run: func(_ context.Context, env []string, path string, args ...string) ([]byte, []byte, int) {
+				if path == "/usr/bin/pacman-conf" {
+					return []byte("[options]\n"), nil, 0
+				}
+				if path == "/usr/bin/fakeroot" {
+					return nil, nil, 0
+				}
 				validDB := filepath.Join(dir, "checkupdates")
-				if path != "/usr/bin/checkupdates" || !slices.Equal(args, []string{"--nocolor"}) ||
+				if path != "/usr/bin/checkupdates" || !slices.Equal(args, []string{"--nosync", "--nocolor"}) ||
 					!slices.Equal(env, []string{"CHECKUPDATES_DB=" + validDB}) {
 					t.Errorf("unexpected command: %v %s %v", env, path, args)
 				}
@@ -59,6 +65,12 @@ func TestArchUpdateChecksCacheDeduplicationAndStaleFailures(t *testing.T) {
 		now:      func() time.Time { return time.Unix(clock.Load(), 0) },
 		news:     func(context.Context, time.Time) archUpdateNews { return unavailableArchNews() },
 		run: func(ctx context.Context, _ []string, path string, _ ...string) ([]byte, []byte, int) {
+			if path == "/usr/bin/pacman-conf" {
+				return []byte("[options]\n"), nil, 0
+			}
+			if path == "/usr/bin/fakeroot" {
+				return nil, nil, 0
+			}
 			if path != "/usr/bin/checkupdates" {
 				return nil, nil, -2
 			}

@@ -238,7 +238,10 @@ func (m *archUpdateMonitor) packages(ctx context.Context) ([]archPackageUpdate, 
 	defer cleanup()
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	output, diagnostic, code := m.run(ctx, []string{"CHECKUPDATES_DB=" + dir}, "/usr/bin/checkupdates", "--nocolor")
+	if err := syncArchDatabases(ctx, dir, m.run); err != nil {
+		return nil, "repository_unavailable", "repository_check_failed"
+	}
+	output, diagnostic, code := m.run(ctx, []string{"CHECKUPDATES_DB=" + dir}, "/usr/bin/checkupdates", "--nosync", "--nocolor")
 	if code == -2 {
 		return nil, "failed", "checkupdates_unavailable"
 	}
@@ -257,6 +260,54 @@ func (m *archUpdateMonitor) packages(ctx context.Context) ([]archPackageUpdate, 
 		return packages, "current", ""
 	}
 	return packages, "available", ""
+}
+
+// The system DownloadUser (normally alpm) may not be mapped inside
+// the checker sandbox. Sync only the isolated DB as the unprivileged
+// checker, retaining the host's resolved repository and signature policy.
+func syncArchDatabases(ctx context.Context, dir string, run archCommand) error {
+	raw, _, code := run(ctx, nil, "/usr/bin/pacman-conf")
+	if code != 0 || !bytes.HasPrefix(raw, []byte("[options]")) {
+		return errors.New("cannot resolve pacman configuration")
+	}
+	var config strings.Builder
+	localDB := "/var/lib/pacman"
+	for line := range strings.Lines(string(raw)) {
+		key, value, _ := strings.Cut(line, "=")
+		switch strings.TrimSpace(key) {
+		case "DownloadUser":
+			continue
+		case "DBPath":
+			localDB = strings.TrimSpace(value)
+		}
+		config.WriteString(line)
+	}
+	if !filepath.IsAbs(localDB) || filepath.Clean(dir) == filepath.Clean(localDB) {
+		return errors.New("invalid package database path")
+	}
+	link := filepath.Join(dir, "local")
+	target := filepath.Join(localDB, "local")
+	if err := os.Symlink(target, link); err != nil {
+		if existing, err := os.Readlink(link); err != nil || existing != target {
+			return errors.New("unexpected local package database link")
+		}
+	}
+	file, err := os.CreateTemp(dir, "pacman-*.conf")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.WriteString(config.String())
+	if err := file.Close(); err != nil || writeErr != nil {
+		return errors.New("cannot write temporary package configuration")
+	}
+	_, _, code = run(ctx, nil, "/usr/bin/fakeroot", "--", "/usr/bin/pacman",
+		"-Sy", "--config", file.Name(), "--disable-sandbox-filesystem",
+		"--dbpath", dir, "--logfile", "/dev/null")
+	if code != 0 {
+		return errors.New("isolated package sync failed")
+	}
+	return nil
 }
 
 func (m *archUpdateMonitor) packageCache() (string, func(), error) {
