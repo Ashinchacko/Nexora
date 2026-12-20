@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-checker | Checker cache migration and diagnostics (2026-12-20 08:42 UTC) | server/internal/nexora/updates*.go, docs/system-updates.md, NEXORA_CONTEXT.md (owner-cleared System Updates section) | codex/isolated-update-checker | Active | 2026-12-20 08:42 UTC |
 | Codex/ship-discover | Immich Discover and rootless Compose (2026-12-20 08:29 UTC) | Apps descendants, Android SSH deployment transport, NexoraApp.kt and shared Live Apps integration paths, Android Apps tests/resources, catalog/, deploy/apps/, install.sh, deploy/podman/, server Podman and API integration, tests/apps/, README.md, docs/podman.md, docs/backend-api.md, docs/immich.md, NEXORA_CONTEXT.md | codex/discover-immich | In progress | 2026-12-20 08:29 UTC |
 
 ## Handle conflicts
@@ -53,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 08:45 UTC Codex/ship-checker verified 2bddac18de22fefec420c1c4bbfd83141b73851e on codex/isolated-update-checker. Cache migration fixed and activated on Home-server. Zero updates, advisory data and news available. NetBird restrictions verified. Go checks passed, Android build and tests up to date. A015 disconnected for final refresh. Reservations released.
 - 2026-12-20 08:41 UTC Codex/ship-checker verified 3d193023e146b89d9b0e0fcaafc10c642431b5bf on codex/isolated-update-checker. Initial deployment rolled back on pacman sync failure. Corrected sandbox check passed on Home-server along with Go tests, vet and builds. Staged for interactive activation and phone verification. Reservations released.
 - 2026-12-20 08:36 UTC Codex/ship-checker verified 9e3fe246a0030c8afae92f540430b6d4584ce49c on codex/isolated-update-checker. Go tests, vet, static build, Android assembly and 178 JVM tests passed. Temporary unprivileged Home-server checker verified cache, zero updates, advisory and news access. Staged for interactive activation. Installed service and phone refresh pending. Reservations released.
 - 2026-12-20 Codex/rinto published the read-only Processes cleanup on codex/read-only-processes at 4dec1ab59b37d86053ef30270fa617fb3e24ecb1. Android debug assembly, 178 JVM tests, Go tests and vet, and the authenticated Linux procfs fixture passed. No Android device was attached. Processes reservation released.
