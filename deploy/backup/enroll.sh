@@ -73,6 +73,8 @@ fi
 getent -s files group nexora-backup >/dev/null || groupadd --system nexora-backup
 install -d -o root -g root -m 0755 /usr/local/libexec/nexora-backup
 install -o root -g root -m 0755 -T "$source_dir/nexora-system-backup" /usr/local/libexec/nexora-system-backup
+install -o root -g root -m 0644 -T "$source_dir/background.py" /usr/local/libexec/nexora-backup/background.py
+install -o root -g root -m 0644 -T "$source_dir/nexora-backup-background@.service" /etc/systemd/system/nexora-backup-background@.service
 install -o root -g root -m 0644 -T "$source_dir/nexora-backup-operations.conf" /etc/tmpfiles.d/nexora-backup-operations.conf
 install -o root -g root -m 0755 -T "$source_dir/install.sh" /usr/local/libexec/nexora-backup/install.sh
 for asset in nexora-backup-status.service nexora-backup-status.timer; do
@@ -80,6 +82,7 @@ for asset in nexora-backup-status.service nexora-backup-status.timer; do
 done
 install -o root -g root -m 0755 -T "$source_dir/collector.py" /usr/local/libexec/nexora-backup/collector.py
 systemd-tmpfiles --create /etc/tmpfiles.d/nexora-backup-operations.conf
+systemctl daemon-reload
 if ! id -nG "$account" | tr ' ' '\n' | grep -Fxq nexora-backup; then gpasswd -a "$account" nexora-backup; fi
 loginctl enable-linger "$account"
 if $repair; then

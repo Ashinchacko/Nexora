@@ -13,6 +13,7 @@ POLICY = Path("/etc/nexora-apps.json")
 ENTRY = Path("/usr/local/bin/nexora-apps")
 ID = "immich-database"
 TIMER = "nexora-immich-backup.timer"
+SERVICE = "nexora-immich-backup.service"
 
 
 def trusted(path, executable=False):
@@ -96,15 +97,19 @@ def run_database(job, progress):
     found = state()
     if found is None or found[2]["config"].get("backupEnabled") is not True:
         raise ValueError("The configured Immich database backup is unavailable.")
-    user, _, _ = found
+    user, _, previous = found
     progress("backing_up")
     started = int(time.time())
-    result = run_as(user, str(ENTRY), "backup", timeout=65 * 60)
+    # The installed user manager owns Podman and its network and subordinate-ID
+    # setup. Running Podman as a child of this restricted system unit would
+    # inherit its sandbox and can fail even for a healthy rootless deployment.
+    result = run_as(user, "/usr/bin/systemctl", "--user", "start", SERVICE, timeout=66 * 60)
     if result.returncode:
         raise ValueError("The rootless Immich database backup failed.")
     progress("verifying")
     after = state()
     observed = after[2].get("backupAt") if after is not None else None
-    if type(observed) is not int or not started <= observed <= time.time() + 60:
+    if (type(observed) is not int or not started <= observed <= time.time() + 60 or
+            observed == previous.get("backupAt")):
         raise ValueError("Immich did not report a completed database backup.")
     return {"artifact": f"immich-{observed}", "bytes": None, "verified": True}

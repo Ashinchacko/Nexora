@@ -38,6 +38,11 @@ internal data class BackupUi(
     val canRepair: Boolean = false,
     val canManageRegisteredSettings: Boolean = false,
     val timelineHourly: Boolean = false,
+    val canCreateSnapshot: Boolean = false,
+    val backgroundJob: BackgroundBackupJob? = null,
+    val backgroundStatus: String? = null,
+    val backgroundNotice: String? = null,
+    val awaitingPassword: Boolean = false,
 )
 
 internal data class BackupSnapshot(
@@ -93,6 +98,7 @@ internal fun SystemBackupScreen(
     modifier: Modifier = Modifier,
     onRepair: () -> Unit = {},
     backupAccount: String? = null,
+    onBackupPassword: (CharArray?) -> Unit = { it?.fill('\u0000') },
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var filter by rememberSaveable { mutableStateOf(SnapshotFilter.All) }
@@ -105,16 +111,26 @@ internal fun SystemBackupScreen(
     var retentionId by remember { mutableStateOf<Long?>(null) }
     var confirmDelete by remember { mutableStateOf<List<Long>>(emptyList()) }
     var selection by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var revealedOperation by rememberSaveable { mutableStateOf<String?>(null) }
     val available = state.error == null && !state.busy
     val managing = available && state.canManage
     val snapshots = remember(state.snapshots) { state.snapshots.filter { it.id > 0 }.sortedByDescending { it.id } }
     val displayed = remember(snapshots, filter) { snapshots.filter(filter::matches) }
+    val verifiedCreation = state.backgroundJob?.takeIf { it.success && it.snapshotId != null }
+    LaunchedEffect(verifiedCreation?.id) {
+        if (verifiedCreation != null && verifiedCreation.id != revealedOperation) {
+            revealedOperation = verifiedCreation.id
+            if (snapshots.none { it.id == verifiedCreation.snapshotId && filter.matches(it) }) {
+                filter = SnapshotFilter.All
+            }
+        }
+    }
     val selected = snapshots.filter { it.id in selection && it.canDelete }
     val settingsEditable = available && state.canEditSettings
     val jobs = state.registeredBackups.orEmpty().filter { it.system == (tab == 0) }
     val manualJobs = jobs.filter { tab != 0 || !it.local }
     val jobsIdle = manualJobs.none { it.latest?.status in setOf("queued", "running") }
-    val canCreate = managing && tab == 0 || available && state.canRunBackups && jobsIdle && manualJobs.isNotEmpty()
+    val canCreate = state.canCreateSnapshot && tab == 0 || available && state.canRunBackups && jobsIdle && manualJobs.isNotEmpty()
     BackHandler(enabled = page != BackupPage.Overview || selection.isNotEmpty()) {
         if (page != BackupPage.Overview) page = BackupPage.Overview else selection = emptySet()
     }
@@ -137,6 +153,9 @@ internal fun SystemBackupScreen(
                 item {
                     PrimaryButton(onClick = { create = true }, enabled = canCreate,
                         modifier = Modifier.fillMaxWidth()) { Text("Create backup now") }
+                }
+                if (state.backgroundStatus != null || state.backgroundNotice != null) {
+                    item { BackgroundBackupProgress(state) }
                 }
                 if (state.busy || state.canAttach || jobs.any { it.latest?.status in setOf("queued", "running") }) item {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -212,9 +231,10 @@ internal fun SystemBackupScreen(
         }
     }
 
-    if (create && canCreate) ManualBackupSheet(system = tab == 0, canSnapshot = managing,
+    if (create && canCreate) ManualBackupSheet(system = tab == 0, canSnapshot = state.canCreateSnapshot,
         jobs = manualJobs.takeIf { state.canRunBackups && jobsIdle }.orEmpty(), onDismiss = { create = false },
         onOperation = { operation -> create = false; onOperation(operation) })
+    if (state.awaitingPassword) BackupAdministratorDialog(backupAccount, onBackupPassword)
     if (configure && state.canConfigure && available) NexoraDialog(
         onDismissRequest = { configure = false },
         title = { Text("Configure system snapshots?") },

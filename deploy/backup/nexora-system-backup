@@ -440,6 +440,11 @@ def update_with_restore_point():
 def main(args):
     os.umask(0o077)
     try:
+        if args and args[0] in {"background-status", "background-submit", "background-work"}:
+            # This directory and entry point are installed by the root-owned enrollment script.
+            sys.path.insert(0, "/usr/local/libexec/nexora-backup")
+            import background
+            return background.main(args, sys.modules[__name__])
         terminal_type = os.environ.get("TERM", "xterm-256color")
         os.environ.clear()
         os.environ.update(PATH="/usr/bin", LC_ALL="C.UTF-8",

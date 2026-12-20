@@ -51,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- Codex/rinto implemented durable background backup creation on `codex/background-backup`. The privileged worker and the dedicated pinned SSH authorization transport were developed in separate scopes. See the [handoff](NEXORA_CONTEXT.md#persistent-background-backup-creation).
 - Codex/rinto implemented the simplified Backup interface, manual source selection, registered settings, and standalone SSH helper repair on `codex/manual-backup`. Android UI, report collection, and repair were developed in independently reserved scopes. See the [handoff](NEXORA_CONTEXT.md#manual-backup-and-simplified-interface).
 - Codex/rinto integrated registered server backup jobs on `codex/backup-infrastructure`. Folder backup, Btrfs replication, and installer policy were developed in separate scopes. The [handoff](NEXORA_CONTEXT.md#independent-backup-infrastructure) records verification and remaining integration.
 - Codex/rinto integrated System Backup on `codex/system-backup`. Installer setup, status collection, and Android presentation used independent reserved scopes. See the [handoff](NEXORA_CONTEXT.md#system-backup-with-btrfs-and-snapper) for verification and remaining coverage.

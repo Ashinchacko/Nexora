@@ -31,6 +31,7 @@ internal data class RegisteredRun(
     val id: String, val action: String, val status: String, val stage: String?, val artifact: String?, val started: Long?,
     val finished: Long?, val bytes: Long?, val error: String?, val verified: Boolean, val retentionWarning: Boolean,
     val manual: Boolean,
+    val operationId: String? = null,
 ) {
     val label get() = when (status) {
         "queued" -> "Queued"
@@ -74,7 +75,8 @@ internal fun decodeRegisteredBackups(data: JSONObject): List<RegisteredBackup> {
                 RegisteredRun(run.getString("id"), run.getString("action"), run.getString("status"),
                     run.string("stage"), run.string("artifact"), run.number("started_at_ms"),
                     run.number("finished_at_ms"), run.number("bytes"), run.string("error_code"),
-                    run.optBoolean("verified"), run.optBoolean("retention_warning"), run.optBoolean("manual"))
+                    run.optBoolean("verified"), run.optBoolean("retention_warning"), run.optBoolean("manual"),
+                    run.string("operation_id")?.takeIf(backgroundBackupId::matches))
             }, application = job.string("application"), retention = buildMap {
                 val settings = job.optJSONObject("retention")
                 for (key in listOf("hourly", "daily", "weekly", "monthly", "yearly")) {

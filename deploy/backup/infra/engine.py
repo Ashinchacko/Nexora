@@ -24,6 +24,7 @@ JOB_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 ARTIFACT = re.compile(r"[A-Za-z0-9_.:-]{1,96}")
 ENV = {"PATH": "/usr/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
 KINDS = {"folder", "btrfs", "snapshot"}
+BACKGROUND_JOB_PROTOCOL = 1
 STAGES = {"checking_destination", "backing_up", "snapshotting", "sending", "receiving", "verifying", "retention"}
 ERRORS = {
     "destination_absent", "destination_unavailable", "destination_changed", "destination_full",
@@ -186,7 +187,9 @@ def reconciled(entries, name, boot_id):
     if not recent or recent["status"] != "running":
         return entries
     kind = "verify" if recent["action"] == "verify" else "manual" if recent.get("manual") else "job"
-    unit = f"nexora-backup-{kind}@{name}.service"
+    owner = recent.get("operation_id")
+    unit = (f"nexora-backup-background@{owner}.service" if owner
+            else f"nexora-backup-{kind}@{name}.service")
     if recent["boot_id"] != boot_id or (
         now() - recent["started_at_ms"] > 15_000
         and systemd_property(unit, "ActiveState") in {"failed", "inactive"}
@@ -251,7 +254,7 @@ def runner(kind, action):
     return getattr(importlib.import_module(name), call)
 
 
-def run_job(jobs, name, action, *, manual=False):
+def run_job(jobs, name, action, *, manual=False, observer=None, result_record=None, owner=None):
     policy = jobs[name]
     with locked("operation.lock", wait=True) as admitted:
         if not admitted:
@@ -261,6 +264,8 @@ def run_job(jobs, name, action, *, manual=False):
         record = {"id": uuid.uuid4().hex, "action": action, "manual": manual,
                   "status": "running", "stage": "checking_destination",
                   "boot_id": BOOT_ID.read_text(encoding="ascii").strip(), "started_at_ms": now()}
+        if owner is not None:
+            record["operation_id"] = owner
         # The operation lock is held, so an unfinished older record has no live worker.
         previous = [{**entry, "status": "interrupted", "error_code": "operation_failed"}
                     if entry.get("status") == "running" else entry for entry in previous]
@@ -276,6 +281,8 @@ def run_job(jobs, name, action, *, manual=False):
         def progress(stage, transferred=None):
             if stage in STAGES:
                 record["stage"] = stage
+                if observer is not None:
+                    observer(stage)
             if type(transferred) is int and 0 <= transferred <= (1 << 63) - 1:
                 record["bytes"] = transferred
             current = time.monotonic()
@@ -308,7 +315,9 @@ def run_job(jobs, name, action, *, manual=False):
         finally:
             record["finished_at_ms"] = now()
             persist()
-            publish_if_available(jobs_for_running() if policy["kind"] == "application" else jobs)
+            if result_record is not None:
+                result_record.update(record)
+            publish_if_available(jobs)
         return code
 
 

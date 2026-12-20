@@ -96,7 +96,8 @@ class ManualBackupTest(unittest.TestCase):
               patch.object(applications.time, "time", return_value=100),
               patch.object(applications, "run_as", return_value=SimpleNamespace(returncode=0)) as helper):
             result = applications.run_database({}, lambda stage: None)
-        helper.assert_called_once_with(user, str(applications.ENTRY), "backup", timeout=3900)
+        helper.assert_called_once_with(user, "/usr/bin/systemctl", "--user", "start",
+                                       applications.SERVICE, timeout=3960)
         self.assertEqual(result["artifact"], "immich-110")
         with (patch.object(applications, "state", return_value=before),
               patch.object(applications.time, "time", return_value=100),
