@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | System Backup (2026-12-20 13:58:28 UTC) | deploy/backup/ and tests/backup/ (descendants), install.sh, server/internal/nexora/{api.go,backup*.go}, android/app/src/main/java/io/nexora/mock/{backup/ (descendants),NexoraApp.kt,AuthenticatedApp.kt,auth/{PairedApi,PairedAuthRepository}.kt,home/DemoHomeScreen.kt,notifications/data/ServerEvent.kt,settings/MoreScreen.kt,ssh/SshTransport.kt,terminal/SshTerminalModel.kt}, android/app/src/test/java/io/nexora/mock/backup/ (descendants), docs/system-backup.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/system-backup | In progress | 2026-12-20 13:58:28 UTC |
 
 ## Handle conflicts
 
