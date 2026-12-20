@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | Live Files management (2026-12-20 13:41:04 UTC) | android/app/src/main/java/io/nexora/mock/files/{live,ui}/ (descendants), android/app/src/test/java/io/nexora/mock/files/ (descendants), android/app/src/main/java/io/nexora/mock/ssh/SftpConnection.kt, docs/file-management.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/live-file-management | In progress | 2026-12-20 13:41:04 UTC |
 
 ## Handle conflicts
 
