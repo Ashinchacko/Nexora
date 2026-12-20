@@ -24,7 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-files-views | System and Home views in Files (2026-12-20 05:50:56 UTC) | server/internal/files/{locations_linux.go,files_linux_test.go}, android/app/src/main/java/io/nexora/mock/files/{live/LiveFilesClient.kt,ui/{LiveFileBrowser.kt,LiveFilesScreen.kt,StorageOverview.kt}}, android/app/src/test/java/io/nexora/mock/files/live/LiveFilesClientTest.kt, docs/file-management.md | codex/files-storage-views | Owner-approved independent Files scope. Handoff path pending Power release. | 2026-12-20 05:50:56 UTC |
+| Codex/ship-files-views | System and Home views in Files (2026-12-20 05:50:56 UTC) | server/internal/files/{locations_linux.go,files_linux_test.go}, android/app/src/main/java/io/nexora/mock/files/{live/LiveFilesClient.kt,ui/{LiveFileBrowser.kt,LiveFilesScreen.kt,StorageOverview.kt}}, android/app/src/test/java/io/nexora/mock/files/live/LiveFilesClientTest.kt, docs/file-management.md, NEXORA_CONTEXT.md (Live Files subsection only) | codex/files-storage-views | Owner-approved Files and handoff subsection scope. | 2026-12-20 05:58:02 UTC |
 
 ## Handle conflicts
 
