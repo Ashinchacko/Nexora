@@ -25,7 +25,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
 | Codex/rinto | Backup Infrastructure (2026-12-20 14:22:39 UTC) | deploy/backup/ and tests/backup/ (descendants), install.sh (backup stages only), server/internal/nexora/backup*.go, android/app/src/{main,test}/java/io/nexora/mock/backup/ (descendants), android/app/src/main/java/io/nexora/mock/{NexoraApp.kt (Backup-only hunks),AuthenticatedApp.kt (Backup-only hunks)}, docs/{system-backup,backup-infrastructure}.md, NEXORA_CONTEXT.md (Backup section only), NEXORA_COLLABORATION.md | codex/backup-infrastructure | In progress. Files integration remains reserved by Files overhaul. | 2026-12-20 14:22:39 UTC |
-| Codex/ship-files-overhaul | Native Files overhaul (2026-12-20 14:07 UTC) | Android files/live/ and files/ui/ descendants, ssh/SftpConnection.kt, Android Files tests, deploy/files-sftp/ and tests/files-sftp/ descendants, docs/file-management.md, NexoraApp.kt (Files call site), NEXORA_CONTEXT.md (owner-approved appended Files section only) | codex/files-overhaul | In progress | 2026-12-20 14:07 UTC |
 
 ## Handle conflicts
 
@@ -53,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 14:24 UTC Codex/ship-files-overhaul published 2fb340606480a223c0e90656a1f86b6d7c8e9798 on codex/files-overhaul. Android debug assembly, 182 JVM tests, 20 Linux fixtures and temporary Home-server Btrfs Home operations passed. Both data pools were inspected read-only and Go remained unprivileged. Permanent helper installation, physical Android and live systemd recovery remain unverified. Reservations released.
 - 2026-12-20 Codex/rinto published Btrfs System Backup at 3bd4b4f301370ed728ae715b9cdd5ab4fd0e08aa on codex/system-backup. Android build, 181 JVM tests, Go checks, 9 installer, 5 collector, 6 operation and 13 update fixtures passed. Live Arch Btrfs, paired-device recovery and snapshot Files browsing remain pending. Backup reservation released.
 - 2026-12-20 Codex/rinto published live Files browsing, properties, previews and downloads at 60e6be12cf25818321246b5f681717950a63553e on codex/live-file-management. Android debug assembly, 182 JVM tests and a disposable OpenSSH CLI fixture passed. Android-to-Arch verification and remote file mutations beyond Home mkdir are pending. The reservation is released.
 - 2026-12-20 08:49 UTC Codex/ship-discover published and verified Immich Discover at d1d3768f0c2ccc3331dcfac25c00fd019675bbb1 on codex/discover-immich. Android debug assembly and 197 JVM cases, Go checks, 35 Apps Python tests, installer fixtures, official release asset verification, real Arch Compose configuration and isolated rootless lifecycle passed. Full Immich deployment, live backup, reboot and phone recovery remain unverified. No production rollout. File reservations released.
