@@ -136,7 +136,7 @@ internal fun ioRate(rate: Double?): String {
             TelemetryChart(listOf(TelemetryLine("Read", MaterialTheme.colorScheme.primary, read),
                 TelemetryLine("Write", MaterialTheme.colorScheme.tertiary, write)), 0.0, max,
                 "I/O for ${device?.name}. $readLabel. $writeLabel.", Modifier.fillMaxWidth().height(112.dp),
-                grid = true, windowKey = device?.id)
+                grid = true, windowKey = device?.id, animateSamples = false)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 MetricLabel(clockLabel.format(samples.first().at))
                 MetricLabel(clockLabel.format(samples.last().at))

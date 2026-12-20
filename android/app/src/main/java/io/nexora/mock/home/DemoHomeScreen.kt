@@ -48,6 +48,11 @@ internal fun HomeScreen(state: DemoState, connection: PairedConnection, network:
             Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { SectionTitle("Resources") }; MetricLabel("15 min trend")
             }
+            if ((cpu.current != null && cpu.error != null) || (memory.current != null && memory.error != null) ||
+                (network.at != null && network.error?.startsWith("Network refresh") == true) ||
+                (raid.at != null && raid.error != null)) {
+                MetricLabel("Some readings are stale")
+            }
             // Storage is a physical allocation, not a time-series estimate.
             listOf(MonitorResource.Cpu, MonitorResource.Ram, MonitorResource.Network, null, MonitorResource.Swap, MonitorResource.Temperature)
                 .chunked(if (single) 1 else 2).forEach { pair ->
@@ -206,7 +211,7 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
         if (lines.first().points.isEmpty()) Spacer(chart)
         else TelemetryChart(lines, bounds.first, bounds.second, "${resource.title}, last 15 minutes. Current $value.",
             chart, windowKey = if (resource == MonitorResource.Network) network.selectionKey else resource,
-            timeWindow = history.window)
+            timeWindow = history.window, animateSamples = false)
         if (critical) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 DashIcon(DashGlyph.Alert, MaterialTheme.colorScheme.error, Modifier.size(14.dp))

@@ -63,7 +63,7 @@ internal fun ResourceScreen(storage: StorageUiState, resource: MonitorResource, 
             resource.usesMemory -> Triple(memory.current?.at, memory.error, memory.missingLabel)
             else -> Triple(network.at.takeIf { nic != null }, network.error, network.missingLabel)
         }
-        updated?.let { MetricLabel("Updated · ${stampLabel.format(it)}") }
+        updated?.let { MetricLabel("${if (error == null) "Updated" else "Last reading"} · ${stampLabel.format(it)}") }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         val values = when (resource) {
             MonitorResource.Cpu -> listOf("CPU utilization" to (cpu.current?.usagePercent?.let(::percent) ?: cpu.missingLabel),
@@ -140,7 +140,8 @@ private fun InspectHistory(lines: List<TelemetryLine>, range: MonitorRange, unit
             }
             TelemetryChart(lines, 0.0, max, "${range.label} history. Latest: ${summary(points.lastIndex)}. Use previous and next sample buttons to inspect.",
                 Modifier.fillMaxHeight().weight(1f), grid = true, selected = if (inspecting != null) at else null,
-                onInspect = { timestamp = it.toEpochMilli() }, windowKey = windowKey, timeWindow = timeWindow)
+                onInspect = { timestamp = it.toEpochMilli() }, windowKey = windowKey, timeWindow = timeWindow,
+                animateSamples = false)
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             MetricLabel(clockLabel.format(timeWindow?.start ?: points.first().at))

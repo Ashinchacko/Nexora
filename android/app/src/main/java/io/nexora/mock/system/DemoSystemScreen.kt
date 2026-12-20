@@ -29,8 +29,9 @@ import io.nexora.mock.home.Space
 import io.nexora.mock.home.storageSpaces
 import io.nexora.mock.home.selectedStorageSpace
 import java.util.Locale
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private fun bytes(value: Long?): String = formatBytes(value)
 private fun rate(value: Long?): String = value?.let { String.format(Locale.US, "%.1f KiB/s", it / 1024.0) } ?: "Unavailable"
@@ -115,9 +116,7 @@ internal fun DemoServicesScreen(repository: DemoRepository, modifier: Modifier =
         message = "Simulating operation…"
         scope.launch {
             try {
-                // The repository is synchronous; the brief delay makes the simulated pending state visible.
-                delay(150)
-                message = operation().message
+                message = withContext(Dispatchers.Default) { operation().message }
             } finally { busy = false }
         }
     }
@@ -126,6 +125,16 @@ internal fun DemoServicesScreen(repository: DemoRepository, modifier: Modifier =
         if (service != null) {
             ServiceDetail(service, state, repository, message, { message = it }, busy, ::simulate)
         } else {
+            val filtered = remember(state.services, filter, query, sort) {
+                val matches = state.services.filter {
+                    (filter == null || it.status == filter) && "${it.id} ${it.description}".contains(query, true)
+                }
+                when (sort) {
+                    "Status" -> matches.sortedBy { it.status.name }
+                    "Memory" -> matches.sortedByDescending { it.memoryBytes ?: -1 }
+                    else -> matches.sortedBy { it.id }
+                }
+            }
             LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item { Text("Services", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) }
                 item {
@@ -134,7 +143,6 @@ internal fun DemoServicesScreen(repository: DemoRepository, modifier: Modifier =
                 }
                 item { NexoraSearchBar(query, { query = it }, prompt = "Search services") }
                 item { Box { MotionOutlinedButton(onClick = { menu = true }) { Text("Sort: $sort ▾") }; DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) { listOf("Name", "Status", "Memory").forEach { option -> DropdownMenuItem(text = { Text(option) }, onClick = { sort = option; menu = false }) } } } }
-                val filtered = state.services.filter { (filter == null || it.status == filter) && "${it.id} ${it.description}".contains(query, true) }.let { list -> when (sort) { "Status" -> list.sortedBy { it.status.name }; "Memory" -> list.sortedByDescending { it.memoryBytes ?: -1 }; else -> list.sortedBy { it.id } } }
                 item { Text("${filtered.size} shown", style = MaterialTheme.typography.labelMedium) }
                 if (filtered.isEmpty()) item { Text("No matching services") }
                 items(filtered, key = { it.id }) { s ->
@@ -189,14 +197,21 @@ private fun statusText(status: ServiceStatus) = when (status) { ServiceStatus.Ru
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable private fun ServiceDetail(service: DemoService, state: DemoState, repository: DemoRepository, message: String, report: (String) -> Unit, busy: Boolean, simulate: (() -> OperationResult) -> Unit) {
-    var tab by remember(service.id) { mutableIntStateOf(0) }
+    var tab by rememberSaveable(service.id) { mutableIntStateOf(0) }
     var unit by remember(service.id) { mutableStateOf(service.unit) }
-    var logQuery by remember(service.id) { mutableStateOf("") }
-    var priority by remember(service.id) { mutableStateOf("All") }
-    var auto by remember(service.id) { mutableStateOf(true) }
+    var logQuery by rememberSaveable(service.id) { mutableStateOf("") }
+    var priority by rememberSaveable(service.id) { mutableStateOf("All") }
+    var auto by rememberSaveable(service.id) { mutableStateOf(true) }
     val clipboard = LocalClipboardManager.current
-    val logs = state.logs(service.id).filter { it.message.contains(logQuery, true) && (priority == "All" || it.priority == priority) }
+    val serviceLogs = remember(state.journal, service.id) { state.logs(service.id) }
+    val priorities = remember(serviceLogs) { listOf("All") + serviceLogs.map { it.priority }.distinct() }
+    val logs = remember(serviceLogs, logQuery, priority) {
+        serviceLogs.filter { it.message.contains(logQuery, true) && (priority == "All" || it.priority == priority) }
+    }
     val listState = rememberLazyListState()
+    val overviewState = rememberLazyListState()
+    val configurationState = rememberLazyListState()
+    val dependenciesState = rememberLazyListState()
     LaunchedEffect(logs.size, auto, tab) { if (auto && tab == 1 && logs.isNotEmpty()) listState.animateScrollToItem(logs.size - 1) }
     Column {
         Text(service.id, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 16.dp)); Text(statusText(service.status), color = statusColor(service.status), modifier = Modifier.padding(horizontal = 16.dp))
@@ -210,7 +225,7 @@ private fun statusText(status: ServiceStatus) = when (status) { ServiceStatus.Ru
             Column {
                 if (tab == 1) {
                     NexoraSearchBar(logQuery, { logQuery = it }, Modifier.padding(horizontal = 12.dp), prompt = "Search journal")
-                    FlowRow(Modifier.padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) { (listOf("All") + state.logs(service.id).map { it.priority }.distinct()).forEach { p -> FilterChip(priority == p, { priority = p }, label = { Text(p) }) }; FilterChip(auto, { auto = !auto }, label = { Text("Auto-scroll") }); MotionTextButton(onClick = { clipboard.setText(AnnotatedString(logs.joinToString("\n") { "${it.at} ${it.priority} ${it.message}" })); report("Copied filtered simulated journal") }) { Text("Copy") } }
+                    FlowRow(Modifier.padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) { priorities.forEach { p -> FilterChip(priority == p, { priority = p }, label = { Text(p) }) }; FilterChip(auto, { auto = !auto }, label = { Text("Auto-scroll") }); MotionTextButton(onClick = { clipboard.setText(AnnotatedString(logs.joinToString("\n") { "${it.at} ${it.priority} ${it.message}" })); report("Copied filtered simulated journal") }) { Text("Copy") } }
                     if (message.isNotEmpty()) Text(message, Modifier.padding(horizontal = 16.dp))
                     LazyColumn(state = listState, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (logs.isEmpty()) item { Text("No matching journal entries") }
@@ -223,7 +238,15 @@ private fun statusText(status: ServiceStatus) = when (status) { ServiceStatus.Ru
                             }
                         }
                     }
-                } else LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                } else LazyColumn(
+                    state = when (tab) {
+                        0 -> overviewState
+                        2 -> configurationState
+                        else -> dependenciesState
+                    },
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     if (message.isNotEmpty()) item { Text(message, color = MaterialTheme.colorScheme.primary) }
                     when (tab) {
                         0 -> {

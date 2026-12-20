@@ -5,6 +5,7 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -71,7 +72,7 @@ internal fun nearestAtMillis(points: List<TelemetryPoint>, epoch: Long): Int {
 internal fun TelemetryChart(
     lines: List<TelemetryLine>, min: Double, max: Double, description: String, modifier: Modifier = Modifier,
     grid: Boolean = false, selected: Instant? = null, onInspect: ((Instant) -> Unit)? = null,
-    windowKey: Any? = null, timeWindow: ClosedRange<Instant>? = null,
+    windowKey: Any? = null, timeWindow: ClosedRange<Instant>? = null, animateSamples: Boolean = true,
 ) {
     val timeline = lines.firstOrNull()?.points.orEmpty()
     if (timeline.isEmpty()) { MetricLabel("No samples in this window"); return }
@@ -83,21 +84,23 @@ internal fun TelemetryChart(
     val displayed = remember(lines) { lines.map { it.copy(points = reduceForChart(it.points)) } }
     val motion = LocalNexoraMotionEnabled.current
     val motionReady = LocalDashboardMotionReady.current
-    val entrance = remember { Animatable(if (motion) 0f else 1f) }
+    var presentedWindow by rememberSaveable { mutableStateOf(false) }
+    val entrance = remember { Animatable(if (motion && !presentedWindow) 0f else 1f) }
     val freshness = remember { Animatable(0f) }
-    var presentedWindow by remember { mutableStateOf(false) }
+    var previousWindow by remember { mutableStateOf(windowKey) }
     LaunchedEffect(windowKey, motion, motionReady) {
         if (motion && !motionReady) return@LaunchedEffect
-        if (motion) {
+        if (motion && (!presentedWindow || previousWindow != windowKey)) {
             entrance.snapTo(if (presentedWindow) .62f else 0f)
             entrance.animateTo(1f, NexoraMotion.spec(NexoraMotion.Smooth))
         } else {
             entrance.snapTo(1f)
         }
+        previousWindow = windowKey
         presentedWindow = true
     }
     var previousEnd by remember(windowKey) { mutableStateOf(end) }
-    LaunchedEffect(end, motion, motionReady, windowKey) {
+    if (animateSamples) LaunchedEffect(end, motion, motionReady, windowKey) {
         val added = end > previousEnd
         previousEnd = end
         if (motion && motionReady && added) {

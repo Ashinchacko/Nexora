@@ -8,6 +8,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -62,6 +63,7 @@ private enum class Order { Name,Size,Date,Type }
     fun notice(text:String){scope.launch {snackbar.currentSnackbarData?.dismiss();snackbar.showSnackbar(text)} }
     var direction by remember { mutableIntStateOf(1) }
     val haptic = rememberNexoraHaptics()
+    val locationState = rememberSaveableStateHolder()
     var history by rememberSaveable {mutableStateOf(arrayListOf(HOME))};val here=history.last();val item=if(here.startsWith('/'))state.entry(here) else null
     val directory=item?.directory==true;val folder=if(directory)here else item?.parentPath ?: if(state.entry("/home/alex")!=null)"/home/alex" else "/"
     var selected by rememberSaveable {mutableStateOf(arrayListOf<String>())};var clipboard by rememberSaveable {mutableStateOf(arrayListOf<String>())};var cut by rememberSaveable{mutableStateOf(false)}
@@ -69,19 +71,23 @@ private enum class Order { Name,Size,Date,Type }
     var grid by rememberSaveable{mutableStateOf(false)};var order by rememberSaveable{mutableStateOf(Order.Name)};var hidden by rememberSaveable{mutableStateOf(false)};var descending by rememberSaveable{mutableStateOf(false)};var foldersFirst by rememberSaveable{mutableStateOf(true)}
     var query by rememberSaveable{mutableStateOf("")};var searching by rememberSaveable{mutableStateOf(false)};var sortDialog by rememberSaveable{mutableStateOf(false)};var options by remember {mutableStateOf(false)};var addMenu by remember {mutableStateOf(false)};var bulk by remember {mutableStateOf(false)};var revision by remember {mutableIntStateOf(0)}
     fun reset(){selected=arrayListOf();query="";searching=false;options=false;bulk=false;addMenu=false}
+    fun replaceHistory(next: ArrayList<String>) {
+        (history.toSet() - next.toSet()).forEach(locationState::removeState)
+        history = next
+    }
     fun go(dest:String){
         if(dest.startsWith('/')) {val result=repository.open(dest);if(!result.success){notice(result.message);return}}
         reset()
         if (here != dest) {
             val opensAncestor = here.startsWith('/') && dest.startsWith('/') && VirtualPaths.contains(dest, here)
             direction = if (dest == HOME || opensAncestor) -1 else 1
-            history = if (dest == HOME) arrayListOf(HOME)
-            else ArrayList((history + dest).let { if (it.size <= 48) it else listOf(HOME) + it.takeLast(47) })
+            replaceHistory(if (dest == HOME) arrayListOf(HOME)
+            else ArrayList((history + dest).let { if (it.size <= 48) it else listOf(HOME) + it.takeLast(47) }))
         }
     }
-    fun back(){when{selected.isNotEmpty()->selected=arrayListOf();searching->{searching=false;query=""};history.size>1->{direction=-1;history=ArrayList(history.dropLast(1));reset()}}}
+    fun back(){when{selected.isNotEmpty()->selected=arrayListOf();searching->{searching=false;query=""};history.size>1->{direction=-1;replaceHistory(ArrayList(history.dropLast(1)));reset()}}}
     BackHandler(enabled=selected.isNotEmpty()||searching||history.size>1){back()}
-    LaunchedEffect(here,item==null){if(here.startsWith('/')&&item==null){direction=-1;history=arrayListOf(HOME);reset();notice("That virtual item no longer exists")}}
+    LaunchedEffect(here,item==null){if(here.startsWith('/')&&item==null){direction=-1;replaceHistory(arrayListOf(HOME));reset();notice("That virtual item no longer exists")}}
     fun toggle(path:String){if(path!="/")selected=ArrayList(if(path in selected)selected-path else selected+path)}
     var dialogFolder by rememberSaveable { mutableStateOf("/") }
     fun prompt(type:FileDialog,paths:List<String> = emptyList()){subjects=ArrayList(paths);dialogFolder=folder;dialog=type}
@@ -115,89 +121,91 @@ private enum class Order { Name,Size,Date,Type }
             } }
         }
         MotionDestination(here, direction, modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when {
-                here == HOME -> BrowserHome(serverName, state, ::go, ::action)
-                here == TRANSFERS -> Transfers(state, repository, ::notice)
-                item != null && !item.directory -> FilePreview(
-                    item, repository, { prompt(FileDialog.Properties, listOf(here)) },
-                    { action(EntryAction.Download, listOf(here)) }, ::notice
-                )
-                directory -> Column(Modifier.fillMaxSize()) {
-                    Crumbs(here, ::go, { go(HOME) }, here in state.favorites) {
-                        notice(repository.toggleFavorite(here).message)
-                    }
-                    val sectionModifier = if (LocalNexoraMotionEnabled.current) {
-                        Modifier.animateContentSize(NexoraMotion.spec())
-                    } else Modifier
-                    MotionDestination(searching, direction = 0, modifier = sectionModifier) {
-                        if (searching) {
-                            NexoraSearchBar(
-                                query, { query = it }, Modifier.padding(horizontal = 12.dp, vertical = 3.dp),
-                                prompt = "Search this folder",
-                                trailingIcon = { Tool(Mark.Close, "Close search", { query = ""; searching = false }) }
-                            )
+            locationState.SaveableStateProvider(here) {
+                when {
+                    here == HOME -> BrowserHome(serverName, state, ::go, ::action)
+                    here == TRANSFERS -> Transfers(state, repository, ::notice)
+                    item != null && !item.directory -> FilePreview(
+                        item, repository, { prompt(FileDialog.Properties, listOf(here)) },
+                        { action(EntryAction.Download, listOf(here)) }, ::notice
+                    )
+                    directory -> Column(Modifier.fillMaxSize()) {
+                        Crumbs(here, ::go, { go(HOME) }, here in state.favorites) {
+                            notice(repository.toggleFavorite(here).message)
                         }
-                    }
-                    MotionDestination(clipboard.isNotEmpty(), direction = 0, modifier = sectionModifier) {
-                        if (clipboard.isNotEmpty()) {
-                            ShadedCard(
-                                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Row(Modifier.padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        "${if (cut) "Cut" else "Copied"} · ${clipboard.size}",
-                                        Modifier.weight(1f), style = MaterialTheme.typography.labelLarge
-                                    )
-                                    MotionTextButton(onClick = {
-                                        val result = if (cut) repository.move(clipboard, here) else repository.copy(clipboard, here)
-                                        if (result.success) {
-                                            clipboard = arrayListOf()
-                                            haptic(HapticFeedbackType.Confirm)
-                                        }
-                                        notice(result.message)
-                                    }) { Text("Paste here") }
-                                    Tool(Mark.Close, "Clear clipboard", { clipboard = arrayListOf() })
-                                }
+                        val sectionModifier = if (LocalNexoraMotionEnabled.current) {
+                            Modifier.animateContentSize(NexoraMotion.spec())
+                        } else Modifier
+                        MotionDestination(searching, direction = 0, modifier = sectionModifier) {
+                            if (searching) {
+                                NexoraSearchBar(
+                                    query, { query = it }, Modifier.padding(horizontal = 12.dp, vertical = 3.dp),
+                                    prompt = "Search this folder",
+                                    trailingIcon = { Tool(Mark.Close, "Close search", { query = ""; searching = false }) }
+                                )
                             }
                         }
-                    }
-                    val selecting = selected.isNotEmpty()
-                    MotionDestination(selecting, direction = 0, duration = NexoraMotion.Fast) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (selecting) {
-                                Text("${selected.size} selected", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                                Tool(Mark.Close, "Clear selection", { selected = arrayListOf() })
-                                Box {
-                                    Tool(Mark.More, "Selection actions", { bulk = true })
-                                    DropdownMenu(bulk, { bulk = false }) {
-                                        EntryAction.entries.filter {
-                                            it != EntryAction.Select &&
-                                                (selected.size == 1 || it !in listOf(EntryAction.Rename, EntryAction.Properties, EntryAction.Favorite))
-                                        }.forEach { entry ->
-                                            val label = if (entry == EntryAction.Favorite && selected.firstOrNull() in state.favorites) {
-                                                "Remove from favorites"
-                                            } else entry.label
-                                            DropdownMenuItem(text = { Text(label) }, onClick = { bulk = false; action(entry, selected) })
-                                        }
+                        MotionDestination(clipboard.isNotEmpty(), direction = 0, modifier = sectionModifier) {
+                            if (clipboard.isNotEmpty()) {
+                                ShadedCard(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Row(Modifier.padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            "${if (cut) "Cut" else "Copied"} · ${clipboard.size}",
+                                            Modifier.weight(1f), style = MaterialTheme.typography.labelLarge
+                                        )
+                                        MotionTextButton(onClick = {
+                                            val result = if (cut) repository.move(clipboard, here) else repository.copy(clipboard, here)
+                                            if (result.success) {
+                                                clipboard = arrayListOf()
+                                                haptic(HapticFeedbackType.Confirm)
+                                            }
+                                            notice(result.message)
+                                        }) { Text("Paste here") }
+                                        Tool(Mark.Close, "Clear clipboard", { clipboard = arrayListOf() })
                                     }
                                 }
-                            } else {
-                                Text(
-                                    "${visible.size} ${if (visible.size == 1) "item" else "items"}",
-                                    Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                MotionTextButton(onClick = { sortDialog = true }) { Text("${order.name} ${if (descending) "↓" else "↑"}") }
-                                if (here != "/") Tool(Mark.Up, "Parent folder", { go(VirtualPaths.parent(here)) })
-                                Tool(if (grid) Mark.ListView else Mark.Grid, if (grid) "Switch to list" else "Switch to grid", { grid = !grid })
                             }
                         }
+                        val selecting = selected.isNotEmpty()
+                        MotionDestination(selecting, direction = 0, duration = NexoraMotion.Fast) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (selecting) {
+                                    Text("${selected.size} selected", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                                    Tool(Mark.Close, "Clear selection", { selected = arrayListOf() })
+                                    Box {
+                                        Tool(Mark.More, "Selection actions", { bulk = true })
+                                        DropdownMenu(bulk, { bulk = false }) {
+                                            EntryAction.entries.filter {
+                                                it != EntryAction.Select &&
+                                                    (selected.size == 1 || it !in listOf(EntryAction.Rename, EntryAction.Properties, EntryAction.Favorite))
+                                            }.forEach { entry ->
+                                                val label = if (entry == EntryAction.Favorite && selected.firstOrNull() in state.favorites) {
+                                                    "Remove from favorites"
+                                                } else entry.label
+                                                DropdownMenuItem(text = { Text(label) }, onClick = { bulk = false; action(entry, selected) })
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Text(
+                                        "${visible.size} ${if (visible.size == 1) "item" else "items"}",
+                                        Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    MotionTextButton(onClick = { sortDialog = true }) { Text("${order.name} ${if (descending) "↓" else "↑"}") }
+                                    if (here != "/") Tool(Mark.Up, "Parent folder", { go(VirtualPaths.parent(here)) })
+                                    Tool(if (grid) Mark.ListView else Mark.Grid, if (grid) "Switch to list" else "Switch to grid", { grid = !grid })
+                                }
+                            }
+                        }
+                        DirectoryList(visible, state, grid, selected, ::go, ::toggle, ::action)
                     }
-                    key(here) { DirectoryList(visible, state, grid, selected, ::go, ::toggle, ::action) }
                 }
             }
         }

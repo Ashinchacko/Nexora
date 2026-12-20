@@ -269,6 +269,28 @@ class PairedAuthRepositoryTest {
         assertNull(metrics.network.value.selected)
     }
 
+    @Test fun slowNetworkReturnKeepsInventoryAndHistory() = runBlocking {
+        val f = Fixture()
+        val repo = f.repository()
+        assertTrue(repo.pair(f.first).success)
+        assertTrue(repo.signIn("owner", "fixture password", true).success)
+        val id = (repo.state.value as AuthState.SignedIn).session.id
+        f.calls.clear()
+        f.duringRequest = { if (it.startsWith("metrics/")) Thread.sleep(80) }
+        val requests = MutableStateFlow(MonitorRange.Minute to "")
+        val metrics = ServerMetrics(repo)
+        val elapsed = mutableListOf<Long>()
+        repeat(11) {
+            val start = System.nanoTime()
+            val job = launch { metrics.observeNetwork(id, requests) }
+            withTimeout(5000) { metrics.network.first { it.history.isNotEmpty() } }
+            elapsed += (System.nanoTime() - start) / 1_000_000L
+            job.cancelAndJoin()
+        }
+        assertEquals(2, f.calls.size)
+        println("Cached 80 ms fixture: cold=${elapsed.first()}ms, ten returns=${elapsed.drop(1).sum()}ms, zero return requests")
+    }
+
     @Test fun metricRequestsAreSessionBoundAndFailClosed() = runBlocking {
         for (endpoint in MetricEndpoint.entries) {
             val f = Fixture()

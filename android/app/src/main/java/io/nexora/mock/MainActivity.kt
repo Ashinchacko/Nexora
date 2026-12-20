@@ -69,6 +69,15 @@ class MainActivity : ComponentActivity() {
         })[DashboardViewModel::class.java]
 
         lifecycleScope.launch {
+            auth.state.collect {
+                when (val access = auth.state.value) {
+                    is AuthState.SignedIn -> model.metrics.retainOnly(access.session.id)
+                    is AuthState.SignedOut, is AuthState.Unpaired, AuthState.Restoring -> model.metrics.retainOnly(null)
+                    else -> Unit
+                }
+            }
+        }
+        lifecycleScope.launch {
             auth.state.map { (it as? AuthState.SignedIn)?.session?.id }.distinctUntilChanged().collectLatest { sessionId ->
                 if (sessionId == null) incomingLink.value = null
                 WidgetRefresh.accessChanged(applicationContext)
@@ -77,18 +86,29 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    auth.beginChecking()
-                    val restored = auth.refresh()
+                    val restored = if (auth.hasCurrentAccess()) auth.state.value else {
+                        auth.beginChecking()
+                        auth.refresh()
+                    }
                     if (restored is AuthState.SignedIn && auth.hasCurrentAccess()) {
                         incomingLink.compareAndSet(null, launchLink)
                     }
                     launchLink = null
+                    var recoveryDelay = 3_000L
                     while (isActive) {
                         val current = auth.state.value
                         val expires = (current as? AuthState.SignedIn)?.session?.expiresAt
-                        val interval = expires?.minus(System.currentTimeMillis())?.coerceIn(100L, 10_000L) ?: 10_000L
+                        val interval = if (current is AuthState.ConnectionLost) recoveryDelay
+                            else expires?.minus(System.currentTimeMillis())?.coerceIn(100L, 10_000L) ?: 10_000L
                         delay(interval)
-                        if (auth.state.value is AuthState.SignedIn || auth.state.value is AuthState.SignedOut) auth.refresh()
+                        when (auth.state.value) {
+                            is AuthState.SignedIn, is AuthState.ConnectionLost -> {
+                                val refreshed = auth.refresh()
+                                recoveryDelay = if (refreshed is AuthState.ConnectionLost)
+                                    (recoveryDelay * 2).coerceAtMost(30_000L) else 3_000L
+                            }
+                            else -> recoveryDelay = 3_000L
+                        }
                     }
                 }
                 auth.state.map { (it as? AuthState.SignedIn)?.session?.id }.distinctUntilChanged().collectLatest { session ->

@@ -124,6 +124,10 @@ import io.nexora.mock.R
     val selected = storage.devices.find { it.id == selectedId }
     val array = selected?.raid
     Column(modifier.fillMaxSize()) {
+        if (storage.error != null && storage.at != null) {
+            Text("Last reading · ${io.nexora.mock.monitoring.stampLabel.format(storage.at)}",
+                Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
+        }
         when {
             storage.loading && storage.devices.isEmpty() -> LinearProgressIndicator(Modifier.fillMaxWidth())
             storage.error != null && storage.devices.isEmpty() -> Text(storage.error, Modifier.padding(16.dp))
