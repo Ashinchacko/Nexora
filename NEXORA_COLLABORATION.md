@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | Read-only Processes cleanup (2026-12-20 08:08:15 UTC) | android/app/src/{main,test}/java/io/nexora/mock/{extras/{LiveProcesses.kt,LiveProcessesTest.kt,SecondaryScreens.kt,API.md},demo/{API.md,DemoModels.kt,InMemoryDemoRepository.kt,DemoRepositoryTest.kt}}, server/internal/nexora/{processes.go,processes_test.go}, docs/backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/read-only-processes | In progress | 2026-12-20 08:08:15 UTC |
 
 ## Handle conflicts
 
