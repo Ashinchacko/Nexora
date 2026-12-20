@@ -55,6 +55,7 @@ import io.nexora.mock.updates.SystemUpdatesModel
 import io.nexora.mock.updates.UpdateConnection
 import io.nexora.mock.updates.UpdateJobStatus
 import io.nexora.mock.backup.SystemBackupModel
+import io.nexora.mock.backup.BackupReconnectScreen
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
@@ -92,6 +93,7 @@ internal fun AuthenticatedApp(
     val backupModel = remember(activity) { ViewModelProvider(activity)[SystemBackupModel::class.java] }
     val systemUpdates by updatesModel.state.collectAsStateWithLifecycle()
     val systemBackup by backupModel.state.collectAsStateWithLifecycle()
+    var hideBackupRecovery by remember(access) { mutableStateOf(false) }
     val recoverySession by produceState<String?>(null, access, changingServer) {
         value = null
         while (access is AuthState.ConnectionLost && !changingServer) {
@@ -139,7 +141,7 @@ internal fun AuthenticatedApp(
         val session = signedIn?.session?.id ?: return@LaunchedEffect
         val pairing = paired?.pairing ?: return@LaunchedEffect
         val profile = dashboardState.profile ?: return@LaunchedEffect
-        if (!backupModel.belongsTo(session, pairing) || systemBackup.error != null) return@LaunchedEffect
+        if (!backupModel.belongsTo(session, pairing)) return@LaunchedEffect
         fun send(id: String, kind: ServerEventType, at: Long, message: String, ongoing: String? = null) {
             notifications.accept(ServerEventTemplates.create(
                 "system-backup:${pairing.fingerprint}:$id", profile.id,
@@ -147,6 +149,15 @@ internal fun AuthenticatedApp(
                 detail = message, ongoingKey = ongoing,
             ))
         }
+        systemBackup.backgroundJob?.let { job ->
+            val finished = job.finished ?: return@let
+            if (job.success) send("background:${job.id}", ServerEventType.BACKUP_COMPLETED, finished,
+                job.detail ?: "The server verified the backup.")
+            else if (job.status in setOf("failed", "interrupted")) {
+                send("background:${job.id}", ServerEventType.BACKUP_FAILED, finished, job.detail ?: job.label)
+            }
+        }
+        if (systemBackup.error != null) return@LaunchedEffect
         val report = systemBackup.report
         val code = report?.alertCode
         val ongoing = "snapshot-protection:${pairing.fingerprint}"
@@ -163,6 +174,7 @@ internal fun AuthenticatedApp(
         }
         report?.ui?.registeredBackups.orEmpty().forEach { job ->
             val run = job.latest ?: return@forEach
+            if (run.operationId != null) return@forEach
             val finished = run.finished ?: run.started?.takeIf { run.status == "interrupted" } ?: return@forEach
             if (run.status == "failed" || run.status == "interrupted") {
                 val type = if (run.error in setOf("destination_full", "insufficient_space")) {
@@ -432,6 +444,10 @@ internal fun AuthenticatedApp(
                             }) else null,
                         )
                         access is AuthState.SignedOut -> signIn(true)
+                        access is AuthState.ConnectionLost && !hideBackupRecovery && backupModel.backupVisible &&
+                            systemBackup.trackingBackground && recoverySession != null &&
+                            paired?.pairing?.let { backupModel.belongsTo(requireNotNull(recoverySession), it) } == true ->
+                            BackupReconnectScreen(systemBackup.ui, ::reconnect) { hideBackupRecovery = true }
                         else -> ConnectionRecovery(
                             reason = if (pending != null) {
                                 when {

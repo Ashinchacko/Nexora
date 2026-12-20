@@ -1,0 +1,15 @@
+[Unit]
+Description=Nexora authorized backup %i
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemd-inhibit --what=shutdown --mode=block --who=Nexora --why=Backup /usr/local/libexec/nexora-system-backup background-work %i
+TimeoutStartSec=infinity
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX

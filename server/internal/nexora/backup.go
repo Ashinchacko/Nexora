@@ -34,9 +34,7 @@ func (a *api) backupRoutes(mux *http.ServeMux) {
 					helper.Mode&0o111 != 0 {
 					metadata["upgrade_restore_supported"] = json.RawMessage("true")
 				}
-				if independent != nil && len(report)+len(independent) < backupReportLimit-1024 {
-					metadata["independent"] = independent
-				}
+				addIndependentBackups(metadata, independent, len(report))
 				reply(w, http.StatusOK, metadata)
 				return
 			}
@@ -54,6 +52,51 @@ func (a *api) backupRoutes(mux *http.ServeMux) {
 		}
 		reply(w, http.StatusOK, result)
 	}))
+}
+
+// Keep the independent job report available when a large restore-point list
+// would otherwise consume the response budget. The root count stays authoritative.
+func addIndependentBackups(metadata map[string]json.RawMessage, independent json.RawMessage, rootSize int) {
+	if independent == nil {
+		return
+	}
+	const budget = backupReportLimit - 1024
+	if rootSize+len(independent) <= budget {
+		metadata["independent"] = independent
+		return
+	}
+	var snapshots []json.RawMessage
+	if json.Unmarshal(metadata["snapshots"], &snapshots) != nil || len(snapshots) == 0 {
+		return
+	}
+	// Build the candidate separately so an oversized extension cannot erase
+	// any original metadata.
+	candidate := make(map[string]json.RawMessage, len(metadata)+1)
+	for key, value := range metadata {
+		candidate[key] = value
+	}
+	candidate["independent"] = independent
+	candidate["snapshots"] = json.RawMessage("[]")
+	candidate["snapshots_truncated"] = json.RawMessage("true")
+	base, err := json.Marshal(candidate)
+	if err != nil || len(base) > budget {
+		return
+	}
+	size, keep := len(base), 0
+	for _, snapshot := range snapshots {
+		size += len(snapshot) + 1
+		if size > budget {
+			break
+		}
+		keep++
+	}
+	recent, err := json.Marshal(snapshots[:keep])
+	if err != nil {
+		return
+	}
+	metadata["independent"] = independent
+	metadata["snapshots"] = recent
+	metadata["snapshots_truncated"] = candidate["snapshots_truncated"]
 }
 
 func readBackupReport(path string, now time.Time) json.RawMessage {

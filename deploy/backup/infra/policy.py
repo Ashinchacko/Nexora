@@ -279,7 +279,7 @@ def timer_text(job_id, calendar):
             "\n[Install]\nWantedBy=timers.target\n").encode()
 
 
-def timers(policy):
+def timers(policy, *, repair=False):
     enabled = []
     for job in policy["jobs"]:
         if job.get("calendar") is None:
@@ -291,6 +291,12 @@ def timers(policy):
         try:
             publish_new(path, content, 0o644)
         except FileExistsError:
+            if repair:
+                # Preserve explicit systemd overrides and enablement decisions.
+                info = path.lstat()
+                if not (info.st_uid == 0 and stat.S_ISLNK(info.st_mode)):
+                    protected_file(path)
+                continue
             protected_file(path)
             if path.read_bytes() != content:
                 raise PolicyError(f"Timer {unit} has a different configuration. It was preserved.")
@@ -414,9 +420,14 @@ def plan(existing):
 
 
 def main(args):
-    if os.geteuid() != 0 or args not in ([], ["--initial"]):
+    if os.geteuid() != 0 or args not in ([], ["--initial"], ["--repair"]):
         raise PolicyError("Run this setup as root.")
     existing = read_policy()
+    if args == ["--repair"]:
+        if existing is None:
+            raise PolicyError("Repair requires an existing backup policy.")
+        timers(existing, repair=True)
+        return
     if args == ["--initial"]:
         marker = POLICY.parent / "backup-initial-pending"
         if existing is None:

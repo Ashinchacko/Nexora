@@ -35,4 +35,26 @@ class BackupDataTest {
         assertEquals("O'Brien — sample", json.getString("description"))
         assertEquals("important", json.getString("retention"))
     }
+
+    @Test fun verifiedRootCanCreateManuallyWhenAutomaticSnapshotsFail() {
+        val report = BackupReport.decode(JSONObject("""
+            {"status":"failed","root_config_verified":true,"root":{"filesystem":"btrfs"},
+             "automatic_snapshots":false,"timeline_service":"failed"}
+        """.trimIndent()))
+        val state = BackupState(report = report, checked = true, jobs = BackupJobs(null, null, false)).ui
+        assertTrue(state.canManage)
+        assertEquals("automatic", report.alertCode)
+        assertTrue(state.health.contains("Automatic snapshots" to "Disabled"))
+    }
+
+    @Test fun disablingSchedulePreservesManualRetentionPayloadAndBatchScope() {
+        val settings = BackupOperation.ApplyRegisteredSettings("media", null, mapOf("daily" to 7))
+        val schedule = JSONObject(settings.payload().toString(Charsets.UTF_8))
+        assertTrue(schedule.has("calendar") && schedule.isNull("calendar"))
+        assertEquals(7, schedule.getJSONObject("retention_counts").getInt("daily"))
+        val batch = BackupOperation.RunSources(listOf("media", "immich-database"))
+        val request = JSONObject(batch.payload().toString(Charsets.UTF_8))
+        assertEquals("run_sources", request.getString("op"))
+        assertEquals("immich-database", request.getJSONArray("jobs").getString(1))
+    }
 }

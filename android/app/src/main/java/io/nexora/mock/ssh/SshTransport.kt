@@ -18,6 +18,8 @@ import com.jcraft.jsch.UserInfo
 import io.nexora.mock.auth.Pairing
 import io.nexora.mock.auth.SshTarget
 import io.nexora.mock.auth.overlayNetwork
+import io.nexora.mock.backup.BackgroundSudoPrompt
+import io.nexora.mock.backup.sendBackupPassword
 import java.io.Closeable
 import java.io.ByteArrayOutputStream
 import java.io.ByteArrayInputStream
@@ -29,6 +31,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
@@ -54,6 +57,10 @@ internal class SshFailure(val kind: Kind) : IOException() {
 }
 
 internal class SshUpdateUnavailable(val missing: Boolean) : IOException()
+
+internal class SshBackupAuthorizationFailure(val kind: Kind) : IOException() {
+    enum class Kind { CANCELLED, REJECTED, UNAVAILABLE, UNCONFIRMED }
+}
 
 /**
  * Cancel from another thread, including while the SSH library is blocked on a socket.
@@ -180,6 +187,100 @@ internal class SshTransport(context: Context) {
 
     fun storageProvisionReport(pairing: Pairing, attempt: SshConnectAttempt, allowed: () -> Boolean): String =
         fixedRequest(pairing, "/usr/bin/cat /run/nexora-storage-provision/status.json", attempt, null, allowed)
+    fun backgroundBackupStatus(
+        pairing: Pairing, operationId: String?, attempt: SshConnectAttempt, allowed: () -> Boolean,
+    ): String {
+        require(operationId == null || backupOperationId.matches(operationId))
+        val argument = operationId?.let { " $it" }.orEmpty()
+        return fixedRequest(pairing, "$backupHelper background-status$argument", attempt, null, allowed)
+    }
+
+    fun backgroundBackupSubmit(
+        pairing: Pairing, operationId: String, payload: ByteArray, attempt: SshConnectAttempt,
+        allowed: () -> Boolean, onPassword: () -> CharArray?,
+    ): String {
+        require(backupOperationId.matches(operationId) && payload.size in 1..8192)
+        check(allowed())
+        val token = UUID.randomUUID().toString().replace("-", "")
+        val prompt = "[NEXORA_SUDO_$token]"
+        val argument = Base64.getUrlEncoder().withoutPadding().encodeToString(payload)
+        val command = "/usr/bin/sudo -k -S -p '$prompt' -- $backupHelper background-submit $operationId $argument"
+        return withSession(pairing, checkNotNull(pairing.ssh), {}, attempt, separateChannelDeadline = true) { session ->
+            val channel = session.openChannel("exec") as ChannelExec
+            val deadline = timer.schedule({ attempt.close() }, 105, TimeUnit.SECONDS)
+            try {
+                channel.setCommand(command)
+                channel.setPty(false)
+                val input = channel.inputStream
+                val errors = channel.extInputStream
+                val output = channel.outputStream
+                if (!allowed()) throw backupAuthFailure(SshBackupAuthorizationFailure.Kind.CANCELLED)
+                channel.connect(CONNECT_TIMEOUT_MS)
+                readBackupAuthorization(channel, input, errors, output, prompt, allowed, onPassword)
+            } finally {
+                deadline.cancel(false)
+                attempt.close()
+                channel.disconnect()
+                session.disconnect()
+            }
+        }
+    }
+
+    private fun readBackupAuthorization(
+        channel: ChannelExec, input: InputStream, errors: InputStream, output: OutputStream,
+        prompt: String, allowed: () -> Boolean, onPassword: () -> CharArray?,
+    ): String {
+        val challenge = BackgroundSudoPrompt(prompt)
+        val body = ByteArrayOutputStream()
+        val buffer = ByteArray(4096)
+        var sent = false
+        var stderrCount = 0
+        while (true) {
+            if (!allowed()) throw backupAuthFailure(SshBackupAuthorizationFailure.Kind.CANCELLED)
+            var activity = false
+            val count = input.available().coerceAtMost(buffer.size)
+            if (count > 0) {
+                val received = input.read(buffer, 0, count)
+                if (received > 0) {
+                    if (body.size() + received > 64 * 1024) {
+                        throw backupAuthFailure(SshBackupAuthorizationFailure.Kind.UNCONFIRMED)
+                    }
+                    body.write(buffer, 0, received)
+                    activity = true
+                }
+            }
+            while (errors.available() > 0) {
+                val byte = errors.read()
+                if (byte < 0) break
+                activity = true
+                if (++stderrCount > 8192) {
+                    throw backupAuthFailure(SshBackupAuthorizationFailure.Kind.UNCONFIRMED)
+                }
+                if (!challenge.feed(byte) || body.size() != 0) continue
+                if (sent) throw backupAuthFailure(SshBackupAuthorizationFailure.Kind.REJECTED)
+                val password = onPassword() ?: throw backupAuthFailure(SshBackupAuthorizationFailure.Kind.CANCELLED)
+                try {
+                    if (!allowed()) throw backupAuthFailure(SshBackupAuthorizationFailure.Kind.CANCELLED)
+                    if (channel.isClosed) throw backupAuthFailure(SshBackupAuthorizationFailure.Kind.UNCONFIRMED)
+                    if (!output.sendBackupPassword(password)) throw backupAuthFailure(SshBackupAuthorizationFailure.Kind.REJECTED)
+                    sent = true
+                    output.close() // Send EOF after the only authorized answer. Do not close the channel.
+                } finally {
+                    password.fill('\u0000')
+                }
+            }
+            if (channel.isClosed && input.available() == 0 && errors.available() == 0) {
+                if (body.size() > 0) return body.toString(Charsets.UTF_8.name())
+                throw backupAuthFailure(when (channel.exitStatus) {
+                    -1 -> SshBackupAuthorizationFailure.Kind.UNCONFIRMED
+                    126, 127 -> SshBackupAuthorizationFailure.Kind.UNAVAILABLE
+                    1 -> if (sent) SshBackupAuthorizationFailure.Kind.REJECTED else SshBackupAuthorizationFailure.Kind.UNAVAILABLE
+                    else -> SshBackupAuthorizationFailure.Kind.UNCONFIRMED
+                })
+            }
+            if (!activity) Thread.sleep(20)
+        }
+    }
 
     private fun fixedRequest(
         pairing: Pairing, command: String, attempt: SshConnectAttempt, payload: ByteArray?, allowed: () -> Boolean,
@@ -237,6 +338,7 @@ internal class SshTransport(context: Context) {
         target: SshTarget,
         onStage: (SshStage) -> Unit,
         attempt: SshConnectAttempt,
+        separateChannelDeadline: Boolean = false,
         open: (Session) -> T,
     ): T {
         require(pairing.ssh == target)
@@ -287,9 +389,11 @@ internal class SshTransport(context: Context) {
                 true
             }
             if (authenticated != true) throw SshFailure(SshFailure.Kind.KEY_MISSING)
+            if (separateChannelDeadline) deadline.cancel(false)
             return open(session).also { opened = true }
         } catch (failure: Exception) {
-            if (failure is SshFailure || failure is SftpFailure || failure is SshUpdateUnavailable) throw failure
+            if (failure is SshFailure || failure is SftpFailure || failure is SshUpdateUnavailable ||
+                failure is SshBackupAuthorizationFailure) throw failure
             throw SshFailure(when {
                 manager.overlayNetwork(pairing) != network -> SshFailure.Kind.NO_VPN
                 pin.rejected || (failure as? JSchAlgoNegoFailException)?.algorithmName == "server_host_key" ->
@@ -308,6 +412,9 @@ internal class SshTransport(context: Context) {
 
     private companion object {
         const val CONNECT_TIMEOUT_MS = 7_000
+        const val backupHelper = "/usr/local/libexec/nexora-system-backup"
+        val backupOperationId = Regex("[0-9a-f]{32}")
+        fun backupAuthFailure(kind: SshBackupAuthorizationFailure.Kind) = SshBackupAuthorizationFailure(kind)
         val timer = Executors.newSingleThreadScheduledExecutor { task ->
             Thread(task, "Nexora SSH deadline").apply { isDaemon = true }
         }

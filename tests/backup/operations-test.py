@@ -41,8 +41,8 @@ class Operations(unittest.TestCase):
                     mock.patch.object(module.subprocess, "call", return_value=0) as command, \
                     mock.patch.object(module.subprocess, "run"):
                 self.assertEqual(module.apply({"op": "create", "description": "-literal", "retention": retention}), 0)
-                self.assertEqual(command.call_args.args[0][-9:],
-                                 ["actual-root", "create", "--print-number", "--description", "-literal",
+                self.assertEqual(command.call_args.args[0][-10:],
+                                 ["actual-root", "create", "--read-only", "--print-number", "--description", "-literal",
                                   "--cleanup-algorithm", cleanup, "--userdata", userdata])
 
     def test_state_is_private_and_reboot_reconciles(self):

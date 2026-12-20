@@ -34,6 +34,15 @@ internal data class BackupUi(
     val result: String? = null,
     val registeredBackups: List<RegisteredBackup>? = null,
     val canRunBackups: Boolean = false,
+    val helperStatus: String? = null,
+    val canRepair: Boolean = false,
+    val canManageRegisteredSettings: Boolean = false,
+    val timelineHourly: Boolean = false,
+    val canCreateSnapshot: Boolean = false,
+    val backgroundJob: BackgroundBackupJob? = null,
+    val backgroundStatus: String? = null,
+    val backgroundNotice: String? = null,
+    val awaitingPassword: Boolean = false,
 )
 
 internal data class BackupSnapshot(
@@ -56,6 +65,10 @@ internal sealed interface BackupOperation {
     data class Delete(val ids: List<Long>) : BackupOperation
     data class Compare(val id: Long) : BackupOperation
     data class RegisteredJob(val id: String, val verify: Boolean) : BackupOperation
+    data class RunSources(val ids: List<String>) : BackupOperation
+    data class ApplyRegisteredSettings(
+        val id: String, val calendar: String?, val retention: Map<String, Int>? = null,
+    ) : BackupOperation
     data object Configure : BackupOperation
     data class ApplySettings(val values: Map<String, String>) : BackupOperation
 }
@@ -73,6 +86,8 @@ private enum class SnapshotFilter(val label: String) {
     }
 }
 
+private enum class BackupPage { Overview, Settings, Advanced }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SystemBackupScreen(
@@ -81,10 +96,13 @@ internal fun SystemBackupScreen(
     onOperation: (BackupOperation) -> Unit,
     onAttach: () -> Unit = {},
     modifier: Modifier = Modifier,
+    onRepair: () -> Unit = {},
+    backupAccount: String? = null,
+    onBackupPassword: (CharArray?) -> Unit = { it?.fill('\u0000') },
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var filter by rememberSaveable { mutableStateOf(SnapshotFilter.All) }
-    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var page by rememberSaveable { mutableStateOf(BackupPage.Overview) }
     var create by remember { mutableStateOf(false) }
     var configure by remember { mutableStateOf(false) }
     var actionId by remember { mutableStateOf<Long?>(null) }
@@ -93,88 +111,80 @@ internal fun SystemBackupScreen(
     var retentionId by remember { mutableStateOf<Long?>(null) }
     var confirmDelete by remember { mutableStateOf<List<Long>>(emptyList()) }
     var selection by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var revealedOperation by rememberSaveable { mutableStateOf<String?>(null) }
     val available = state.error == null && !state.busy
     val managing = available && state.canManage
     val snapshots = remember(state.snapshots) { state.snapshots.filter { it.id > 0 }.sortedByDescending { it.id } }
     val displayed = remember(snapshots, filter) { snapshots.filter(filter::matches) }
+    val verifiedCreation = state.backgroundJob?.takeIf { it.success && it.snapshotId != null }
+    LaunchedEffect(verifiedCreation?.id) {
+        if (verifiedCreation != null && verifiedCreation.id != revealedOperation) {
+            revealedOperation = verifiedCreation.id
+            if (snapshots.none { it.id == verifiedCreation.snapshotId && filter.matches(it) }) {
+                filter = SnapshotFilter.All
+            }
+        }
+    }
     val selected = snapshots.filter { it.id in selection && it.canDelete }
     val settingsEditable = available && state.canEditSettings
-    BackHandler(enabled = showSettings || selection.isNotEmpty()) {
-        if (showSettings) showSettings = false else selection = emptySet()
+    val jobs = state.registeredBackups.orEmpty().filter { it.system == (tab == 0) }
+    val manualJobs = jobs.filter { tab != 0 || !it.local }
+    val jobsIdle = manualJobs.none { it.latest?.status in setOf("queued", "running") }
+    val canCreate = state.canCreateSnapshot && tab == 0 || available && state.canRunBackups && jobsIdle && manualJobs.isNotEmpty()
+    BackHandler(enabled = page != BackupPage.Overview || selection.isNotEmpty()) {
+        if (page != BackupPage.Overview) page = BackupPage.Overview else selection = emptySet()
     }
 
-    if (showSettings) {
-        SnapshotSettings(state.settings, state.settingValues, settingsEditable, { showSettings = false },
-            { onOperation(BackupOperation.ApplySettings(it)) }, modifier)
+    if (page == BackupPage.Settings) {
+        SnapshotSettings(state.settings, state.settingValues, settingsEditable, { page = BackupPage.Overview },
+            { onOperation(BackupOperation.ApplySettings(it)) }, modifier, system = tab == 0, jobs = jobs,
+            canEditJobs = available && state.canManageRegisteredSettings, onOperation = onOperation,
+            operationStatus = state.result, onAttach = onAttach.takeIf { state.canAttach })
+    } else if (page == BackupPage.Advanced) {
+        AdvancedBackupDetails(state, tab == 0, jobs, backupAccount, { page = BackupPage.Overview },
+            onRepair, onOperation, modifier)
     } else {
         Column(modifier.fillMaxSize().padding(horizontal = 14.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) { SectionTitle("Backup") }
-                MotionTextButton(onClick = onRefresh, enabled = !state.loading) {
-                    Text("Refresh")
-                }
-            }
             NexoraSegments(listOf("System Backup", "Server Backup"), tab, { tab = it; selection = emptySet() },
                 Modifier.fillMaxWidth())
-            if (tab == 1) {
-                LazyColumn(contentPadding = PaddingValues(vertical = 10.dp)) {
-                    item {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            state.error?.let { MetricLabel(it) }
-                            if (state.canAttach) MotionOutlinedButton(onClick = onAttach) { Text("Open operation terminal") }
-                            state.result?.let { MetricLabel(it) }
-                            RegisteredBackups(false, state.registeredBackups, state.canRunBackups, state.error != null, onOperation)
-                        }
-                    }
-                }
-            } else LazyColumn(contentPadding = PaddingValues(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                item {
-                    Text("System snapshots protect against accidental changes and problematic updates, but do not replace an independent backup.",
-                        style = MaterialTheme.typography.bodySmall)
-                }
+            LazyColumn(contentPadding = PaddingValues(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (state.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                state.error?.let { message -> item {
-                    MetricLabel(message)
-                    if (state.health.isNotEmpty()) MetricLabel("Showing the last recorded server status.")
-                } }
-                if (state.health.isNotEmpty()) item { InfoList("System snapshot health", state.health) }
+                item { BackupHealthOverview(state, tab == 0, jobs) }
                 item {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        RegisteredBackups(true, state.registeredBackups, state.canRunBackups, state.error != null, onOperation)
-                    }
+                    PrimaryButton(onClick = { create = true }, enabled = canCreate,
+                        modifier = Modifier.fillMaxWidth()) { Text("Create backup now") }
                 }
-                if (state.coverage.isNotEmpty()) item {
-                    MonitorPanel {
-                        SectionTitle("Snapshot coverage")
-                        state.coverage.forEach { MetricLabel(it) }
-                        Text("A root snapshot is not a complete bootable recovery image.",
-                            style = MaterialTheme.typography.bodySmall)
-                    }
+                if (state.backgroundStatus != null || state.backgroundNotice != null) {
+                    item { BackgroundBackupProgress(state) }
                 }
-                if (state.busy || state.result != null || state.canAttach) item {
-                    MonitorPanel {
-                        SectionTitle("Snapshot operation")
-                        if (state.busy) MetricLabel("A request is pending on the server.")
-                        state.result?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                if (state.busy || state.canAttach || jobs.any { it.latest?.status in setOf("queued", "running") }) item {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        jobs.filter { it.latest?.status in setOf("queued", "running") }.forEach { job ->
+                            MetricLabel("${job.name} · ${job.latest?.label.orEmpty()}")
+                        }
+                        state.result?.takeIf { state.busy || state.canAttach }?.let { MetricLabel(it) }
                         if (state.canAttach) MotionOutlinedButton(onClick = onAttach) { Text("Open operation terminal") }
                     }
+                } else if (!state.canRepair && state.result != null) item {
+                    MetricLabel(state.result)
                 }
-                if (state.canManage) item {
-                    PrimaryButton(onClick = { create = true }, enabled = managing, modifier = Modifier.fillMaxWidth()) {
-                        Text("Create system snapshot")
-                    }
+                if (state.canRepair) item {
+                    state.helperStatus?.let { MetricLabel(it) }
+                    MotionOutlinedButton(onClick = { page = BackupPage.Advanced }) { Text("Repair backup helper") }
                 }
-                if (state.canConfigure) item {
-                    PrimaryButton(onClick = { configure = true }, enabled = available, modifier = Modifier.fillMaxWidth()) {
+                if (state.canConfigure && tab == 0) item {
+                    MotionOutlinedButton(onClick = { configure = true }, enabled = available) {
                         Text("Configure system snapshots")
                     }
                 }
-                if (state.settings.isNotEmpty() || state.canEditSettings) item {
-                    MonitorPanel {
-                        SectionTitle("Snapshot settings")
-                        MotionTextButton(onClick = { showSettings = true }) { Text("Open snapshot settings") }
+                item {
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        MotionTextButton(onClick = { page = BackupPage.Settings }) { Text("Settings") }
+                        MotionTextButton(onClick = { page = BackupPage.Advanced }) { Text("Advanced details") }
+                        MotionTextButton(onClick = onRefresh, enabled = !state.loading) { Text("Refresh") }
                     }
                 }
+                if (tab == 1) return@LazyColumn
                 if (snapshots.isNotEmpty() || state.canManage) item {
                     SectionTitle("Restore points")
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -196,7 +206,7 @@ internal fun SystemBackupScreen(
                     item { MetricLabel("No matching restore points.") }
                 }
                 items(displayed, key = BackupSnapshot::id) { snapshot ->
-                    MonitorPanel {
+                    Column {
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                             if (managing && snapshot.canDelete) Checkbox(
                                 checked = snapshot.id in selection,
@@ -205,28 +215,26 @@ internal fun SystemBackupScreen(
                                 },
                             )
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(snapshot.title, style = MaterialTheme.typography.titleSmall)
-                                MetricLabel("#${snapshot.id} · ${snapshot.created}")
-                                MetricLabel("${snapshot.type} · ${snapshot.classification} · ${snapshot.cleanup}")
-                                snapshot.exclusive?.let { MetricLabel("Exclusive space · $it") }
+                                val title = if (snapshot.isTimeline && state.timelineHourly)
+                                    "Hourly snapshot" else snapshot.title
+                                Text(title, style = MaterialTheme.typography.titleSmall)
+                                MetricLabel("#${snapshot.id} · ${snapshot.created} · ${snapshot.classification}")
                             }
                             MotionIconButton(onClick = { actionId = snapshot.id }) {
                                 Icon(painterResource(R.drawable.ic_more), "Restore point ${snapshot.id} actions", Modifier.size(20.dp))
                             }
                         }
+                        HorizontalDivider()
                     }
                 }
             }
         }
     }
 
-    if (create && managing) SnapshotDescriptionSheet(
-        title = "Create system snapshot", initialDescription = "", retention = true,
-        onDismiss = { create = false }, submit = { description, retention ->
-            create = false
-            onOperation(BackupOperation.Create(description, retention))
-        },
-    )
+    if (create && canCreate) ManualBackupSheet(system = tab == 0, canSnapshot = state.canCreateSnapshot,
+        jobs = manualJobs.takeIf { state.canRunBackups && jobsIdle }.orEmpty(), onDismiss = { create = false },
+        onOperation = { operation -> create = false; onOperation(operation) })
+    if (state.awaitingPassword) BackupAdministratorDialog(backupAccount, onBackupPassword)
     if (configure && state.canConfigure && available) NexoraDialog(
         onDismissRequest = { configure = false },
         title = { Text("Configure system snapshots?") },
@@ -294,4 +302,8 @@ internal fun SystemBackupScreen(
         }
 }
 
-internal val BackupSnapshot.title: String get() = description.ifBlank { "Snapshot #$id" }
+private val BackupSnapshot.isTimeline get() =
+    cleanup.equals("timeline", true) || classification.equals("Automatic", true)
+
+internal val BackupSnapshot.title: String get() = if (isTimeline) "Automatic snapshot"
+    else description.takeUnless { it.isBlank() || it == "No description" } ?: "Snapshot #$id"

@@ -54,6 +54,41 @@ class CollectorTest(unittest.TestCase):
 
         self.assertEqual(collector.collect(run, free)["status"], "failed")
 
+    def test_coverage_keeps_real_exclusions_and_omits_transient_mounts(self):
+        def run(*args):
+            if args[0] == "/usr/bin/findmnt":
+                data = json.loads(mount())
+                for target, filesystem, root in (
+                    ("/var/lib/systemd/inaccessible", "tmpfs", "/"),
+                    ("/var/lib/containers/storage/overlay/abc/merged", "overlay", "/"),
+                    ("/var/tmp/systemd-private-collector", "ext4", "/private"),
+                    ("/run/credentials/collector.service", "ramfs", "/"),
+                    ("/run/media/Archive", "btrfs", "/archive"),
+                    ("/home", "btrfs", "/@home"),
+                    ("/data", "ext4", "/"),
+                    ("/.snapshots", "btrfs", "/snapshots"),
+                    ("/proc", "proc", "/"),
+                ):
+                    data["filesystems"].append({"target": target, "fstype": filesystem, "fsroot": root})
+                data["filesystems"].append({"target": "/var/lib/private/collector", "fstype": "btrfs",
+                                            "fsroot": "/@/var/lib/collector", "uuid": "fixture-root",
+                                            "options": "rw,subvolid=256"})
+                return json.dumps(data)
+            return "\n".join((
+                "ID 257 gen 30 top level 256 path @/var/lib/containers",
+                "ID 258 gen 31 top level 256 path @/tmp/cache",
+                "ID 259 gen 32 top level 256 path @/.snapshots",
+                "ID 260 gen 33 top level 256 path @/run/systemd",
+            ))
+
+        _, coverage = collector.mounts(run, free)
+        self.assertEqual([(row["mount_point"], row["kind"]) for row in coverage], [
+            ("/boot", "mount"), ("/data", "mount"), ("/home", "mount"),
+            ("/run/media/Archive", "mount"), ("/var/lib/containers", "nested_subvolume"),
+        ])
+        self.assertIsNone(coverage[1]["subvolume"])
+        self.assertEqual(coverage[2]["subvolume"], "/@home")
+
     def test_root_inventory_excludes_live_entry_and_marks_real_failures(self):
         def run(*args):
             if args[0] == "/usr/bin/findmnt":
@@ -80,13 +115,16 @@ class CollectorTest(unittest.TestCase):
                     "root,/,5,no,no,post,4,2026-01-03 08:10:00,root,1024,number,after,nexora=update\n"
                 )
             if args[-1].endswith(".timer"):
-                return "LoadState=loaded\nActiveState=active\nNextElapseUSecRealtime=Sat 2026-01-03 09:00:00 UTC\n"
+                return ("LoadState=loaded\nActiveState=active\n"
+                        "NextElapseUSecRealtime=Sat 2026-01-03 09:00:00 UTC\n"
+                        "TimersCalendar={ OnCalendar=*-*-* *:00:00 ; next_elapse=Sat 2026-01-03 09:00:00 UTC }\n")
             if args[-1] == "snapper-cleanup.service":
                 return "LoadState=loaded\nActiveState=failed\nResult=exit-code\n"
             return "LoadState=loaded\nActiveState=inactive\nResult=success\n"
 
         report = collector.collect(run, free)
         self.assertEqual(report["status"], "failed")
+        self.assertTrue(report["root_config_verified"])
         self.assertEqual(report["cleanup_service"], "failed")
         self.assertEqual(report["snapshot_count"], 5)
         self.assertEqual([row["classification"] for row in report["snapshots"]],
@@ -98,6 +136,7 @@ class CollectorTest(unittest.TestCase):
                          ["/boot", "/var/lib/containers"])
         self.assertNotIn("PRIVATE_SETTING", report["settings"])
         self.assertIsNotNone(report["next_snapshot_ms"])
+        self.assertEqual(report["timeline_interval"], "hourly")
         self.assertIsNone(report["last_attempt_ms"])
 
     def test_cron_and_unknown_timer_state_are_not_reported_as_disabled(self):
@@ -105,6 +144,8 @@ class CollectorTest(unittest.TestCase):
         self.assertIsNone(collector.effective_schedule(settings, ("TIMELINE_CREATE",), {}))
         self.assertIsNone(collector.effective_schedule(settings, ("TIMELINE_CREATE",), {"ActiveState": "inactive"}))
         self.assertFalse(collector.effective_schedule({"TIMELINE_CREATE": "no"}, ("TIMELINE_CREATE",), {}))
+        self.assertIsNone(collector.hourly_interval({"TimersCalendar": "{ OnCalendar=*-*-* 01:00:00 ; next_elapse= }"}, True))
+        self.assertIsNone(collector.hourly_interval({"TimersCalendar": "{ OnCalendar=hourly ; next_elapse= }"}, None))
 
 
 if __name__ == "__main__":

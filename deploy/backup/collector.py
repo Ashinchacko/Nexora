@@ -24,7 +24,12 @@ SETTING_KEYS = frozenset({
     "TIMELINE_LIMIT_DAILY", "TIMELINE_LIMIT_WEEKLY", "TIMELINE_LIMIT_MONTHLY",
     "TIMELINE_LIMIT_QUARTERLY", "TIMELINE_LIMIT_YEARLY", "SPACE_LIMIT", "FREE_LIMIT", "QGROUP",
 })
-SYSTEM_PATHS = ("/boot", "/efi", "/var", "/home", "/usr", "/etc", "/opt", "/srv", "/Storage", "/mnt")
+VIRTUAL_FILESYSTEMS = frozenset({
+    "autofs", "bpf", "cgroup", "cgroup2", "configfs", "debugfs", "devpts", "devtmpfs",
+    "efivarfs", "fusectl", "hugetlbfs", "mqueue", "none", "nsfs", "overlay", "proc",
+    "pstore", "ramfs", "rpc_pipefs", "securityfs", "sysfs", "tmpfs", "tracefs",
+})
+TRANSIENT_PATHS = ("/dev", "/proc", "/sys", "/tmp", "/var/tmp")
 MAX_REPLY = 2 * 1024 * 1024
 
 
@@ -97,6 +102,21 @@ def below(path, anchor):
     return path == anchor or path.startswith(anchor.rstrip("/") + "/")
 
 
+def relevant_coverage(path, filesystem):
+    return (isinstance(path, str) and path.startswith("/") and path != "/" and bool(filesystem)
+            and filesystem not in VIRTUAL_FILESYSTEMS
+            and not any(below(path, prefix) for prefix in TRANSIENT_PATHS)
+            and (not below(path, "/run") or below(path, "/run/media"))
+            and not any(part == ".snapshots" or part.startswith("systemd-private-")
+                        for part in path.split("/")))
+
+
+def mount_subvolume(row):
+    options = dict(token.split("=", 1) for token in (row.get("options") or "").split(",")
+                   if "=" in token)
+    return integer(options.get("subvolid"))
+
+
 def mounts(run, filesystem_stat):
     data = json.loads(run("/usr/bin/findmnt", "--list", "--json", "--output", "TARGET,FSTYPE,FSROOT,UUID,OPTIONS"))
     rows = data["filesystems"]
@@ -104,24 +124,27 @@ def mounts(run, filesystem_stat):
     if len(match) != 1 or not match[0].get("fstype"):
         raise Unavailable("The root mount could not be identified.")
     source = match[0]
-    options = dict(token.split("=", 1) for token in (source.get("options") or "").split(",")
-                   if "=" in token)
     space = filesystem_stat("/")
     root = {
         "filesystem": text(source.get("fstype")),
         "mount_point": "/",
         "uuid": text(source.get("uuid")),
         "subvolume": text(source.get("fsroot")) if source["fstype"] == "btrfs" else None,
-        "subvolume_id": integer(options.get("subvolid")),
+        "subvolume_id": mount_subvolume(source),
         "free_bytes": space.f_frsize * space.f_bavail,
     }
     coverage = {}
     for row in rows:
-        path = text(row.get("target"))
-        if path and any(below(path, prefix) for prefix in SYSTEM_PATHS):
+        path, filesystem = row.get("target"), text(row.get("fstype"))
+        if relevant_coverage(path, filesystem):
+            if (filesystem == root["filesystem"] == "btrfs" and root["uuid"]
+                    and row.get("uuid") == root["uuid"] and root["subvolume_id"] is not None
+                    and mount_subvolume(row) == root["subvolume_id"]):
+                # A bind within the same subvolume is already covered through its backing path.
+                continue
             coverage[path] = {
-                "mount_point": path, "filesystem": text(row.get("fstype")),
-                "subvolume": text(row.get("fsroot")), "kind": "mount",
+                "mount_point": text(path), "filesystem": filesystem,
+                "subvolume": text(row.get("fsroot")) if filesystem == "btrfs" else None, "kind": "mount",
             }
     if root["filesystem"] == "btrfs" and root["subvolume"]:
         try:
@@ -130,10 +153,9 @@ def mounts(run, filesystem_stat):
                 if match:
                     path = "/" + match.group(1).removeprefix("<FS_TREE>/").lstrip("/")
                     relative = path.removeprefix(root["subvolume"].rstrip("/"))
-                    if path != root["subvolume"] and below(path, root["subvolume"]) and \
-                            not below(relative, "/.snapshots") and relative not in coverage:
-                        coverage[relative] = {"mount_point": relative, "filesystem": "btrfs",
-                                              "subvolume": path, "kind": "nested_subvolume"}
+                    if below(path, root["subvolume"]) and relevant_coverage(relative, "btrfs") and relative not in coverage:
+                        coverage[relative] = {"mount_point": text(relative), "filesystem": "btrfs",
+                                              "subvolume": text(path), "kind": "nested_subvolume"}
         except (OSError, Unavailable):
             pass
     return root, sorted(coverage.values(), key=lambda row: row["mount_point"])[:250]
@@ -200,13 +222,23 @@ def effective_schedule(settings, switches, timer):
     return None
 
 
+def hourly_interval(timer, automatic):
+    calendars = re.findall(r"\bOnCalendar=([^;{}]+)", timer.get("TimersCalendar", ""))
+    if automatic is True and len(calendars) == 1 and calendars[0].strip() in {
+        "hourly", "*-*-* *:00:00", "*-*-* *:00:00 UTC",
+    }:
+        return "hourly"
+    return None
+
+
 def collect(run=command, filesystem_stat=os.statvfs):
     report = dict.fromkeys(("root", "config", "automatic_snapshots", "automatic_cleanup",
                             "next_snapshot_ms", "last_attempt_ms", "last_success_ms",
                             "exclusive_bytes", "timeline_service", "cleanup_service", "error",
-                            "snapshot_count", "quota_accounting"))
+                            "snapshot_count", "quota_accounting", "timeline_interval"))
     report.update(generated_at_ms=time.time_ns() // 1_000_000, status="not_configured",
-                  coverage=[], snapshots=[], settings={}, snapshots_truncated=False)
+                  coverage=[], snapshots=[], settings={}, snapshots_truncated=False,
+                  root_config_verified=False)
     try:
         report["root"], report["coverage"] = mounts(run, filesystem_stat)
         if report["root"]["filesystem"] != "btrfs":
@@ -227,6 +259,7 @@ def collect(run=command, filesystem_stat=os.statvfs):
                     if row.get("key") in SETTING_KEYS and row.get("value") is not None}
         if settings.get("SUBVOLUME") != "/" or settings.get("FSTYPE") != "btrfs":
             raise Unavailable("The Snapper configuration does not match the Btrfs root.")
+        report["root_config_verified"] = True
         report["settings"] = settings
         rows = snapper_rows(run, "--config", name, "list")
         history = snapshots(rows)
@@ -240,10 +273,11 @@ def collect(run=command, filesystem_stat=os.statvfs):
         for action, switches in (("timeline", ("TIMELINE_CREATE",)),
                                  ("cleanup", ("TIMELINE_CLEANUP", "NUMBER_CLEANUP"))):
             timer = properties(run, f"snapper-{action}.timer", "LoadState", "ActiveState",
-                               "NextElapseUSecRealtime")
+                               "NextElapseUSecRealtime", "TimersCalendar")
             automatic = effective_schedule(settings, switches, timer)
             if action == "timeline" and automatic is True:
                 report["next_snapshot_ms"] = stamp(timer.get("NextElapseUSecRealtime"))
+                report["timeline_interval"] = hourly_interval(timer, automatic)
             report["automatic_snapshots" if action == "timeline" else "automatic_cleanup"] = automatic
             service = properties(run, f"snapper-{action}.service", "LoadState", "ActiveState", "Result")
             if service and automatic is True:

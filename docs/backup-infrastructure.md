@@ -10,7 +10,11 @@ The optional Arch installer stage registers sources after storage and Snapper se
 
 The root policy is stored at `/etc/nexora/backup-jobs.json`. Restic password files are root-only under `/etc/nexora/backup-secrets`. Keep an offline copy of the Restic recovery credential and the independently managed LUKS recovery material before relying on these jobs. Android and the Go service receive metadata only. The installer preserves native Snapper jobs, and the new timers run independently of Android and NetBird.
 
-On the paired phone, open **Backup**. Jobs covering `/` appear under **System Backup** and other approved paths appear under **Server Backup**. The app displays the schedule, last successful run, latest status, and recent history. Enrolled SSH users can request a run or verification through the existing interactive operation terminal and normal Linux sudo. A queued request and its completed backup have separate statuses. The app reports observed failures, low space, and successful manual runs through the existing notification ledger.
+On the paired phone, open **Backup**. Jobs covering `/` appear under **System Backup** and other approved paths appear under **Server Backup**. **Create backup now** can run a selected source or all registered Server Backup sources. Enrolled users authorize creation directly on the Backup page through a dedicated SSH sudo session. The durable operation reports its stage and records the result of each selected source. An independent backup is complete only when its existing runner verifies the destination artifact. [Standalone helper repair](system-backup.md#repair-an-existing-installation)
+
+**Backup settings** can enable, disable or change registered schedules. Managed local snapshots also support retention counts and presets. Independent backup destinations come from administrator-approved registrations. Creating a repository, replacing a destination or configuring independent pruning still requires server-side administration.
+
+On servers with the separate Nexora Discover deployment, an enrolled Immich database backup can use its existing rootless PostgreSQL worker. Its schedule remains in Discover. The configuration is listed separately when its exact project directory is already a registered encrypted Restic source. Manual operations follow those approved scopes and do not add container images or media directories.
 
 ## Recovery
 
@@ -20,4 +24,4 @@ On a rescue system, unlock and mount the destination using its separately retain
 
 For Restic, use the recorded repository and recovery password with the official Restic client. Use `restic snapshots` to identify the needed snapshot, then restore selected files into a new recovery directory. Verify the result there before copying it to the intended destination.
 
-Interrupted jobs appear in history. A new attempt revalidates the source, destination and last verified artifact before proceeding. Btrfs partial receives stay unpublished and need administrator review. The current Android screen has no source or schedule editor, file restore, or recovery export. Discover-managed Immich and its application-specific PostgreSQL and configuration protection still require integration with the separate Discover branch.
+Interrupted jobs appear in history. A new attempt revalidates the source, destination and last verified artifact before proceeding. Btrfs partial receives stay unpublished and need administrator review. In-app source registration, recovery export and file restore are pending.
