@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/raid-wipe-adb | A015 reconnected after release, started 2026-12-20 20:22 UTC | NEXORA_CONTEXT.md (standalone drive wipe verification sentence only) | codex/raid-decommission | Active | 2026-12-20 20:22 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 20:22 UTC Codex/raid-wipe-adb verified A015 installation and launch of the final Wipe drive APK after reconnect. Paired walkthrough awaits Android device credentials. Handoff published at 21a7c6df04f0d3bd9f2bdaee788dcd3304e54f41 on codex/raid-decommission. Reservation released.
 - 2026-12-20 20:21 UTC Codex/raid-counts published e722d7328380da26ff8ba1523422f4d85c664cdd on codex/raid-decommission. Added typed standalone drive wipe and updated the RAID 0/1/10 member-count rules. 51 storage fixtures, 217 Android JVM tests, debug assembly, and tests, vet and builds for both Go source variants passed. Deployed the wipe helper and inventory-only backend patch, verified HTTPS, read-only report, and a disposable GPT/ext4 loop wipe. The A015 ran the earlier count-correction APK and disconnected before the wipe APK installation. No live physical drive was wiped. Reservation released.
 - 2026-12-20 20:14 UTC Codex/ship-files-menu published 180006576cdcf1f1d4f55edae60f2883a606456e on codex/admin-files-system-backup. Direct Delete routes eligible Root and Temp items to the installed sudo review, hidden files have a header toggle, and directory access banners were removed. Android debug assembly, 235 JVM tests and 19 helper tests passed. No connected A015 for testing. Reservation released.
 - 2026-12-20 20:07 UTC Codex/ship-admin-files published 504392aba1eb20199efc0ec0a9f9b780ce969a99 on codex/admin-files-system-backup. Integrated System-only Backup and compact provisioning with pinned-SSH administrator Files, ACLs, mount-root permissions, folder uploads and persistent ZIP extraction. Android debug assembly, 234 JVM tests, 79 Files tests, Go checks, Backup, Discover, storage and installer fixtures passed. A015 installed and launched. Enrolled the live helper through operator sudo and verified a phone-authorized file created directly under /. Pinned NetBird upload resume, ZIP extraction and original job lookup passed on disposable Home data. General Storage was removed by the operator. Temp root grant, remaining destructive phone checks and real reboot remain unverified. Reservation released.
