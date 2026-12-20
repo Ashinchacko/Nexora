@@ -964,6 +964,14 @@ configure_backup() {
     fi
 }
 
+configure_backup_infrastructure() {
+    local source_dir
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    if ! as_root /usr/bin/bash "$source_dir/deploy/backup/infra/install.sh" "$@" <&3; then
+        printf '%s\n' 'Independent Backup setup or startup was incomplete. Nexora installation continues.' >&2
+    fi
+}
+
 enroll_backup_ssh() {
     [[ -n $pairing_ssh ]] || return 0
     local source_dir account
@@ -1040,11 +1048,13 @@ main() {
     show_summary
     configure_storage || return 1
     configure_backup || return 1
+    configure_backup_infrastructure || return 1
     configure_ssh_terminal || return 1
     enroll_backup_ssh || return 1
     configure_system_updates || return 1
     setup_tls defer-qr || return 1
     deploy_backend || return 1
+    configure_backup_infrastructure --initial
     return "$result"
 }
 

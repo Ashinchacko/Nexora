@@ -1,0 +1,16 @@
+[Unit]
+Description=Nexora registered backup %i
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemd-inhibit --what=shutdown --mode=block "--who=Nexora Backup" "--why=Backup in progress" /usr/bin/python3 -I -B /usr/local/libexec/nexora-backup-infra/engine.py run %i
+UMask=0077
+TimeoutStartSec=infinity
+TimeoutStopSec=30s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX

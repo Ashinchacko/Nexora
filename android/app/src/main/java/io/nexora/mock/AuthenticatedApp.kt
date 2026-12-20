@@ -161,6 +161,20 @@ internal fun AuthenticatedApp(
             }
             send("$code:${System.currentTimeMillis() / 60_000}", type, System.currentTimeMillis(), report.alert, ongoing)
         }
+        report?.ui?.registeredBackups.orEmpty().forEach { job ->
+            val run = job.latest ?: return@forEach
+            val finished = run.finished ?: run.started?.takeIf { run.status == "interrupted" } ?: return@forEach
+            if (run.status == "failed" || run.status == "interrupted") {
+                val type = if (run.error in setOf("destination_full", "insufficient_space")) {
+                    ServerEventType.BACKUP_LOW_SPACE
+                } else ServerEventType.BACKUP_FAILED
+                send("registered:${job.id}:${run.id}", type, finished,
+                    "${job.name}: ${run.detail ?: run.label}")
+            } else if (run.status == "succeeded" && run.manual) {
+                send("registered:${job.id}:${run.id}", ServerEventType.BACKUP_COMPLETED, finished,
+                    "${job.name}: ${run.label}")
+            }
+        }
         val job = systemBackup.jobs?.job ?: return@LaunchedEffect
         val finished = job.finished ?: return@LaunchedEffect
         if (systemBackup.checked && systemBackup.jobs?.error == null && job.operation == "create") {

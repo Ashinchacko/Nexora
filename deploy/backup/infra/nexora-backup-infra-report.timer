@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Nexora backup metadata independently of Android
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=45s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

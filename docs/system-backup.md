@@ -10,7 +10,7 @@ The installer separately offers interactive operation enrollment for the paired 
 
 ## Operations
 
-The Backup page lists the measured root filesystem, Snapper status, coverage, and observed restore points. System Backup is the default tab, and Server Backup shows Coming soon. The metadata collector runs independently of the phone and periodically publishes a bounded report readable by the unprivileged Go service. The report excludes snapshot file contents. Unavailable measurements remain unavailable. [Arch Snapper setup](https://wiki.archlinux.org/title/Snapper)
+The Backup page lists the measured root filesystem, Snapper status, coverage, and observed restore points. System Backup is the default tab. Server Backup shows approved backup jobs for additional volumes and folders. The metadata collector runs independently of the phone and periodically publishes a bounded report readable by the unprivileged Go service. The report excludes snapshot file contents. Unavailable measurements remain unavailable. [Backup infrastructure setup and recovery](backup-infrastructure.md)
 
 Create, edit, configure, compare, and delete requests open a persistent SSH job. Use **Open operation terminal** to respond to Linux sudo and installer prompts. Detaching leaves the job on the server. The app reads its recorded result after reconnecting. Configuration, retention and delete operations are checked before acting. Deletion excludes the live root, mounted snapshots, current or default snapshots, and pre/post pairs. Comparison returns aggregate change counts from Snapper. It has an output and time limit and stores no file paths.
 

@@ -54,6 +54,8 @@ def parsed_request(body):
         "retention": {"op", "id", "retention"},
         "delete": {"op", "ids"},
         "compare": {"op", "id"},
+        "run_backup": {"op", "job"},
+        "verify_backup": {"op", "job"},
         "settings": {"op", "settings"},
         "configure": {"op"},
     }
@@ -67,6 +69,9 @@ def parsed_request(body):
             raise Unavailable("Invalid snapshot description.")
     if "retention" in value and (not isinstance(value["retention"], str) or value["retention"] not in RETENTION):
         raise Unavailable("Invalid snapshot retention.")
+    if "job" in value and (not isinstance(value["job"], str) or
+                           not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", value["job"])):
+        raise Unavailable("Invalid registered backup ID.")
     if "ids" in value or "id" in value:
         ids = value.get("ids", [value.get("id")])
         if not isinstance(ids, list) or not 1 <= len(ids) <= 32 or any(
@@ -306,6 +311,13 @@ def comparison(config, identifier):
 
 
 def apply(value):
+    if value["op"] in {"run_backup", "verify_backup"}:
+        action = "run" if value["op"] == "run_backup" else "verify"
+        helper = "/usr/local/libexec/nexora-backup-infra/engine.py"
+        if run(["/usr/bin/python3", "-I", "-B", helper, "validate", value["job"]]).returncode:
+            raise Unavailable("This backup job is no longer configured.")
+        prefix = "nexora-backup-manual@" if action == "run" else "nexora-backup-verify@"
+        return subprocess.call(["/usr/bin/systemctl", "start", "--no-block", prefix + value["job"] + ".service"])
     if value["op"] == "configure":
         code = subprocess.call(["/usr/bin/systemd-inhibit", "--what=shutdown", "--mode=block",
                                 "--who=Nexora System Backup", "--why=Snapper setup",

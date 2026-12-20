@@ -1,0 +1,15 @@
+[Unit]
+Description=Publish Nexora backup metadata
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/nexora-backup-infra/engine.py report
+UMask=0077
+TimeoutStartSec=80s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX

@@ -32,6 +32,8 @@ internal data class BackupUi(
     val canAttach: Boolean = false,
     val busy: Boolean = false,
     val result: String? = null,
+    val registeredBackups: List<RegisteredBackup>? = null,
+    val canRunBackups: Boolean = false,
 )
 
 internal data class BackupSnapshot(
@@ -53,6 +55,7 @@ internal sealed interface BackupOperation {
     data class SetRetention(val id: Long, val retention: BackupRetention) : BackupOperation
     data class Delete(val ids: List<Long>) : BackupOperation
     data class Compare(val id: Long) : BackupOperation
+    data class RegisteredJob(val id: String, val verify: Boolean) : BackupOperation
     data object Configure : BackupOperation
     data class ApplySettings(val values: Map<String, String>) : BackupOperation
 }
@@ -107,14 +110,23 @@ internal fun SystemBackupScreen(
         Column(modifier.fillMaxSize().padding(horizontal = 14.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { SectionTitle("Backup") }
-                if (tab == 0) MotionTextButton(onClick = onRefresh, enabled = !state.loading) {
+                MotionTextButton(onClick = onRefresh, enabled = !state.loading) {
                     Text("Refresh")
                 }
             }
             NexoraSegments(listOf("System Backup", "Server Backup"), tab, { tab = it; selection = emptySet() },
                 Modifier.fillMaxWidth())
             if (tab == 1) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { MetricLabel("Coming soon") }
+                LazyColumn(contentPadding = PaddingValues(vertical = 10.dp)) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            state.error?.let { MetricLabel(it) }
+                            if (state.canAttach) MotionOutlinedButton(onClick = onAttach) { Text("Open operation terminal") }
+                            state.result?.let { MetricLabel(it) }
+                            RegisteredBackups(false, state.registeredBackups, state.canRunBackups, state.error != null, onOperation)
+                        }
+                    }
+                }
             } else LazyColumn(contentPadding = PaddingValues(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
                     Text("System snapshots protect against accidental changes and problematic updates, but do not replace an independent backup.",
@@ -126,6 +138,11 @@ internal fun SystemBackupScreen(
                     if (state.health.isNotEmpty()) MetricLabel("Showing the last recorded server status.")
                 } }
                 if (state.health.isNotEmpty()) item { InfoList("System snapshot health", state.health) }
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        RegisteredBackups(true, state.registeredBackups, state.canRunBackups, state.error != null, onOperation)
+                    }
+                }
                 if (state.coverage.isNotEmpty()) item {
                     MonitorPanel {
                         SectionTitle("Snapshot coverage")

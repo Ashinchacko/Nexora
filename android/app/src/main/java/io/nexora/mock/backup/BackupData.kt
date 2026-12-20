@@ -96,7 +96,10 @@ internal data class BackupReport(
             return BackupReport(BackupUi(health, coverage, snapshots,
                 settings = settings.map { (key, value) -> requireNotNull(settingNames[key]) to value } +
                     ("Quota accounting" to data.switchLabel("quota_accounting")),
-                settingValues = settings.filterValues { it != "Unavailable" }, loading = false, result = notice),
+                settingValues = settings.filterValues { it != "Unavailable" }, loading = false, result = notice,
+                registeredBackups = data.optJSONObject("independent")?.let { value ->
+                    runCatching { decodeRegisteredBackups(value) }.getOrNull()
+                }),
                 status, filesystem, alert, code, data.optBoolean("upgrade_restore_supported"))
         }
     }
@@ -117,6 +120,7 @@ internal data class BackupJob(val id: String, val state: String, val operation: 
     val success get() = state == "succeeded" && exitStatus == 0
     val result get() = when {
         active -> "Snapshot operation is active. Open its terminal to respond to sudo or installer prompts."
+        success && operation in setOf("run_backup", "verify_backup") -> "Request accepted. Check the job report for the result."
         success -> summary ?: "The server recorded a successful snapshot operation."
         state == "failed" -> "The server recorded a failed snapshot operation${exitStatus?.let { " (exit $it)" }.orEmpty()}."
         state == "interrupted" -> "The server restarted during the snapshot operation."
@@ -145,6 +149,10 @@ internal fun BackupOperation.payload(): ByteArray = JSONObject().apply {
         is BackupOperation.SetRetention -> { put("op", "retention"); put("id", operation.id); retention(operation.retention) }
         is BackupOperation.Delete -> { put("op", "delete"); put("ids", JSONArray(operation.ids)) }
         is BackupOperation.Compare -> { put("op", "compare"); put("id", operation.id) }
+        is BackupOperation.RegisteredJob -> {
+            put("op", if (operation.verify) "verify_backup" else "run_backup")
+            put("job", operation.id)
+        }
         BackupOperation.Configure -> put("op", "configure")
         is BackupOperation.ApplySettings -> { put("op", "settings"); put("settings", JSONObject(operation.values)) }
     }

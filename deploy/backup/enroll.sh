@@ -11,7 +11,9 @@ confirm() {
 }
 
 [[ $EUID == 0 && $# == 1 && $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail 'Specify one local Linux account as root.'
-[[ $(findmnt --noheadings --output FSTYPE --mountpoint /) == btrfs ]] || exit 0
+if [[ $(findmnt --noheadings --output FSTYPE --mountpoint /) != btrfs && ! -f /etc/nexora/backup-jobs.json ]]; then
+    exit 0
+fi
 account=$1
 record=$(getent -s files passwd "$account") || fail 'The SSH account must be local.'
 IFS=: read -r name _ uid _ _ home _ <<< "$record"

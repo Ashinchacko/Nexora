@@ -14,6 +14,7 @@ import (
 
 const backupReportPath = "/run/nexora-backup/status.json"
 const backupReportLimit = 512 * 1024
+const independentBackupReportPath = "/run/nexora-backup-infra/status.json"
 
 func (a *api) backupRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/backup", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
@@ -21,7 +22,9 @@ func (a *api) backupRoutes(mux *http.ServeMux) {
 			apiError(w, http.StatusBadRequest, "invalid_query")
 			return
 		}
-		if report := readBackupReport(backupReportPath, a.now()); report != nil {
+		now := a.now()
+		independent := readBackupReport(independentBackupReportPath, now)
+		if report := readBackupReport(backupReportPath, now); report != nil {
 			var metadata map[string]json.RawMessage
 			if json.Unmarshal(report, &metadata) == nil && metadata != nil {
 				metadata["upgrade_restore_supported"] = json.RawMessage("false")
@@ -30,6 +33,9 @@ func (a *api) backupRoutes(mux *http.ServeMux) {
 					helper.Uid == 0 && helper.Mode&unix.S_IFMT == unix.S_IFREG && helper.Mode&0o022 == 0 &&
 					helper.Mode&0o111 != 0 {
 					metadata["upgrade_restore_supported"] = json.RawMessage("true")
+				}
+				if independent != nil && len(report)+len(independent) < backupReportLimit-1024 {
+					metadata["independent"] = independent
 				}
 				reply(w, http.StatusOK, metadata)
 				return
@@ -40,9 +46,13 @@ func (a *api) backupRoutes(mux *http.ServeMux) {
 		if filesystem != "" && filesystem != "btrfs" {
 			status = "unsupported"
 		}
-		reply(w, http.StatusOK, map[string]any{
+		result := map[string]any{
 			"status": status, "root": map[string]string{"filesystem": filesystem, "mount_point": "/"},
-		})
+		}
+		if independent != nil {
+			result["independent"] = independent
+		}
+		reply(w, http.StatusOK, result)
 	}))
 }
 

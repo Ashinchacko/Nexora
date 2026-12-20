@@ -54,8 +54,9 @@ internal data class BackupState(
                     report.status in setOf("not_configured", "unavailable"),
                 canEditSettings = canOperate && report?.configured == true,
                 canAttach = hasAccess && job?.active == true,
+                canRunBackups = canOperate && report?.ui?.registeredBackups != null,
                 busy = busy,
-                result = if (submitting) "Submitting the snapshot request…"
+                result = if (submitting) "Submitting the backup request…"
                     else transportError ?: jobs?.error ?: job?.result ?: report?.ui?.result,
             )
         }
@@ -114,6 +115,9 @@ internal class SystemBackupModel(application: Application) : AndroidViewModel(ap
             is BackupOperation.Delete -> view.canManage && operation.ids.isNotEmpty() &&
                 operation.ids.all { id -> view.snapshots.any { it.id == id && it.canDelete } }
             is BackupOperation.Compare -> view.canManage && view.snapshots.any { it.id == operation.id }
+            is BackupOperation.RegisteredJob -> view.canRunBackups && view.registeredBackups.orEmpty().any {
+                it.id == operation.id && it.latest?.status != "running" && (!operation.verify || !it.local)
+            }
             is BackupOperation.Create -> view.canManage
         }
         if (!valid(active) || !allowed) return
@@ -154,8 +158,9 @@ internal class SystemBackupModel(application: Application) : AndroidViewModel(ap
                     else "System Backup information could not be refreshed. Cached readings may be stale.")
             }
         }
-        if (!interactive || !valid(active) || active.pairing.ssh == null ||
-            mutable.value.report?.filesystem != "btrfs") return
+        if (!interactive || !valid(active) || active.pairing.ssh == null) return
+        val report = mutable.value.report
+        if (report?.filesystem != "btrfs" && report?.ui?.registeredBackups.isNullOrEmpty()) return
         val before = mutable.value.jobs?.job
         try {
             val jobs = connect(active, SshBackupCommand.Status)
