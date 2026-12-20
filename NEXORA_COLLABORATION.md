@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | Merge native SFTP into master (2026-12-20 07:13:05 UTC) | NEXORA_CONTEXT.md, Android Files and SSH integration paths on master | codex/native-sftp | Integration verification | 2026-12-20 07:13:05 UTC |
 
 ## Handle conflicts
 
