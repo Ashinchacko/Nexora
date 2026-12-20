@@ -2,6 +2,8 @@ package io.nexora.mock.ssh
 
 import android.content.Context
 import android.net.ConnectivityManager
+import com.jcraft.jsch.Channel
+import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.HostKey
@@ -17,6 +19,7 @@ import io.nexora.mock.auth.Pairing
 import io.nexora.mock.auth.SshTarget
 import io.nexora.mock.auth.overlayNetwork
 import java.io.Closeable
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -32,9 +35,17 @@ import org.bouncycastle.crypto.signers.Ed25519Signer
 
 internal enum class SshStage { VERIFYING_HOST, AUTHENTICATING }
 
+internal enum class SshUpdateCommand(val command: String) {
+    Status("/usr/local/libexec/nexora-system-update status"),
+    Start("/usr/local/libexec/nexora-system-update start"),
+    Attach("/usr/local/libexec/nexora-system-update attach"),
+}
+
 internal class SshFailure(val kind: Kind) : IOException() {
     enum class Kind { NO_VPN, HOST_KEY, KEY_MISSING, AUTHENTICATION, CONNECTION }
 }
+
+internal class SshUpdateUnavailable(val missing: Boolean) : IOException()
 
 /**
  * Cancel from another thread, including while the SSH library is blocked on a socket.
@@ -73,14 +84,15 @@ internal class SshConnectAttempt : Closeable {
 
 internal class SshConnection(
     private val session: Session,
-    private val channel: ChannelShell,
+    private val channel: Channel,
     private val attempt: SshConnectAttempt,
     val input: InputStream,
     val errorInput: InputStream,
     val output: OutputStream,
+    private val resizePty: (Int, Int, Int, Int) -> Unit,
 ) : Closeable {
     fun resize(columns: Int, rows: Int) {
-        channel.setPtySize(columns.coerceIn(2, 500), rows.coerceIn(2, 500), 0, 0)
+        resizePty(columns.coerceIn(2, 500), rows.coerceIn(2, 500), 0, 0)
     }
 
     override fun close() {
@@ -102,14 +114,67 @@ internal class SshTransport(context: Context) {
         rows: Int,
         onStage: (SshStage) -> Unit,
         attempt: SshConnectAttempt = SshConnectAttempt(),
+        updateSession: Boolean = false,
+        allowed: () -> Boolean = { true },
     ): SshConnection = withSession(pairing, target, onStage, attempt) { session ->
-        val shell = session.openChannel("shell") as ChannelShell
-        shell.setPtyType("xterm-256color", columns.coerceIn(2, 500), rows.coerceIn(2, 500), 0, 0)
-        val input = shell.inputStream
-        val errorInput = shell.extInputStream
-        val output = shell.outputStream
-        shell.connect(CONNECT_TIMEOUT_MS)
-        SshConnection(session, shell, attempt, input, errorInput, output)
+        val width = columns.coerceIn(2, 500)
+        val height = rows.coerceIn(2, 500)
+        val channel: Channel
+        val resize: (Int, Int, Int, Int) -> Unit
+        if (updateSession) {
+            check(allowed())
+            val exec = session.openChannel("exec") as ChannelExec
+            exec.setCommand(SshUpdateCommand.Attach.command)
+            exec.setPty(true)
+            exec.setPtyType("xterm-256color", width, height, 0, 0)
+            channel = exec
+            resize = exec::setPtySize
+        } else {
+            val shell = session.openChannel("shell") as ChannelShell
+            shell.setPtyType("xterm-256color", width, height, 0, 0)
+            channel = shell
+            resize = shell::setPtySize
+        }
+        val input = channel.inputStream
+        val errorInput = channel.extInputStream
+        val output = channel.outputStream
+        channel.connect(CONNECT_TIMEOUT_MS)
+        SshConnection(session, channel, attempt, input, errorInput, output, resize)
+    }
+
+    fun updateRequest(
+        pairing: Pairing,
+        command: SshUpdateCommand,
+        attempt: SshConnectAttempt,
+        allowed: () -> Boolean,
+    ): String {
+        check(command != SshUpdateCommand.Attach && allowed())
+        val target = checkNotNull(pairing.ssh)
+        return withSession(pairing, target, {}, attempt) { session ->
+            val channel = session.openChannel("exec") as ChannelExec
+            val deadline = timer.schedule({ attempt.close() }, 25, TimeUnit.SECONDS)
+            try {
+                channel.setCommand(command.command)
+                channel.setErrStream(object : OutputStream() { override fun write(value: Int) = Unit })
+                check(allowed())
+                val input = channel.inputStream
+                channel.connect(CONNECT_TIMEOUT_MS)
+                val body = ByteArrayOutputStream()
+                val bytes = ByteArray(8192)
+                while (true) {
+                    val count = input.read(bytes)
+                    if (count < 0) break
+                    check(allowed() && body.size() + count <= 512 * 1024)
+                    body.write(bytes, 0, count)
+                }
+                if (body.size() == 0) throw SshUpdateUnavailable(missing = channel.exitStatus == 127)
+                body.toString(Charsets.UTF_8.name())
+            } finally {
+                deadline.cancel(false)
+                channel.disconnect()
+                session.disconnect()
+            }
+        }
     }
 
     fun openSftp(
@@ -187,7 +252,7 @@ internal class SshTransport(context: Context) {
             if (authenticated != true) throw SshFailure(SshFailure.Kind.KEY_MISSING)
             return open(session).also { opened = true }
         } catch (failure: Exception) {
-            if (failure is SshFailure || failure is SftpFailure) throw failure
+            if (failure is SshFailure || failure is SftpFailure || failure is SshUpdateUnavailable) throw failure
             throw SshFailure(when {
                 manager.overlayNetwork(pairing) != network -> SshFailure.Kind.NO_VPN
                 pin.rejected || (failure as? JSchAlgoNegoFailException)?.algorithmName == "server_host_key" ->

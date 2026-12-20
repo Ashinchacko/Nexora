@@ -51,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- Codex/rinto implemented the independent Arch System Updates components on `codex/system-updates`. The [handoff](NEXORA_CONTEXT.md#arch-linux-system-updates) records verification and the shared app, API and installer integration awaiting Live Apps coordination.
 - Codex/rinto restored native Terminal keyboard focus, consolidated IME insets, and compacted the terminal header and shortcut strip on `codex/terminal-keyboard`. See the [handoff](NEXORA_CONTEXT.md#native-ssh-terminal) for verification and the device coverage still pending.
 - Codex/rinto integrated native SFTP Files on `codex/native-sftp` using the existing SSH identity. The Android navigation, transport and installer work used separate scopes. See the [handoff](NEXORA_CONTEXT.md#native-sftp-files) for behavior, verification and known limits.
 - Codex/rinto implemented native SSH and local key registration on `codex/native-ssh`. Android transport, terminal renderer and installer were developed in independently reserved scopes. See the [handoff](NEXORA_CONTEXT.md#native-ssh-terminal) and the authoritative `coordination` branch for published verification.

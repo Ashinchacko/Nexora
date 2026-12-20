@@ -1,0 +1,8 @@
+// Permit an explicitly enrolled updater to take the fixed logind inhibitor
+// type used during upgrades. This grants no restart, shutdown, or sudo rights.
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.freedesktop.login1.inhibit-block-shutdown" &&
+        subject.isInGroup("nexora-update")) {
+        return polkit.Result.YES;
+    }
+});

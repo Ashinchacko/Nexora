@@ -1,0 +1,326 @@
+package nexora
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	updateCheckInterval = 6 * time.Hour
+	updateCheckCooldown = 15 * time.Second
+	updateRetryInterval = 30 * time.Minute
+	updateResultLimit   = 2 << 20
+)
+
+type archPackageUpdate struct {
+	Name             string   `json:"name"`
+	InstalledVersion string   `json:"installed_version"`
+	AvailableVersion string   `json:"available_version"`
+	SecurityFix      bool     `json:"security_fix"`
+	Severity         string   `json:"severity,omitempty"`
+	CVEs             []string `json:"cves,omitempty"`
+}
+
+type archVulnerability struct {
+	Name     string   `json:"name"`
+	Severity string   `json:"severity,omitempty"`
+	CVEs     []string `json:"cves,omitempty"`
+}
+
+type archUpdateSecurity struct {
+	Status   string              `json:"status"`
+	FixCount *int                `json:"fix_count"`
+	Unfixed  []archVulnerability `json:"unfixed"`
+}
+
+type archUpdateSnapshot struct {
+	Status        string              `json:"status"`
+	CheckedAt     *time.Time          `json:"checked_at,omitempty"`
+	Packages      []archPackageUpdate `json:"packages"`
+	Available     *int                `json:"available_count"`
+	Security      archUpdateSecurity  `json:"security"`
+	Announcements archUpdateNews      `json:"announcements"`
+	Error         string              `json:"error,omitempty"`
+}
+
+type archCommand func(context.Context, []string, string, ...string) ([]byte, []byte, int)
+
+type archUpdateMonitor struct {
+	mu        sync.Mutex
+	load      sync.Once
+	run       archCommand
+	news      func(context.Context, time.Time) archUpdateNews
+	now       func() time.Time
+	stateDir  string
+	lastCheck time.Time
+	running   bool
+	current   archUpdateSnapshot
+}
+
+var systemUpdateMonitor = archUpdateMonitor{
+	run:  runArchCommand,
+	news: fetchArchUpdateNews,
+	now:  time.Now,
+}
+
+// StartUpdateChecks starts the process-owned read-only check loop.
+func StartUpdateChecks(ctx context.Context) {
+	go func() {
+		systemUpdateMonitor.read(ctx, false)
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				systemUpdateMonitor.read(ctx, false)
+			}
+		}
+	}()
+}
+
+func (a *api) updateRoutes(mux *http.ServeMux) {
+	for _, route := range []string{"GET /api/v1/updates", "POST /api/v1/updates/check"} {
+		mux.HandleFunc(route, a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+			if !validArchUpdateRequest(r) {
+				apiError(w, http.StatusBadRequest, "invalid_update_request")
+				return
+			}
+			// Checks are shared by all clients and must survive a client disconnect.
+			reply(w, http.StatusOK, systemUpdateMonitor.read(context.Background(), r.Method == http.MethodPost))
+		}))
+	}
+}
+
+func validArchUpdateRequest(r *http.Request) bool {
+	if r.URL.RawQuery != "" {
+		return false
+	}
+	if r.Method == http.MethodGet {
+		return r.ContentLength == 0
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 33))
+	trimmed := bytes.TrimSpace(body)
+	return err == nil && len(body) <= 32 && (len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")))
+}
+
+func (m *archUpdateMonitor) read(ctx context.Context, manual bool) archUpdateSnapshot {
+	m.load.Do(func() {
+		m.current = archUpdateSnapshot{
+			Status:        "checking",
+			Packages:      []archPackageUpdate{},
+			Security:      unavailableArchSecurity(),
+			Announcements: unavailableArchNews(),
+		}
+		if m.stateDir == "" {
+			m.stateDir = os.Getenv("STATE_DIRECTORY")
+		}
+		if filepath.IsAbs(m.stateDir) {
+			m.restore()
+		}
+	})
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	age := now.Sub(m.lastCheck)
+	interval := updateCheckInterval
+	if m.current.Error != "" {
+		interval = updateRetryInterval
+	}
+	if !m.running && (m.lastCheck.IsZero() || age < 0 || age >= interval ||
+		(manual && age >= updateCheckCooldown)) && ctx.Err() == nil {
+		m.running = true
+		m.lastCheck = now
+		m.current.Status = "checking"
+		m.current.Error = ""
+		go m.check(ctx)
+	}
+	return m.current
+}
+
+func (m *archUpdateMonitor) restore() {
+	f, err := os.Open(filepath.Join(m.stateDir, "system-updates.json"))
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, updateResultLimit+1))
+	var saved archUpdateSnapshot
+	if err != nil || len(data) > updateResultLimit || json.Unmarshal(data, &saved) != nil {
+		return
+	}
+	if saved.CheckedAt != nil && (saved.Available == nil || *saved.Available != len(saved.Packages)) {
+		return
+	}
+	switch saved.Status {
+	case "available", "current":
+		if saved.CheckedAt == nil {
+			return
+		}
+		m.lastCheck = *saved.CheckedAt
+	case "failed", "repository_unavailable":
+		// Schedule a retry while retaining the recorded last-success timestamp.
+	default:
+		return
+	}
+	m.current = saved
+}
+
+func (m *archUpdateMonitor) persist(snapshot archUpdateSnapshot) {
+	if !filepath.IsAbs(m.stateDir) {
+		return
+	}
+	data, err := json.Marshal(snapshot)
+	if err != nil || len(data) > updateResultLimit {
+		return
+	}
+	f, err := os.CreateTemp(m.stateDir, ".system-updates-")
+	if err != nil {
+		return
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(data)
+	if err = f.Close(); err == nil && writeErr == nil {
+		_ = os.Rename(f.Name(), filepath.Join(m.stateDir, "system-updates.json"))
+	}
+}
+
+func (m *archUpdateMonitor) check(ctx context.Context) {
+	packages, status, reason := m.packages(ctx)
+	m.mu.Lock()
+	result := m.current
+	m.mu.Unlock()
+	result.Status, result.Error = status, reason
+	news := m.news(ctx, m.now())
+	if news.Status == "unavailable" {
+		news.Items = result.Announcements.Items
+	}
+	result.Announcements = news
+	if reason == "" {
+		count, checkedAt := len(packages), m.now().UTC()
+		result.Packages, result.Available, result.CheckedAt = packages, &count, &checkedAt
+		result.Security = m.security(ctx, packages)
+	}
+	m.persist(result)
+	m.mu.Lock()
+	m.current, m.running = result, false
+	m.mu.Unlock()
+}
+
+var (
+	archPackageName = regexp.MustCompile(`^[A-Za-z0-9_@.+][A-Za-z0-9_@.+-]{0,253}$`)
+	archVersion     = regexp.MustCompile(`^[0-9A-Za-z_+.][0-9A-Za-z_+:.~-]{0,253}$`)
+)
+
+func (m *archUpdateMonitor) packages(ctx context.Context) ([]archPackageUpdate, string, string) {
+	dir, cleanup, err := m.packageCache()
+	if err != nil {
+		return nil, "failed", "isolated_database_unavailable"
+	}
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	output, diagnostic, code := m.run(ctx, []string{"CHECKUPDATES_DB=" + dir}, "/usr/bin/checkupdates", "--nocolor")
+	if code == -2 {
+		return nil, "failed", "checkupdates_unavailable"
+	}
+	if code != 0 && code != 2 {
+		if strings.Contains(strings.ToLower(string(diagnostic)), "cannot fetch updates") ||
+			errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, "repository_unavailable", "repository_check_failed"
+		}
+		return nil, "failed", "package_check_failed"
+	}
+	packages, ok := parseArchPackageUpdates(string(output))
+	if !ok || (code == 2 && len(packages) != 0) || (code == 0 && len(packages) == 0) {
+		return nil, "failed", "invalid_package_result"
+	}
+	if len(packages) == 0 {
+		return packages, "current", ""
+	}
+	return packages, "available", ""
+}
+
+func (m *archUpdateMonitor) packageCache() (string, func(), error) {
+	if filepath.IsAbs(m.stateDir) {
+		dir := filepath.Join(m.stateDir, "checkupdates")
+		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", nil, err
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return "", nil, err
+		}
+		if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+			return "", nil, errors.New("Arch update cache is not a private directory")
+		}
+		return dir, func() {}, nil
+	}
+	dir, err := os.MkdirTemp("", "nexora-checkupdates-")
+	return dir, func() { _ = os.RemoveAll(dir) }, err
+}
+
+func parseArchPackageUpdates(output string) ([]archPackageUpdate, bool) {
+	packages := []archPackageUpdate{}
+	seen := make(map[string]bool)
+	for line := range strings.Lines(output) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) != 4 || fields[2] != "->" || !archPackageName.MatchString(fields[0]) ||
+			!archVersion.MatchString(fields[1]) || !archVersion.MatchString(fields[3]) ||
+			seen[fields[0]] || len(packages) >= 4096 {
+			return nil, false
+		}
+		seen[fields[0]] = true
+		packages = append(packages, archPackageUpdate{Name: fields[0], InstalledVersion: fields[1], AvailableVersion: fields[3]})
+	}
+	slices.SortFunc(packages, func(a, b archPackageUpdate) int { return strings.Compare(a.Name, b.Name) })
+	return packages, true
+}
+
+type archOutput struct {
+	bytes.Buffer
+	limit int
+}
+
+func (b *archOutput) Write(p []byte) (int, error) {
+	if len(p) > b.limit-b.Len() {
+		return 0, errors.New("Arch command output exceeded its limit")
+	}
+	return b.Buffer.Write(p)
+}
+
+func runArchCommand(ctx context.Context, env []string, path string, args ...string) ([]byte, []byte, int) {
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = append([]string{"PATH=/usr/bin", "LC_ALL=C", "HOME=/nonexistent"}, env...)
+	cmd.WaitDelay = 2 * time.Second
+	out, diagnostic := &archOutput{limit: updateResultLimit}, &archOutput{limit: 64 << 10}
+	cmd.Stdout, cmd.Stderr = out, diagnostic
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		code = -1
+		var exit *exec.ExitError
+		if errors.Is(err, os.ErrNotExist) {
+			code = -2
+		} else if errors.As(err, &exit) {
+			code = exit.ExitCode()
+		}
+	}
+	return out.Bytes(), diagnostic.Bytes(), code
+}

@@ -11,6 +11,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.activity.BackEventCompat
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -46,6 +48,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.ViewModelProvider
+import io.nexora.mock.auth.ApiFailure
 import io.nexora.mock.auth.PairedConnection
 import io.nexora.mock.auth.AuthState
 import io.nexora.mock.auth.AuthResult
@@ -74,10 +78,16 @@ import io.nexora.mock.notifications.ui.NotificationsScreen
 import io.nexora.mock.notifications.ui.TestNotificationScreen
 import io.nexora.mock.settings.*
 import io.nexora.mock.system.LiveServicesScreen
+import io.nexora.mock.updates.SystemUpdateTerminal
+import io.nexora.mock.updates.SystemUpdatesModel
+import io.nexora.mock.updates.SystemUpdatesScreen
+import io.nexora.mock.updates.SystemUpdatesState
+import io.nexora.mock.updates.UpdateJobStatus
 import io.nexora.mock.raid.ui.RaidStorageScreen
 import io.nexora.mock.widgets.WidgetRefresh
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 private val WordmarkFont = FontFamily(Font(R.font.nexora_matrix))
 
@@ -114,6 +124,7 @@ private const val NOTIFICATIONS = "Notifications"
 private const val NOTIFICATION_SETTINGS = "Notification Settings"
 private const val NOTIFICATION_PERMISSION = "Notification permission"
 private const val TEST_NOTIFICATION = "Test Notification"
+private const val UPDATE_SESSION = "Update session"
 private val notificationRoutes = setOf(NOTIFICATIONS, NOTIFICATION_SETTINGS, NOTIFICATION_PERMISSION, TEST_NOTIFICATION)
 private fun rootFor(route: String) = when {
     route in sections || route == "Logs" || route == FAILED || route.startsWith("unit:") ||
@@ -147,6 +158,7 @@ internal fun NexoraApp(
     requestPower: (PowerCommand, PowerStatus) -> Unit,
     incomingLink: NexoraLink?,
     onLinkHandled: (NexoraLink) -> Unit,
+    updatePackages: suspend (Boolean) -> JSONObject = { throw ApiFailure(404, "System Updates is unavailable.") },
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val alerts by notifications.state.collectAsStateWithLifecycle()
@@ -220,6 +232,27 @@ internal fun NexoraApp(
         else -> null
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val activity = LocalActivity.current as ComponentActivity
+    val updatesModel = remember(activity) { ViewModelProvider(activity)[SystemUpdatesModel::class.java] }
+    val observedUpdates by updatesModel.state.collectAsStateWithLifecycle()
+    val updates = observedUpdates.takeIf { updatesModel.belongsTo(auth.session.id, connection.pairing) }
+        ?: SystemUpdatesState()
+    val currentUpdateAccess by rememberUpdatedState(allowTerminal)
+    val currentUpdatePackages by rememberUpdatedState(updatePackages)
+    var resumedUpdate by rememberSaveable(auth.session.id) { mutableStateOf<String?>(null) }
+    LaunchedEffect(updatesModel, lifecycle, auth.session.id, connection.pairing) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            updatesModel.bind(SystemUpdatesModel.Access(
+                auth.session.id, connection.pairing, { currentUpdateAccess() },
+                { currentUpdatePackages(it) },
+            ))
+            try {
+                updatesModel.observe()
+            } finally {
+                updatesModel.offline()
+            }
+        }
+    }
     val servicesRoute = route == "Services" || route == FAILED || route.startsWith("unit:")
     val processesRoute = route == "Processes"
     val services by metrics.services.collectAsStateWithLifecycle()
@@ -281,6 +314,13 @@ internal fun NexoraApp(
             routeDirection = 1
             linkedNic = null
             stack = ArrayList(stack + next)
+        }
+    }
+    LaunchedEffect(updates.job?.id, updates.job?.status) {
+        val active = updates.job?.takeIf { it.status == UpdateJobStatus.Active } ?: return@LaunchedEffect
+        if (resumedUpdate != active.id) {
+            resumedUpdate = active.id
+            if (route == "Home") open("Updates")
         }
     }
     fun back() {
@@ -397,7 +437,8 @@ internal fun NexoraApp(
             backOffset = 0f
         }
     }
-    val terminalImeVisible = route == "Terminal" && WindowInsets.isImeVisible
+    val terminalInsetsRoute = route == "Terminal" || route == UPDATE_SESSION
+    val terminalImeVisible = terminalInsetsRoute && WindowInsets.isImeVisible
     PredictiveBackHandler(enabled = stack.size > 1 && profile != null && !terminalImeVisible) { events ->
         previewBack(events, ::back)
     }
@@ -518,7 +559,7 @@ internal fun NexoraApp(
                 powerMessage, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
-            if (route != "Terminal" && route != "Files" && !cpuDetail && !memoryDetail && !networkDetail &&
+            if (!terminalInsetsRoute && route != "Updates" && route != "Files" && !cpuDetail && !memoryDetail && !networkDetail &&
                 !storageRoute && !servicesRoute && !processesRoute) Text(
                 if (route == "Home" || route == "Hardware") "Live resources · Management in preview" else "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
@@ -538,7 +579,7 @@ internal fun NexoraApp(
             }
         },
     ) { padding ->
-        val terminalInsets = if (route == "Terminal") Modifier.consumeWindowInsets(padding).imePadding() else Modifier
+        val terminalInsets = if (terminalInsetsRoute) Modifier.consumeWindowInsets(padding).imePadding() else Modifier
         val area = Modifier.padding(padding).then(terminalInsets).fillMaxSize().graphicsLayer {
             if (shellMotion) translationX = 20.dp.toPx() * backPreview.value
         }
@@ -572,7 +613,8 @@ internal fun NexoraApp(
                 val content = Modifier.fillMaxSize()
                 when {
                     route == "Home" -> HomeScreen(projected, connection, network, prefs.storageId,
-                        { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, raid, ::inspectStorage, cpu = cpu, memory = memory)
+                        { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, raid, ::inspectStorage,
+                        cpu = cpu, memory = memory, systemUpdates = updates)
                     route == "Apps" -> if (storage != null && appState != null) {
                         val actions: AppsStoreActions = storage.apps as AppsStoreActions
                         val rows = remember(appState) { StoreProjection.list(appState) }
@@ -888,7 +930,11 @@ internal fun NexoraApp(
                             }
                         }
                     }
-                    route == "Backup" || route == "Updates" -> MaintenanceScreen(model.demo, route == "Backup", content)
+                    route == "Backup" -> MaintenanceScreen(model.demo, content)
+                    route == "Updates" -> SystemUpdatesScreen(updates, updatesModel::refresh, updatesModel::start,
+                        { open(UPDATE_SESSION) }, { switchRoot(Destination.Terminal) }, { powerSheet = true }, content)
+                    route == UPDATE_SESSION -> SystemUpdateTerminal(auth.session.id, connection.pairing, allowTerminal,
+                        terminalImeVisible, ::back, content)
                     route == "Reference snapshot" -> ReferenceSnapshotScreen(state.snapshot, model::reload, content)
                 }
             }

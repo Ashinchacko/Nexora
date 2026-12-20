@@ -142,6 +142,22 @@ func (logindPower) blocked(ctx context.Context) string {
 	if err != nil {
 		return "maintenance_status_unavailable"
 	}
+	_, updatesRunnerErr := os.Lstat("/usr/local/libexec/nexora-system-update")
+	if updatesRunnerErr != nil && !errors.Is(updatesRunnerErr, os.ErrNotExist) {
+		return "maintenance_status_unavailable"
+	}
+	for _, path := range []string{"/run/nexora-update.lock", "/run/nexora-update-admission.lock"} {
+		if updatesRunnerErr == nil {
+			var info unix.Stat_t
+			if unix.Lstat(path, &info) != nil || info.Uid != 0 ||
+				info.Mode&unix.S_IFMT != unix.S_IFREG || info.Mode&0o022 != 0 {
+				return "maintenance_status_unavailable"
+			}
+		}
+		if fileInUse(path, locks) {
+			return "package_update_active"
+		}
+	}
 	for _, path := range []string{"/run/nexora-storage.lock", "/run/nexora-deploy.lock"} {
 		if fileInUse(path, locks) {
 			return "nexora_maintenance_active"

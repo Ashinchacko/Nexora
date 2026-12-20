@@ -1,0 +1,433 @@
+#!/usr/bin/python -I
+"""Fixed Arch upgrade entry point for the paired Linux user's SSH session."""
+
+import contextlib
+import fcntl
+import grp
+import json
+import os
+import pathlib
+import pwd
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ENTRY = "/usr/local/libexec/nexora-system-update"
+ADMISSION_LOCK = pathlib.Path("/run/nexora-update-admission.lock")
+JOB_LOCK = pathlib.Path("/run/nexora-update.lock")
+PACMAN_LOCK = pathlib.Path("/var/lib/pacman/db.lck")
+BOOT_ID = pathlib.Path("/proc/sys/kernel/random/boot_id")
+UNIT = "nexora-system-update-tmux.service"
+ACTIVE = {"starting", "running"}
+HISTORY_SIZE = 16
+JOB_ID = re.compile(r"[0-9a-f]{32}")
+MAINTENANCE_LOCKS = (pathlib.Path("/run/nexora-storage.lock"), pathlib.Path("/run/nexora-deploy.lock"))
+STAGES = (
+    (re.compile(r"^\[sudo\] password for [^:]+:\s*$"), "awaiting_sudo"),
+    (re.compile(r"^:: Synchronizing package databases"), "synchronizing"),
+    (re.compile(r"^(?:resolving dependencies|looking for conflicting packages)"), "resolving"),
+    (re.compile(r"^(?::: )?.+\[(?:Y/n|y/N|Y/n/a|y/N/a)\]\s*$"), "awaiting_confirmation"),
+    (re.compile(r"^:: Retrieving packages"), "downloading"),
+    (re.compile(r"^(?:\(\s*\d+/\d+\)\s*)?checking (?:keys in keyring|package signatures)"), "verifying_signatures"),
+    (re.compile(r"^(?:\(\s*\d+/\d+\)\s*)?checking package integrity"), "checking_integrity"),
+    (re.compile(r"^:: Processing package changes"), "installing"),
+    (re.compile(r"^:: Running post-transaction hooks"), "running_hooks"),
+)
+
+
+class Blocked(Exception):
+    """A known prerequisite or maintenance condition blocked execution."""
+
+
+def timestamp():
+    return time.time_ns() // 1_000_000
+
+
+@contextlib.contextmanager
+def locked(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise Blocked("coordination_unavailable") from None
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise Blocked("coordination_unavailable")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+def lock_held(path):
+    with locked(path) as obtained:
+        return not obtained
+
+
+def maintenance_active():
+    # Existing installer locks can be root-readable only. Identify their active
+    # locks by device and inode without opening or altering the original files.
+    lock_ids = set()
+    for path in MAINTENANCE_LOCKS:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0:
+            raise Blocked("coordination_unavailable")
+        lock_ids.add((os.major(info.st_dev), os.minor(info.st_dev), info.st_ino))
+    if not lock_ids:
+        return False
+    for line in pathlib.Path("/proc/locks").read_text(encoding="ascii").splitlines():
+        for match in re.finditer(r"(?<!\S)([\da-f]+):([\da-f]+):(\d+)(?=\s|$)", line):
+            if (int(match[1], 16), int(match[2], 16), int(match[3])) in lock_ids:
+                return True
+    return False
+
+
+def state_path(user):
+    folder = pathlib.Path(user.pw_dir) / ".local/state/nexora-system-updates"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != user.pw_uid or info.st_mode & 0o077:
+        raise Blocked("unsafe_state_directory")
+    return folder / "jobs.json"
+
+
+def load_jobs(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return []
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Blocked("unsafe_job_history")
+        raw = handle.read(32_769)
+    if len(raw) > 32_768:
+        raise Blocked("invalid_job_history")
+    jobs = json.loads(raw)
+    if not isinstance(jobs, list) or len(jobs) > HISTORY_SIZE or any(
+        not isinstance(job, dict)
+        or not JOB_ID.fullmatch(str(job.get("id", "")))
+        or job.get("session") != "nexora-update-" + job["id"]
+        or job.get("state") not in ACTIVE | {"succeeded", "failed", "interrupted", "unknown"}
+        or not isinstance(job.get("started_at_ms"), int)
+        or not isinstance(job.get("boot_id"), str)
+        for job in jobs
+    ):
+        raise Blocked("invalid_job_history")
+    return jobs
+
+
+def save_jobs(path, jobs):
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(jobs[:HISTORY_SIZE], handle, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+    finally:
+        pathlib.Path(temporary).unlink(missing_ok=True)
+
+
+def reconcile(jobs, boot, busy, now):
+    for job in jobs:
+        if job["state"] not in ACTIVE:
+            continue
+        if job["boot_id"] != boot:
+            job.update(state="interrupted", error="server_rebooted")
+        elif not busy and (job["state"] == "running" or now - job["started_at_ms"] >= 15_000):
+            job.update(state="unknown", error="result_not_recorded")
+    return jobs
+
+
+def reply(jobs, busy=False, error=None):
+    active = next((job for job in jobs if job["state"] in ACTIVE), None)
+    payload = {"active": active, "busy": busy or active is not None,
+               "history": [job for job in jobs if job["state"] not in ACTIVE]}
+    if error:
+        payload["error"] = error
+    print(json.dumps(payload, separators=(",", ":")), flush=True)
+
+
+def command(args, *, timeout=2):
+    return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          timeout=timeout, check=False)
+
+
+def tmux_command(user):
+    address = pathlib.Path(f"/run/user/{user.pw_uid}/nexora-system-update.sock")
+    return ["/usr/bin/tmux", "-S", str(address), "-f", "/dev/null"]
+
+
+def observed_stage(lines):
+    for line in reversed(lines):
+        for pattern, stage in STAGES:
+            if pattern.search(line.strip()):
+                return stage
+    return None
+
+
+def terminal_stage(user, job):
+    tmux = [*tmux_command(user), "-N"]
+    target = "=" + job["session"]
+    try:
+        size = command([*tmux, "display-message", "-p", "-t", target, "#{pane_width}"], timeout=1)
+        if size.returncode or not size.stdout.strip().isdigit() or int(size.stdout) > 240:
+            return None
+        with subprocess.Popen([*tmux, "capture-pane", "-p", "-t", target, "-S", "0", "-E", "100"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as capture:
+            try:
+                content = subprocess.run(["/usr/bin/head", "-c", "32768"], stdin=capture.stdout,
+                                         capture_output=True, timeout=1, check=False).stdout
+            finally:
+                if capture.poll() is None:
+                    capture.terminate()
+        return observed_stage(content.decode("utf-8", errors="replace").splitlines())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def prerequisites(user):
+    for binary in ("pacman", "sudo", "tmux", "systemd-inhibit", "systemd-run"):
+        if not os.access(f"/usr/bin/{binary}", os.X_OK):
+            raise Blocked(f"{binary.replace('-', '_')}_unavailable")
+    linger = command(["/usr/bin/loginctl", "show-user", str(user.pw_uid),
+                      "--property=Linger", "--value"])
+    if linger.returncode or linger.stdout.strip() != "yes":
+        raise Blocked("persistent_user_manager_required")
+    if command(["/usr/bin/systemctl", "--user", "show-environment"]).returncode:
+        raise Blocked("persistent_user_manager_unavailable")
+
+
+def package_manager_busy():
+    try:
+        PACMAN_LOCK.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def check_machine():
+    if package_manager_busy():
+        raise Blocked("package_manager_busy")
+    if maintenance_active():
+        raise Blocked("maintenance_active")
+    shutdown = command(["/usr/bin/busctl", "--system", "--no-pager", "get-property",
+                        "org.freedesktop.login1", "/org/freedesktop/login1",
+                        "org.freedesktop.login1.Manager", "PreparingForShutdown"])
+    if shutdown.returncode or shutdown.stdout.strip() != "b false":
+        raise Blocked("shutdown_status_unavailable_or_pending")
+    for path, minimum in (("/", 512), ("/var/cache/pacman/pkg", 512), ("/boot", 64)):
+        if pathlib.Path(path).exists() and shutil.disk_usage(path).free < minimum * 1024 * 1024:
+            raise Blocked("insufficient_disk_space")
+
+
+def persistent_tmux(user):
+    info = command(["/usr/bin/systemctl", "--user", "is-active", "--quiet", UNIT])
+    tmux = tmux_command(user)
+    if info.returncode:
+        result = command(["/usr/bin/systemd-run", "--user", "--quiet", f"--unit={UNIT}",
+                          "--service-type=exec", *tmux, "-D"])
+        if result.returncode:
+            raise Blocked("persistent_terminal_unavailable")
+    address = pathlib.Path(tmux[2])
+    for _ in range(30):
+        if address.is_socket():
+            if command(["/usr/bin/systemctl", "--user", "is-active", "--quiet", UNIT]).returncode == 0:
+                return tmux
+            break
+        time.sleep(0.1)
+    raise Blocked("persistent_terminal_unavailable")
+
+
+def inhibitor_arguments(identifier):
+    return ["/usr/bin/systemd-inhibit", "--what=shutdown", "--mode=block",
+            "--who=Nexora System Updates", "--why=Arch system upgrade", ENTRY, "_run", identifier]
+
+
+def has_inhibitor_parent(identifier):
+    parent = pathlib.Path(f"/proc/{os.getppid()}")
+    arguments = inhibitor_arguments(identifier)
+    if not os.path.samefile(parent / "exe", arguments[0]):
+        return False
+    cmdline = (parent / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    return cmdline == [os.fsencode(arg) for arg in arguments]
+
+
+def start(user, path, boot):
+    with locked(ADMISSION_LOCK) as admitted:
+        busy = not admitted or lock_held(JOB_LOCK)
+        jobs = reconcile(load_jobs(path), boot, busy or not admitted, timestamp())
+        if not admitted or busy or any(job["state"] in ACTIVE for job in jobs):
+            reply(jobs, True, "upgrade_busy" if not any(job["state"] in ACTIVE for job in jobs) else None)
+            return
+        try:
+            prerequisites(user)
+            check_machine()
+            tmux = persistent_tmux(user)
+            identifier = uuid.uuid4().hex
+            job = {"id": identifier, "user": user.pw_name, "server": socket.gethostname(),
+                   "session": f"nexora-update-{identifier}", "boot_id": boot,
+                   "started_at_ms": timestamp(), "state": "starting"}
+            jobs.insert(0, job)
+            save_jobs(path, jobs)
+            result = command([*tmux, "-N", "new-session", "-d", "-s", job["session"],
+                              *inhibitor_arguments(identifier)])
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                jobs = load_jobs(path)
+                if not jobs or jobs[0]["id"] != identifier:
+                    raise Blocked("update_state_unavailable")
+                if jobs[0]["state"] != "starting":
+                    reply(jobs, jobs[0]["state"] == "running")
+                    return
+                if command([*tmux, "-N", "has-session", "-t", "=" + job["session"]]).returncode:
+                    if not lock_held(JOB_LOCK):
+                        # The worker may have successfully recorded its result
+                        # between the previous read and the session's exit.
+                        jobs = load_jobs(path)
+                        if jobs[0]["state"] == "starting":
+                            error = ("terminal_session_unavailable" if result.returncode
+                                     else "shutdown_inhibitor_or_worker_unavailable")
+                            jobs[0].update(state="failed", error=error, completed_at_ms=timestamp())
+                            save_jobs(path, jobs)
+                        reply(jobs, error=jobs[0].get("error"))
+                        return
+                time.sleep(0.1)
+            reply(jobs, True)
+        except Blocked as exc:
+            reply(reconcile(load_jobs(path), boot, lock_held(JOB_LOCK), timestamp()), error=str(exc))
+
+
+def worker(path, boot, identifier):
+    with locked(JOB_LOCK) as acquired:
+        if not acquired:
+            return 1
+        jobs = load_jobs(path)
+        if not jobs or jobs[0]["id"] != identifier or jobs[0]["boot_id"] != boot or jobs[0]["state"] != "starting":
+            return 1
+        job = jobs[0]
+        print("Nexora Arch system upgrade. Respond to sudo and pacman prompts in this session.", flush=True)
+        print("After synchronization, complete a full upgrade before installing any other packages.", flush=True)
+        try:
+            check_machine()
+            running_modules = pathlib.Path("/usr/lib/modules") / os.uname().release
+            running_kernel_installed = running_modules.is_dir()
+            job["state"] = "running"
+            save_jobs(path, jobs)
+            code = subprocess.call(["/usr/bin/sudo", "--", "/usr/bin/pacman", "-Syu"])
+            job["exit_status"] = code if code >= 0 else 128 - code
+            if code == 0:
+                job["state"] = "succeeded"
+                if running_kernel_installed and not running_modules.is_dir():
+                    job["reboot_recommended"] = True
+            elif code < 0:
+                job.update(state="interrupted", error="upgrade_command_interrupted")
+            else:
+                job.update(state="failed", error="upgrade_command_failed")
+        except Blocked as exc:
+            job.update(state="failed", error=str(exc))
+        except OSError:
+            job.update(state="unknown", error="upgrade_result_unavailable")
+        job["completed_at_ms"] = timestamp()
+        save_jobs(path, jobs)
+        print(f"Nexora recorded: {job['state']}.", flush=True)
+        return 0 if job["state"] == "succeeded" else 1
+
+
+def current_jobs(path, boot):
+    with locked(ADMISSION_LOCK) as admitted:
+        if not admitted:
+            return reconcile(load_jobs(path), boot, True, timestamp()), True
+        with locked(JOB_LOCK) as idle:
+            current = load_jobs(path)
+            jobs = reconcile([job.copy() for job in current], boot, not idle, timestamp())
+            if idle and jobs != current:
+                save_jobs(path, jobs)
+            return jobs, not idle
+
+
+def status(user, path, boot):
+    try:
+        jobs, busy = current_jobs(path, boot)
+        active = next((job for job in jobs if job["state"] in ACTIVE), None)
+        if active is None and not busy and package_manager_busy():
+            reply(jobs, True, "package_manager_busy")
+            return
+        if active and active["state"] == "running":
+            stage = terminal_stage(user, active)
+            if stage:
+                active["stage"] = stage
+        reply(jobs, busy)
+    except (Blocked, OSError):
+        reply(load_jobs(path), True, "coordination_unavailable")
+
+
+def main(args):
+    if args not in (["status"], ["start"], ["attach"]) and not (
+        len(args) == 2 and args[0] == "_run" and JOB_ID.fullmatch(args[1])
+    ):
+        print("Invalid System Updates operation.", file=sys.stderr)
+        return 2
+    try:
+        os.umask(0o077)
+        user = pwd.getpwuid(os.getuid())
+        update_group = grp.getgrnam("nexora-update").gr_gid
+        if user.pw_uid == 0 or update_group not in os.getgroups() + [os.getgid()]:
+            raise Blocked("upgrade_account_not_authorized")
+        terminal = os.environ.get("TERM", "xterm-256color")
+        if not re.fullmatch(r"[A-Za-z0-9_+.-]{1,48}", terminal):
+            terminal = "xterm-256color"
+        os.environ.clear()
+        os.environ.update(PATH="/usr/bin", HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name,
+                          LANG="C.UTF-8", LC_ALL="C.UTF-8", TERM=terminal,
+                          XDG_RUNTIME_DIR=f"/run/user/{user.pw_uid}")
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{user.pw_uid}/bus"
+        path = state_path(user)
+        boot = BOOT_ID.read_text(encoding="ascii").strip()
+        if args[0] == "_run":
+            if not has_inhibitor_parent(args[1]):
+                raise Blocked("shutdown_inhibitor_required")
+            return worker(path, boot, args[1])
+        if args[0] == "start":
+            start(user, path, boot)
+            return 0
+        if args[0] == "status":
+            status(user, path, boot)
+            return 0
+        jobs, _ = current_jobs(path, boot)
+        active = next((job for job in jobs if job["state"] in ACTIVE), None)
+        if not active:
+            raise Blocked("no_active_upgrade_session")
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            raise Blocked("terminal_required")
+        tmux = tmux_command(user)
+        os.execv(tmux[0], [*tmux, "-N", "attach-session", "-t", "=" + active["session"]])
+    except (Blocked, KeyError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        code = str(exc) if isinstance(exc, Blocked) else "update_state_unavailable"
+        if args[0] in {"status", "start"}:
+            reply([], error=code)
+            return 0
+        print(f"System Updates: {code}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

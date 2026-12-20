@@ -30,6 +30,7 @@ internal enum class TerminalStatus(val label: String) {
 internal class SshTerminalModel(application: Application) : AndroidViewModel(application) {
     private data class Size(val columns: Int, val rows: Int)
     private var identity: Pair<String, Pairing>? = null
+    private var updateSession = false
     @Volatile private var permitsAccess: () -> Boolean = { false }
     private var job: Job? = null
     @Volatile private var attempt: SshConnectAttempt? = null
@@ -40,11 +41,18 @@ internal class SshTerminalModel(application: Application) : AndroidViewModel(app
     private val mutableBuffer = MutableStateFlow<TerminalBuffer?>(null)
     val buffer = mutableBuffer.asStateFlow()
 
-    fun open(sessionId: String, pairing: Pairing, allowed: () -> Boolean) {
+    fun open(sessionId: String, pairing: Pairing, allowed: () -> Boolean) =
+        openSession(sessionId, pairing, allowed, update = false)
+
+    fun openUpdate(sessionId: String, pairing: Pairing, allowed: () -> Boolean) =
+        openSession(sessionId, pairing, allowed, update = true)
+
+    private fun openSession(sessionId: String, pairing: Pairing, allowed: () -> Boolean, update: Boolean) {
         if (!allowed() || pairing.ssh == null) return
-        if (identity == (sessionId to pairing)) return
+        if (identity == (sessionId to pairing) && updateSession == update) return
         clear()
         identity = sessionId to pairing
+        updateSession = update
         permitsAccess = allowed
         connect()
     }
@@ -73,6 +81,7 @@ internal class SshTerminalModel(application: Application) : AndroidViewModel(app
         attempt = connector
         mutableBuffer.value = screen
         mutableStatus.value = TerminalStatus.Connecting
+        val attachUpdate = updateSession
         job = viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
@@ -83,7 +92,8 @@ internal class SshTerminalModel(application: Application) : AndroidViewModel(app
                                 SshStage.VERIFYING_HOST -> TerminalStatus.Verifying
                                 SshStage.AUTHENTICATING -> TerminalStatus.Authenticating
                             }
-                        }, attempt = connector)
+                        }, attempt = connector, updateSession = attachUpdate,
+                        allowed = { attempt === connector && permitsAccess() })
                     try {
                         if (!permitsAccess() || attempt !== connector) return@withContext
                         mutableStatus.value = TerminalStatus.Connected
@@ -160,6 +170,7 @@ internal class SshTerminalModel(application: Application) : AndroidViewModel(app
         mutableBuffer.value?.close()
         mutableBuffer.value = null
         identity = null
+        updateSession = false
         permitsAccess = { false }
         mutableStatus.value = TerminalStatus.Ready
     }

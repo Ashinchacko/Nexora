@@ -71,28 +71,33 @@ import io.nexora.mock.monitoring.*
     DashIcon(glyph, MaterialTheme.colorScheme.onSurface, Modifier.size(22.dp))
 }
 
-@Composable internal fun MaintenanceScreen(repository: DemoRepository, backup: Boolean, modifier: Modifier) {
+@Composable internal fun MaintenanceScreen(repository: DemoRepository, modifier: Modifier) {
     val state by repository.state.collectAsStateWithLifecycle()
-    var confirm by rememberSaveable(backup) { mutableStateOf(false) }; var feedback by rememberSaveable(backup) { mutableStateOf("") }
-    val action = if (backup) "Run backup" else "Apply updates"
+    var confirm by rememberSaveable { mutableStateOf(false) }
+    var feedback by rememberSaveable { mutableStateOf("") }
     Column(modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (backup) {
-            val b = state.backup
-            InfoList("Backup health", listOf("Status" to b.status, "Last attempt" to stampLabel.format(b.lastAttempt),
-                "Last success" to (b.lastSuccess?.let(stampLabel::format) ?: "Unavailable"), "Destination" to b.destination, "Backup size" to formatBytes(b.sizeBytes)))
-            MetricLabel(b.message)
-        } else {
-            val u = state.updates
-            InfoList("Package updates", listOf("Available" to (u.available?.toString() ?: "Unavailable"), "Security" to (u.security?.toString() ?: "Unavailable"), "Last checked" to stampLabel.format(u.checkedAt)))
-            if (u.packages.isNotEmpty()) MonitorPanel { SectionTitle("Packages"); u.packages.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) } }
-        }
+        val backup = state.backup
+        InfoList("Backup health", listOf("Status" to backup.status, "Last attempt" to stampLabel.format(backup.lastAttempt),
+            "Last success" to (backup.lastSuccess?.let(stampLabel::format) ?: "Unavailable"),
+            "Destination" to backup.destination, "Backup size" to formatBytes(backup.sizeBytes)))
+        MetricLabel(backup.message)
         if (state.powerState != "Running") MetricLabel("Host is offline")
-        PrimaryButton(onClick = { confirm = true }, enabled = state.powerState == "Running" && (backup || (state.updates.available ?: 0) > 0), modifier = Modifier.fillMaxWidth()) { Text("$action · simulate") }
+        PrimaryButton(onClick = { confirm = true }, enabled = state.powerState == "Running",
+            modifier = Modifier.fillMaxWidth()) { Text("Run backup · simulate") }
         if (feedback.isNotBlank()) Text(feedback, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
     }
-    if (confirm) NexoraDialog(onDismissRequest = { confirm = false }, title = { Text("Simulate ${action.lowercase()}?") }, text = { Text(if (backup) "Only the local backup record and journal will change. No files are copied." else "Only local package counts and the journal will change. No packages are installed.") }, confirmButton = { MotionTextButton(onClick = {
-        feedback = (if (backup) repository.runBackup() else repository.applyUpdates()).message; confirm = false
-    }) { Text("Confirm simulation") } }, dismissButton = { MotionTextButton(onClick = { confirm = false }) { Text("Cancel") } })
+    if (confirm) NexoraDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("Simulate run backup?") },
+        text = { Text("Only the local backup record and journal will change. No files are copied.") },
+        confirmButton = {
+            MotionTextButton(onClick = {
+                feedback = repository.runBackup().message
+                confirm = false
+            }) { Text("Confirm simulation") }
+        },
+        dismissButton = { MotionTextButton(onClick = { confirm = false }) { Text("Cancel") } },
+    )
 }
 
 @Composable internal fun ReferenceSnapshotScreen(result: SnapshotState, reload: () -> Unit, modifier: Modifier) {
