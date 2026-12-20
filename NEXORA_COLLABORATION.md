@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-files-views | System and Home views in Files (2026-12-20 05:50:56 UTC) | server/internal/files/{locations_linux.go,files_linux_test.go}, android/app/src/main/java/io/nexora/mock/files/{live/LiveFilesClient.kt,ui/{LiveFileBrowser.kt,LiveFilesScreen.kt,StorageOverview.kt}}, android/app/src/test/java/io/nexora/mock/files/live/LiveFilesClientTest.kt, docs/file-management.md, NEXORA_CONTEXT.md (Live Files subsection only) | codex/files-storage-views | Owner-approved Files and handoff subsection scope. | 2026-12-20 05:58:02 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/ship-files-views published the System and Home Files views at c90a8281df66237c72e3c8eeeb6cb83737536ffc on codex/files-storage-views. Go tests, vet, backend build, Android debug assembly and 158 JVM tests passed. Device and deployment verification pending. Files reservations released.
 - 2026-12-20 Codex/ship-power published graceful server power on codex/live-power at a4d7b1363c561bae877378aecf195118e688eb7b. Go, installer fixtures, exact policy scope and 160 Android JVM tests passed. Read-only Arch startup check passed. No VM or live power action. Reservation released.
 - 2026-12-20 Codex/rinto published unreserved Android caching, incremental graph updates and navigation state retention on codex/frontend-performance at 8057218c7f4897ecb10b9f80d1c443a52e4ddf50. Debug APK, 143 Android JVM tests and 44 Go cases passed. The 80 ms response-delay fixture reduced ten Network returns from 20 requests and 1,625 ms to zero repeat requests and immediate cached data. Phone and live NetBird measurements are pending. The System Logs tab removal and shared auth and navigation draft stay local pending owner clearance for the Power reservations. Released this task's independent Android reservation.
 - 2026-12-20 Codex/ship-deploy deployed the 1918dff Files and Processes backend as the enabled Nexora service on Home-server, preserving pairing and administrator records. Published the installer and service compatibility changes on codex/files-deployment at 3a32835b5021417789e2a3d1abf437c74c17f664. NetBird HTTPS/auth, both read-only pools in the corrected sandbox, and 20 installer fixtures passed. ADB disconnected before post-fix phone verification. Reservations released.
