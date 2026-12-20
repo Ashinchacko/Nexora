@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-deploy | Permanent Files deployment and service-account preflight fix (2026-12-19 21:47:00 UTC) | deploy/install-backend.sh, deploy/systemd/nexora.service, NEXORA_CONTEXT.md | codex/files-deployment | 2026-12-19 21:55:42 UTC |
 | Codex/rinto | Optimize frontend caching, loading and tab navigation (2026-12-20 05:38:08 UTC) | android/app/src/ including descendants, NEXORA_COLLABORATION.md | codex/frontend-performance | In progress. Handoff document clearance pending | 2026-12-20 05:38:08 UTC |
 
 ## Handle conflicts
@@ -53,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/ship-deploy deployed the 1918dff Files and Processes backend as the enabled Nexora service on Home-server, preserving pairing and administrator records. Published the installer and service compatibility changes on codex/files-deployment at 3a32835b5021417789e2a3d1abf437c74c17f664. NetBird HTTPS/auth, both read-only pools in the corrected sandbox, and 20 installer fixtures passed. ADB disconnected before post-fix phone verification. Reservations released.
 - 2026-12-20 Codex/rinto published an independent read-only storage implementation on codex/storage-monitoring at 0b22257335ea0aea8ac4edbe45815e099dd775ca. Android debug build and 137 JVM tests, Linux Go checks, WSL inventory comparison and SMART unit validation passed. Target Arch hardware and paired phone verification remain pending for this branch. The existing master implementation at 08e488b and its reservation release are recorded below.
 - 2026-12-20 Codex/ship-processes published live read-only Processes on codex/live-processes at 1918dff0be22bb82108d8cb0627471c835917bb0. Arch comparison, Go checks, 157 JVM tests and A015 live display verified. Reservations released.
 - 2026-12-20 Codex/ship-files published the live Files manager on codex/live-files at c39b86d55c2e54dad29d09ab9de6bf32f7aa2d4f. Android debug assembly and 154 JVM tests, the full Go suite, vet, and backend build passed. Go file mutations used disposable directories. Live Arch deployment and phone verification remain pending. Reservations released.
