@@ -202,6 +202,11 @@ def unfinished_decommission_members(jobs):
             for member in job["review"]["members"]}
 
 
+def unfinished_wipe_drives(jobs):
+    return {job["drive"]["id"] for job in jobs if job.get("operation") == "wipe"
+            and job["status"] != "succeeded" and job.get("erase_started")}
+
+
 def publish(*, scan=False):
     group = grp.getgrnam("nexora-storage-provision").gr_gid
     safe_directory(RUNTIME, 0o750, group)
@@ -246,10 +251,13 @@ def publish(*, scan=False):
     unavailable_names = set(data.get("unavailable_names", [])) | RESERVED_NAMES
     unavailable_names.update(plan["name"] for plan, _ in reserved_job_plans(jobs))
     uncertain_members = unfinished_decommission_members(jobs)
+    uncertain_wipes = unfinished_wipe_drives(jobs)
     for drive in data["drives"]:
         if drive["id"] in uncertain_members:
             drive["reasons"] = [*drive["reasons"][:15], "An unfinished RAID deletion requires administrator review."]
-    data.update(version=1, account=account().pw_name, auth_background=True,
+        if drive["id"] in uncertain_wipes:
+            drive["reasons"] = [*drive["reasons"][:15], "An unfinished drive wipe requires administrator review."]
+    data.update(version=1, account=account().pw_name, auth_background=True, wipe_drive=True,
                 unavailable_names=sorted(unavailable_names, key=lambda value: (value.casefold(), value))[:256],
                 jobs=[{key: job[key] for key in visible if key in job} for job in jobs[:24]])
     atomic(RUNTIME / "status.json", data, group=group, mode=0o640)
@@ -298,8 +306,8 @@ def parse_request(payload, *, compact_only=False):
                 "Invalid immutable drive identity.")
     require(len({entry["id"] for entry in devices}) == len(devices), "A drive was selected more than once.")
     count = len(devices)
-    require({"single": count == 1, "raid0": count >= 2, "raid1": count >= 2, "raid10": count >= 4 and count % 2 == 0}[plan["profile"]],
-            "Select the required number of drives for this profile.")
+    valid_count = {"single": count == 1, "raid0": count >= 1, "raid1": count >= 2, "raid10": count >= 3}
+    require(valid_count[plan["profile"]], "Select the required number of drives for this profile.")
     return plan
 
 
@@ -388,6 +396,8 @@ def preflight(plan, *, current_id=None):
     require(not any(job["status"] in ACTIVE for job in stored), "A storage job is already active.")
     require(not keys.intersection(unfinished_decommission_members(stored)),
             "A selected drive belongs to an unfinished RAID deletion. Review the original job.")
+    require(not keys.intersection(unfinished_wipe_drives(stored)),
+            "A selected drive has an unfinished wipe. Review the original job.")
     for other, uncertain in reserved_job_plans(stored):
         require(not any(plan[key].casefold() == other[key].casefold() for key in ("name", "label", "target")),
                 "This storage name, label or mount path is already reserved.")
@@ -421,6 +431,9 @@ def submit(payload, *, background=False):
         return
     if isinstance(request, dict) and "scrub" in request:
         submit_scrub(request, user.pw_name, background=background)
+        return
+    if isinstance(request, dict) and "wipe" in request:
+        submit_wipe(request, user.pw_name, background=background)
         return
     plan = parse_request(payload, compact_only=background)
     plan["account"] = user.pw_name
@@ -456,6 +469,75 @@ def announce_job(identifier, background, label):
         print(json.dumps({"id": identifier, "status": "queued"}, separators=(",", ":")))
     else:
         print(f"{label} accepted: {identifier}. Return to Storage to follow the original request.")
+
+
+def preflight_wipe(approved, confirmation, *, current_id=None):
+    selected = selected_disks({"devices": [approved], "erase": True}, discover_disks())
+    disk = selected[0]
+    require(disk.path == confirmation and disk.signatures, "Review the exact drive and its existing signatures.")
+    stored = [observed_status(job) for job in existing_jobs() if job["id"] != current_id]
+    require(not any(job["status"] in ACTIVE for job in stored), "A storage job is already active.")
+    protected = unfinished_decommission_members(stored) | unfinished_wipe_drives(stored)
+    for plan, uncertain in reserved_job_plans(stored):
+        if uncertain:
+            protected.update(entry["id"] for entry in plan["devices"])
+    require(approved["id"] not in protected, "Inspect the unfinished operation for this drive first.")
+    check_other_namespaces(selected)
+    check_backup_references(selected)
+    check_inactive_btrfs(selected)
+    verify_device(disk)
+    return disk
+
+
+def submit_wipe(request, username, *, background):
+    require(background and request.keys() == {"id", "wipe", "confirm", "reviewed_at"},
+            "Invalid drive wipe authorization.")
+    identifier, drive, confirmation = request["id"], request["wipe"], request["confirm"]
+    require(isinstance(identifier, str) and ID.fullmatch(identifier)
+            and isinstance(confirmation, str) and DEVICE.fullmatch(confirmation)
+            and isinstance(drive, dict) and drive.keys() == {"id", "revision"}
+            and isinstance(drive["id"], str) and ID.fullmatch(drive["id"])
+            and isinstance(drive["revision"], str) and re.fullmatch(r"[0-9a-f]{64}", drive["revision"]),
+            "Invalid reviewed wipe identity.")
+    with acquire(LOCK):
+        require(not state_path(identifier).exists(), "This operation was already submitted. Read its original status.")
+        check_review_age(request["reviewed_at"], "The drive review expired. Refresh and review again.")
+        disk = preflight_wipe(drive, confirmation)
+        queue_job({"id": identifier, "operation": "wipe", "name": "Wipe drive", "target": disk.path,
+                   "account": username, "drive": drive, "status": "queued", "stage": "validation", "completed": [],
+                   "boot": boot_id(), "created": stamp(), "updated": stamp(), "erase_started": False, "released": []})
+    announce_job(identifier, background, "Drive wipe")
+
+
+def work_wipe(job, progress, save):
+    from wiping import wipe_disk
+
+    def mark_started():
+        if not job["erase_started"]:
+            job["erase_started"] = True
+            progress("signatures")
+
+    try:
+        require(account().pw_name == job["account"] and not job["erase_started"],
+                "The drive wipe authorization is invalid or has already been used.")
+        disk = preflight_wipe(job["drive"], job["target"], current_id=job["id"])
+        wipe_disk(disk, mark_started)
+        progress("verification")
+        run("udevadm", "settle", "--timeout=30")
+        released = [entry for entry in discover_disks() if drive_id(entry) == job["drive"]["id"]]
+        require(len(released) == 1 and released[0].identity[1:4] == disk.identity[1:4]
+                and not released[0].signatures and not released[0].mounts and not released[0].reasons,
+                "The drive could not be verified clear and unused.")
+        job["released"] = [released[0].path]
+        progress("complete")
+        job["status"] = "succeeded"
+    except (RuntimeError, OSError, ValueError, LookupError, subprocess.SubprocessError) as exc:
+        job.update(status="partial" if job["erase_started"] else "failed", error=clean(exc, 450))
+        print(job["error"], file=sys.stderr)
+    finally:
+        job["finished"] = stamp()
+        save()
+    return 0 if job["status"] == "succeeded" else 1
 
 
 def validate_delete_request(request, *, background=False):
@@ -639,6 +721,8 @@ def work(identifier):
             return work_delete(job, progress, save)
         if job.get("operation") == "scrub":
             return work_scrub(job, progress, save)
+        if job.get("operation") == "wipe":
+            return work_wipe(job, progress, save)
         plan = job["plan"]
         try:
             require(account().pw_name == plan["account"], "Provisioning enrollment changed.")

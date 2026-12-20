@@ -70,6 +70,9 @@ class DecommissionInventoryTests(unittest.TestCase):
         label, paths = evidence._parse_members(SHOW, ARRAY_UUID)
         self.assertEqual(label, "Archive")
         self.assertEqual(paths, ["/dev/sda", "/dev/sdb"])
+        single = "\n".join(line for line in SHOW.splitlines() if not line.endswith("/dev/sdb"))
+        self.assertEqual(evidence._parse_members(single.replace("Total devices 2", "Total devices 1"), ARRAY_UUID),
+                         ("Archive", ["/dev/sda"]))
         for show in (
             SHOW.replace("Total devices 2", "Total devices 3"),
             SHOW.replace("/dev/sdb", "/dev/sda"),

@@ -19,7 +19,7 @@ from pool import _read_fstab, _uuid
 
 ENV = {"LC_ALL": "C", "PATH": "/usr/bin:/usr/sbin"}
 DEVICE = re.compile(r"/dev/(?:sd[a-z]+|hd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+|xvd[a-z]+|mmcblk[0-9]+)")
-PROFILE = {"raid0": 2, "raid1": 2, "raid10": 4}
+PROFILE = {"raid0": 1, "raid1": 2, "raid10": 3}
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}")
 JOB = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 KNOWN_USE = {"active Btrfs member", "configured in fstab", "mounted or active"}
@@ -73,7 +73,7 @@ def _parse_members(raw, fsid):
              and SAFE_NAME.fullmatch(header[0][0]), "Btrfs label or filesystem UUID could not be verified.")
     _require(not re.search(r"^\s*\*\*\* Some devices missing", raw, re.M | re.I)
              and len(count) == 1 and int(count[0]) == len(rows)
-             and 2 <= len(rows) <= 16 and len({row[0] for row in rows}) == len(rows),
+             and 1 <= len(rows) <= 16 and len({row[0] for row in rows}) == len(rows),
              "The array has missing members or ambiguous device information.")
     paths = [os.path.realpath(path) for _, path in rows]
     _require(all(DEVICE.fullmatch(path) for path in paths) and len(set(paths)) == len(paths),
@@ -483,7 +483,7 @@ def inspect_array(fsid):
     with _anchored(fsid, Path(mount)) as (fd, anchor):
         label, paths = _parse_members(_capture("btrfs", "filesystem", "show", "--raw", anchor, descriptor=fd), fsid)
         profile, _, _ = _parse_usage(_capture("btrfs", "filesystem", "usage", "--raw", anchor, descriptor=fd))
-        _require(len(paths) >= PROFILE[profile] and (profile != "raid10" or len(paths) % 2 == 0),
+        _require(len(paths) >= PROFILE[profile],
                  "Installed members do not match the selected RAID profile.")
         known = {disk.path: disk for disk in discover(reserved_label=None)}
         _require(set(paths) <= set(known), "An array member is unavailable in the protected disk inventory.")

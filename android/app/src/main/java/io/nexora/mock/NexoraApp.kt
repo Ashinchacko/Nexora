@@ -769,6 +769,9 @@ internal fun NexoraApp(
                         },
                         requestDeletion = { review, name, confirmed ->
                             provisioning.submitDeletion(review, name, confirmed).also { if (!it) provisioning.refresh() }
+                        },
+                        requestWipe = { drive, confirmation ->
+                            provisioning.submitWipe(drive, confirmation).also { if (!it) provisioning.refresh() }
                         })
                     route == "Network" || route.startsWith("metric:") -> ResourceScreen(raid, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
                         prefs.range, network, { range -> model.display { it.copy(range = range) } },

@@ -31,7 +31,7 @@ class MountVerificationTest(unittest.TestCase):
             mounting._verify_pool(Path("/Storage/Media"), PLAN, UUID, {"/dev/sda"})
 
     def test_raid_profiles_match_both_allocation_classes(self):
-        for profile, count in (("raid0", 2), ("raid1", 2), ("raid10", 4)):
+        for profile, count in (("raid0", 1), ("raid0", 2), ("raid1", 2), ("raid10", 3), ("raid10", 4)):
             paths = {f"/dev/sd{chr(97 + index)}" for index in range(count)}
             usage = f" Device missing: 0\nData,{profile}: Size:512\nMetadata,{profile}: Size:512\n"
             with self.subTest(profile=profile), patch.object(mounting, "run", side_effect=[volume_info(count), usage]):

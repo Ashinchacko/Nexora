@@ -5,6 +5,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -18,6 +20,7 @@ import io.nexora.mock.raid.provision.ProvisionDrive
 import io.nexora.mock.raid.provision.ProvisionJob
 import io.nexora.mock.raid.provision.ProvisionPlan
 import io.nexora.mock.raid.provision.ProvisionState
+import io.nexora.mock.raid.provision.validProvisionDriveCount
 import io.nexora.mock.raid.provision.validProvisionName
 
 private val raidProfiles = listOf("raid0", "raid1", "raid10")
@@ -48,14 +51,51 @@ internal fun ProvisionDriveSummary(drive: ProvisionDrive, telemetry: StorageDevi
 }
 
 @Composable
-internal fun ProvisionDriveAction(drive: ProvisionDrive, onInitialize: (() -> Unit)?) {
+internal fun ProvisionDriveAction(drive: ProvisionDrive, onInitialize: (() -> Unit)?, onWipe: (() -> Unit)?) {
     if (!drive.eligible) {
         MetricLabel(drive.reasons.joinToString(" · ").ifBlank { "This drive is in use." })
     } else {
-        MotionTextButton(onClick = { onInitialize?.invoke() }, enabled = onInitialize != null) {
-            Text("Initialize drive")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MotionTextButton(onClick = { onInitialize?.invoke() }, enabled = onInitialize != null) {
+                Text("Initialize drive")
+            }
+            if (drive.canWipe && onWipe != null) MotionTextButton(onClick = onWipe) {
+                Text("Wipe drive")
+            }
         }
     }
+}
+
+@Composable
+internal fun WipeDriveDialog(
+    drive: ProvisionDrive?, canAuthorize: Boolean, onDismiss: () -> Unit,
+    onAuthorize: (ProvisionDrive, String) -> Unit,
+) {
+    var confirmation by remember(drive?.revision) { mutableStateOf("") }
+    NexoraDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Wipe drive") },
+        text = {
+            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (drive == null) {
+                    Text("The drive review changed. Close this dialog and select the drive again.")
+                } else {
+                    ProvisionDriveSummary(drive)
+                    Text("This removes the partition table and filesystem signatures. Existing files will become inaccessible.",
+                        color = MaterialTheme.colorScheme.error)
+                    ProvisionTextField("Type ${drive.device} to confirm", confirmation, { confirmation = it }, 64)
+                }
+            }
+        },
+        confirmButton = {
+            PrimaryButton(
+                enabled = canAuthorize && drive?.canWipe == true && confirmation == drive.device,
+                onClick = { drive?.let { onAuthorize(it, confirmation) } },
+            ) { Text("Authorize wipe") }
+        },
+        dismissButton = { MotionTextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 private fun stageLabel(stage: String) = when (stage) {
@@ -103,14 +143,14 @@ internal fun ProvisionJobCard(
     StorageCard(onClick = onOpen) {
         SectionTitle(job.name)
         Field("Status", status)
-        if (job.isDeletion) {
-            Field("Operation", "Delete RAID array")
+        if (job.isDeletion || job.isWipe) {
+            Field("Operation", if (job.isWipe) "Wipe drive" else "Delete RAID array")
             Field("Stage", deletionStageLabel(job.stage))
             Field("Released drives", job.released.joinToString("\n").ifBlank { "None confirmed" })
         } else if (job.isScrub) {
             Field("Operation", "RAID scrub request")
         } else stageLabel(job.stage)?.let { Field("Stage", it) }
-        Field("Mount path", job.target)
+        Field(if (job.isWipe) "Device" else "Mount path", job.target)
         job.fsid?.let { Field("Filesystem UUID", it) }
         job.total?.let { Field("Total capacity", formatBytes(it)) }
         job.available?.let { Field("Available", formatBytes(it)) }
@@ -160,13 +200,8 @@ internal fun LiveStorageProvision(
     val chosen = eligible.filter { it.selectionKey() in selected }
     val namePage = if (single) 1 else 2
     val reviewPage = namePage + 1
-    val selectable = chosen.size in (if (single) 1 else 2)..16 && chosen.size == selected.size
-    val profileValid = selectable && when (profile) {
-        "single" -> chosen.size == 1
-        "raid0", "raid1" -> chosen.size >= 2
-        "raid10" -> chosen.size >= 4 && chosen.size % 2 == 0
-        else -> false
-    }
+    val selectable = chosen.size in 1..16 && chosen.size == selected.size
+    val profileValid = selectable && validProvisionDriveCount(profile, chosen.size)
     val validName = validProvisionName(name)
     val unavailable = state.unavailableNames.any { it.equals(name, ignoreCase = true) } ||
         telemetry.any { dev ->
@@ -204,7 +239,7 @@ internal fun LiveStorageProvision(
                                 item { StorageCard { DriveSelectionLabel(it) } }
                             }
                         } else {
-                            item { MetricLabel("Select at least two eligible drives.") }
+                            item { MetricLabel("Select one or more eligible drives.") }
                             items(eligible, key = { it.id }) { drive ->
                                 val choice = drive.selectionKey()
                                 StorageCard {
@@ -235,10 +270,13 @@ internal fun LiveStorageProvision(
                             NexoraSegments(raidProfiles.map(profileLabels::getValue), raidProfiles.indexOf(profile),
                                 { profile = raidProfiles[it] })
                             MetricLabel(when (profile) {
-                                "raid0" -> "RAID 0 requires at least two drives."
-                                "raid10" -> "RAID 10 requires an even number of drives, at least four."
+                                "raid0" -> "RAID 0 requires at least one drive."
+                                "raid10" -> "RAID 10 requires at least three drives."
                                 else -> "RAID 1 requires at least two drives."
                             })
+                            if (chosen.map { it.bytes }.distinct().size > 1) {
+                                MetricLabel("Drives of the same capacity are recommended for better space utilization.")
+                            }
                             if (profile == "raid0") Text(RAID0_WARNING, color = MaterialTheme.colorScheme.error)
                         }
                         item { CapacityEstimate(profile, chosen) }
@@ -298,7 +336,10 @@ internal fun LiveStorageProvision(
                     else -> profileValid
                 },
                 onClick = {
-                    if (page < reviewPage) page++ else onSubmit(ProvisionPlan(
+                    if (page < reviewPage) {
+                        if (!single && page == 0 && chosen.size == 1) profile = "raid0"
+                        page++
+                    } else onSubmit(ProvisionPlan(
                         profile = profile, name = name, drives = chosen, erase = erase, confirmation = confirmation,
                     ))
                 },
@@ -328,9 +369,8 @@ private fun usableCapacity(profile: String, drives: List<ProvisionDrive>): Long?
         "single" -> smallest
         "raid0" -> smallest.coerceAtMost(Long.MAX_VALUE / drives.size) * drives.size
         "raid1" -> minOf(raw / 2, rawCapacity(drives.sortedByDescending { it.bytes }.drop(1)))
-        else -> (drives.size / 2).let { pairs ->
-            if (pairs == 0) 0L else smallest.coerceAtMost(Long.MAX_VALUE / pairs) * pairs
-        }
+        "raid10" -> (smallest / 2).coerceAtMost(Long.MAX_VALUE / drives.size) * drives.size
+        else -> null
     }
 }
 

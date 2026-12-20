@@ -147,12 +147,17 @@ func TestMountedBtrfsMonitoring(t *testing.T) {
 		"sys/fs/btrfs/mirror/devinfo/1/missing": "0", "sys/fs/btrfs/mirror/devinfo/2/missing": "0",
 		"sys/fs/btrfs/temp/devices/sdc/dev": "8:32", "sys/fs/btrfs/temp/label": "Temp_Storage",
 		"sys/fs/btrfs/temp/allocation/data/single/used_bytes": "1",
-		"proc/self/mountinfo": "1 1 0:11 /main_pool /main rw - btrfs /dev/sda rw\n2 1 0:12 /temp_pool /temp rw - btrfs /dev/sdc rw\n",
-		"main/test":           "", "temp/test": "",
+		"sys/class/block/sdd/dev":                             "8:48", "sys/class/block/sdd/size": "300",
+		"sys/fs/btrfs/stripe/devices/sdd/dev": "8:48", "sys/fs/btrfs/stripe/label": "Stripe",
+		"sys/fs/btrfs/stripe/allocation/data/raid0/used_bytes":     "1",
+		"sys/fs/btrfs/stripe/allocation/metadata/raid0/used_bytes": "1",
+		"sys/fs/btrfs/stripe/devinfo/1/missing":                    "0",
+		"proc/self/mountinfo":                                      "1 1 0:11 /main_pool /main rw - btrfs /dev/sda rw\n2 1 0:12 /temp_pool /temp rw - btrfs /dev/sdc rw\n3 1 0:13 /stripe_pool /stripe rw - btrfs /dev/sdd rw\n",
+		"main/test":                                                "", "temp/test": "", "stripe/test": "",
 	})
 	r := NewReader(root)
 	devices, err := r.ReadStorage()
-	if err != nil || len(devices) != 4 {
+	if err != nil || len(devices) != 6 {
 		t.Fatal(devices, err)
 	}
 	r.refreshStorageRAID(devices)
@@ -169,6 +174,12 @@ func TestMountedBtrfsMonitoring(t *testing.T) {
 		if m.IOID != byName[m.Name].ID || m.Slot != nil || len(byName[m.Name].Filesystems) != 0 {
 			t.Fatal(m)
 		}
+	}
+	stripe := byName["btrfs-stripe"]
+	if stripe.RAID == nil || stripe.RAID.Level != "Btrfs RAID 0" || stripe.RAID.State != "mounted" ||
+		len(stripe.RAID.Members) != 1 || stripe.RAID.Members[0].IOID != byName["sdd"].ID ||
+		len(stripe.Filesystems) != 1 || stripe.Filesystems[0].Label != "Stripe" || len(byName["sdd"].Filesystems) != 0 {
+		t.Fatal(stripe, byName["sdd"])
 	}
 	tmp := byName["sdc"]
 	if tmp.RAID != nil || len(tmp.Filesystems) != 1 || tmp.Filesystems[0].Label != "Temp_Storage" {

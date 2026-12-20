@@ -76,13 +76,17 @@ class DecommissionImages(unittest.TestCase):
             self.assertEqual(filesystem_uuid(independent), independent_uuid)
 
     def test_release_and_reinitialize_raid0(self):
-        self.check_retirement("raid0", 2)
+        for count in (1, 2):
+            with self.subTest(count=count):
+                self.check_retirement("raid0", count)
 
     def test_release_and_reinitialize_raid1(self):
         self.check_retirement("raid1", 2)
 
     def test_release_and_reinitialize_raid10(self):
-        self.check_retirement("raid10", 4)
+        for count in (3, 4):
+            with self.subTest(count=count):
+                self.check_retirement("raid10", count)
 
 
 if __name__ == "__main__":

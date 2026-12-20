@@ -44,15 +44,15 @@ def compact_plan(*disks, **overrides):
 
 
 class ProvisionPlanTests(unittest.TestCase):
-    def test_single_raid0_raid1_and_even_raid10_validate(self):
+    def test_single_and_raid_drive_counts_validate(self):
         disks = tuple(drive(i) for i in range(1, 5))
-        for profile, count in (("single", 1), ("raid0", 2), ("raid0", 3), ("raid1", 2), ("raid10", 4)):
+        for profile, count in (("single", 1), ("raid0", 1), ("raid0", 2), ("raid1", 2), ("raid1", 3), ("raid10", 3), ("raid10", 4)):
             request = plan(*disks[:count], profile=profile)
             self.assertEqual(engine.parse_request(encode(request)), request)
         with self.assertRaisesRegex(StorageError, "required number"):
-            engine.parse_request(encode(plan(*disks[:3], profile="raid10")))
+            engine.parse_request(encode(plan(*disks[:2], profile="raid10")))
         with self.assertRaisesRegex(StorageError, "required number"):
-            engine.parse_request(encode(compact_plan(disks[0], profile="raid0")), compact_only=True)
+            engine.parse_request(encode(compact_plan(disks[0], profile="raid1")), compact_only=True)
 
     def test_rejects_destructive_request_changes_and_expired_review(self):
         for fields in ({"target": "/etc"}, {"target": "/Storage/../etc"}, {"label": "General_Storage"},
@@ -64,7 +64,7 @@ class ProvisionPlanTests(unittest.TestCase):
 
     def test_compact_names_derive_all_mount_configuration_for_each_profile(self):
         disks = tuple(drive(i) for i in range(1, 5))
-        for profile, count in (("single", 1), ("raid0", 2), ("raid0", 3), ("raid1", 2), ("raid10", 4)):
+        for profile, count in (("single", 1), ("raid0", 1), ("raid0", 2), ("raid1", 2), ("raid1", 3), ("raid10", 3), ("raid10", 4)):
             with self.subTest(profile=profile):
                 request = compact_plan(*disks[:count], profile=profile)
                 actual = engine.parse_request(encode(request), compact_only=True)

@@ -51,7 +51,7 @@ install -d -o root -g root -m 0755 /etc/nexora "$root" "$root/storage"
 for module in common.py inventory.py stage.py pool.py; do
     install -o root -g root -m 0644 -T "$source_dir/../storage/$module" "$root/storage/$module"
 done
-for module in engine.py mounting.py maintenance.py decommission.py decommission_inventory.py; do
+for module in engine.py mounting.py maintenance.py decommission.py decommission_inventory.py wiping.py; do
     install -o root -g root -m 0644 -T "$source_dir/$module" "$root/$module"
 done
 for unit in nexora-storage-provision@.service nexora-storage-provision-report.service nexora-storage-provision-report.timer; do

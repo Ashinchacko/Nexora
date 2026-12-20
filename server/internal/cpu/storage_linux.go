@@ -399,11 +399,12 @@ func (r *Reader) attachFilesystems(devices, owners map[string]*StorageDevice, by
 	// A Btrfs volume may span several disks or partitions. Report its filesystem
 	// statistics once at the volume level, never as usage on each physical member.
 	for _, vol := range volumes {
-		if len(vol.members) < 2 {
-			continue
-		}
 		name := "btrfs-" + vol.id
 		if devices[name] != nil {
+			continue
+		}
+		array := r.btrfsArray(vol, owners)
+		if len(vol.members) < 2 && array == nil {
 			continue
 		}
 		logical := &StorageDevice{ID: storageID("btrfs:" + vol.id), Name: name, Model: "Btrfs", Kind: "Logical", Transport: "Btrfs", Filesystems: []StorageFilesystem{}, ChildIDs: []string{}}
@@ -413,7 +414,7 @@ func (r *Reader) attachFilesystems(devices, owners map[string]*StorageDevice, by
 			}
 		}
 		logical.Model = storageFirst(vol.label, "Btrfs")
-		logical.RAID = r.btrfsArray(vol, owners)
+		logical.RAID = array
 		if len(logical.ChildIDs) > 0 {
 			devices[name] = logical
 		}
@@ -434,8 +435,8 @@ func (r *Reader) attachFilesystems(devices, owners map[string]*StorageDevice, by
 			if vol := volumes[name]; vol != nil {
 				key = "btrfs:" + vol.id
 				profile, label = vol.profile, vol.label
-				if len(vol.members) > 1 {
-					d = devices["btrfs-"+vol.id]
+				if logical := devices["btrfs-"+vol.id]; logical != nil {
+					d = logical
 				}
 			}
 		}
@@ -508,6 +509,9 @@ func (r *Reader) btrfsArray(v *btrfsVolume, owners map[string]*StorageDevice) *S
 		}
 	}
 	if len(data) != 1 || !slices.Equal(data, meta) || !strings.HasPrefix(data[0], "raid") {
+		return nil
+	}
+	if len(v.members) == 1 && data[0] != "raid0" {
 		return nil
 	}
 	a := &StorageRAID{UUID: v.id, Level: "Btrfs RAID " + strings.ToUpper(strings.TrimPrefix(data[0], "raid")), Health: "unavailable", Members: []StorageMember{}}

@@ -203,10 +203,9 @@ def complete_mount(plan, fsid, paths, progress):
     root = "/" + subvolume
     expected = {os.path.realpath(path) for path in paths}
     profile = plan["profile"]
-    valid_members = (len(expected) == len(paths) and
-                     (len(paths) == 1 if profile == "single" else
-                      len(paths) >= 2 if profile in ("raid0", "raid1") else
-                      profile == "raid10" and len(paths) >= 4 and len(paths) % 2 == 0))
+    count = len(paths)
+    valid_count = {"single": count == 1, "raid0": count >= 1, "raid1": count >= 2, "raid10": count >= 3}
+    valid_members = len(expected) == count and valid_count.get(profile, False)
     pool._check(valid_members and _member_set(plan["label"], fsid) == expected, "Unexpected Btrfs members.")
     pool._check(not any((row.get("uuid") or "").lower() == fsid or row.get("target") == str(target)
                         or str(row.get("target")).startswith(str(target) + "/") for row in pool._mounts()),

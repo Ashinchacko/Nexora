@@ -17,7 +17,10 @@ BTRFS = shutil.which("btrfs")
 class BtrfsImages(unittest.TestCase):
     def test_supported_storage_profiles(self):
         for data, metadata, count in (
-            ("single", "dup", 1), ("raid0", "raid0", 2), ("raid1", "raid1", 2), ("raid10", "raid10", 4),
+            ("single", "dup", 1),
+            ("raid0", "raid0", 1), ("raid0", "raid0", 2),
+            ("raid1", "raid1", 2), ("raid1", "raid1", 3),
+            ("raid10", "raid10", 3), ("raid10", "raid10", 4),
         ):
             with self.subTest(profile=data), tempfile.TemporaryDirectory(prefix="nexora-provision-images-") as scratch:
                 paths = []

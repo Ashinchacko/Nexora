@@ -131,15 +131,27 @@ import io.nexora.mock.R
     submitProvision: (ProvisionPlan) -> Boolean = { false },
     requestScrub: (ProvisionArrayHealth, Boolean) -> Unit = { _, _ -> },
     requestDeletion: (RaidDeletionReview, String, Boolean) -> Boolean = { _, _, _ -> false },
+    requestWipe: (ProvisionDrive, String) -> Boolean = { _, _ -> false },
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var wizard by rememberSaveable { mutableStateOf<String?>(null) }
+    var wipingDrive by rememberSaveable { mutableStateOf<String?>(null) }
     var inspectingJob by rememberSaveable { mutableStateOf<String?>(null) }
     var deletingArray by rememberSaveable { mutableStateOf<String?>(null) }
     val selected = storage.devices.find { it.id == selectedId }
     val array = selected?.raid
     val account = provisionAccount
     val canProvision = provision.authorizationAvailable
+    val canWipe = canProvision && provision.wipeDrive
+    val onWipe: ((ProvisionDrive) -> Unit)? = if (canWipe) {
+        { drive -> wipingDrive = "${drive.id}:${drive.revision}" }
+    } else null
+    wipingDrive?.let { key ->
+        val reviewed = provision.drives.singleOrNull { "${it.id}:${it.revision}" == key }
+        WipeDriveDialog(reviewed, canWipe, onDismiss = { wipingDrive = null }) { drive, confirmation ->
+            if (requestWipe(drive, confirmation)) wipingDrive = null
+        }
+    }
     val eligible = provision.drives.filter { it.eligible }
     val driveSelection = wizard
     deletingArray?.let { uuid ->
@@ -159,6 +171,7 @@ import io.nexora.mock.R
                     Text(when {
                         jobDetails.isDeletion -> "RAID deletion"
                         jobDetails.isScrub -> "RAID scrub request"
+                        jobDetails.isWipe -> "Drive wipe"
                         else -> "Storage provisioning"
                     },
                         Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
@@ -207,7 +220,7 @@ import io.nexora.mock.R
             )
             selected != null -> DriveDetail(
                 storage, selected, onPerformance, provision.matchingDrive(selected),
-                if (canProvision) ({ drive -> wizard = drive.id }) else null,
+                if (canProvision) ({ drive -> wizard = drive.id }) else null, onWipe,
             )
             selectedId != null -> Text("Storage item unavailable", Modifier.padding(16.dp))
             else -> {
@@ -238,7 +251,8 @@ import io.nexora.mock.R
                             items(drives, key = { "drive-${it.id}" }) { d ->
                                 DriveCard(d, { onInspect(d.id) }, Modifier.animateItem(placementSpec = NexoraMotion.placement))
                                 provision.matchingDrive(d)?.let { drive ->
-                                    ProvisionDriveAction(drive, if (canProvision) ({ wizard = drive.id }) else null)
+                                    ProvisionDriveAction(drive, if (canProvision) ({ wizard = drive.id }) else null,
+                                        onWipe?.let { callback -> { callback(drive) } })
                                 }
                             }
                             val waiting = provision.drives.filter { drive ->
@@ -247,7 +261,8 @@ import io.nexora.mock.R
                             items(waiting, key = { "provision-drive-${it.id}" }) { drive ->
                                 StorageCard {
                                     ProvisionDriveSummary(drive)
-                                    ProvisionDriveAction(drive, if (canProvision) ({ wizard = drive.id }) else null)
+                                    ProvisionDriveAction(drive, if (canProvision) ({ wizard = drive.id }) else null,
+                                        onWipe?.let { callback -> { callback(drive) } })
                                 }
                             }
                             if (drives.isEmpty()) item { MetricLabel("No storage devices") }
@@ -256,11 +271,11 @@ import io.nexora.mock.R
                             item {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text("RAID Arrays", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                                    PrimaryButton(onClick = { wizard = "raid" }, enabled = canProvision && eligible.size >= 2) {
+                                    PrimaryButton(onClick = { wizard = "raid" }, enabled = canProvision && eligible.isNotEmpty()) {
                                         Text("Create RAID")
                                     }
                                 }
-                                if (provision.fresh && eligible.size < 2) MetricLabel("At least two eligible drives are required.")
+                                if (provision.fresh && eligible.isEmpty()) MetricLabel("No eligible drives are available.")
                             }
                             items(arrays, key = { "array-${it.id}" }) { a ->
                                 val arrayInfo = requireNotNull(a.raid)
@@ -317,6 +332,7 @@ import io.nexora.mock.R
 @Composable private fun DriveDetail(
     storage: StorageUiState, d: StorageDevice, onPerformance: (String?) -> Unit,
     provisioningDrive: ProvisionDrive?, onInitialize: ((ProvisionDrive) -> Unit)?,
+    onWipe: ((ProvisionDrive) -> Unit)?,
 ) {
     val owners = storage.devices.filter { owner ->
         d.id in owner.childIds || owner.raid?.members.orEmpty().any { it.deviceId == d.id }
@@ -330,6 +346,7 @@ import io.nexora.mock.R
                 ProvisionDriveAction(
                     provisioningDrive,
                     onInitialize?.let { callback -> { callback(provisioningDrive) } },
+                    onWipe?.let { callback -> { callback(provisioningDrive) } },
                 )
             }
         }

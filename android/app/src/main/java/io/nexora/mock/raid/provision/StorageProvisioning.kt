@@ -31,6 +31,7 @@ internal data class ProvisionDrive(
     val signatures: List<String>, val mounts: List<String>, val reasons: List<String>, val revision: String,
 ) {
     val eligible get() = mounts.isEmpty() && reasons.isEmpty()
+    val canWipe get() = eligible && signatures.isNotEmpty()
 }
 
 internal data class ProvisionJob(
@@ -40,6 +41,7 @@ internal data class ProvisionJob(
     val operation: String? = null, val released: List<String> = emptyList(),
 ) {
     val isDeletion get() = operation == "delete"
+    val isWipe get() = operation == "wipe"
     val isScrub get() = operation == "scrub"
 }
 
@@ -51,7 +53,8 @@ internal data class RaidDeletionReview(
     val dependencies: List<String>, val blockers: List<String>, val reviewId: String,
     val subvolumeCount: Long? = null,
 ) {
-    val ready get() = revisionPattern.matches(reviewId) && blockers.isEmpty() && mount in mounts && members.size >= 2 &&
+    val ready get() = revisionPattern.matches(reviewId) && blockers.isEmpty() && mount in mounts &&
+        profile != "single" && validProvisionDriveCount(profile, members.size) &&
         members.all { it.serial.isNotBlank() } && totalBytes != null && totalBytes > 0 &&
         usedBytes != null && usedBytes <= totalBytes && snapshotCount != null
 
@@ -71,18 +74,23 @@ internal data class ProvisionArrayHealth(
     val progress: Long?, val errorSummary: String?, val deviceErrors: Map<String, Long>,
 )
 
+internal fun validProvisionDriveCount(profile: String, count: Int): Boolean =
+    count in 1..16 && when (profile) {
+        "single" -> count == 1
+        "raid0" -> true
+        "raid1" -> count >= 2
+        "raid10" -> count >= 3
+        else -> false
+    }
+
 internal data class ProvisionPlan(
     val profile: String, val name: String, val drives: List<ProvisionDrive>,
     val erase: Boolean, val confirmation: String,
 ) {
     val confirmed get() = validProvisionName(name) && confirmation == name &&
-        drives.size in 1..16 && drives.map { it.id }.distinct().size == drives.size &&
-        drives.all { it.eligible && (erase || it.signatures.isEmpty()) } && when (profile) {
-            "single" -> drives.size == 1
-            "raid0", "raid1" -> drives.size >= 2
-            "raid10" -> drives.size >= 4 && drives.size % 2 == 0
-            else -> false
-        }
+        validProvisionDriveCount(profile, drives.size) &&
+        drives.map { it.id }.distinct().size == drives.size &&
+        drives.all { it.eligible && (erase || it.signatures.isEmpty()) }
 
     fun encode(id: String, serverAt: Long): String {
         require(confirmed)
@@ -99,7 +107,7 @@ internal data class ProvisionPlan(
 internal data class ProvisionState(
     val drives: List<ProvisionDrive> = emptyList(), val jobs: List<ProvisionJob> = emptyList(),
     val fresh: Boolean = false, val loading: Boolean = false, val error: String? = null,
-    val loaded: Boolean = false, val authBackground: Boolean = false,
+    val loaded: Boolean = false, val authBackground: Boolean = false, val wipeDrive: Boolean = false,
     val account: String? = null, val serverAt: Long = 0L,
     val arrays: List<ProvisionArrayHealth> = emptyList(),
     val deletionReviews: List<RaidDeletionReview> = emptyList(),
@@ -184,6 +192,7 @@ internal fun decodeProvisionReport(body: JSONObject, username: String): Provisio
         fresh = error == null && body.getLong("at") > 0,
         loaded = true, error = error, account = username, serverAt = body.getLong("at"),
         authBackground = body.opt("auth_background") == true,
+        wipeDrive = body.opt("wipe_drive") == true,
         unavailableNames = body.optJSONArray("unavailable_names")?.takeIf { it.length() <= 512 }?.let { values ->
             List(values.length()) { values.optString(it) }.filter(storageNamePattern::matches).toSet()
         }.orEmpty(),
@@ -240,6 +249,18 @@ internal class StorageProvisioning(
             current.deletionReviews.singleOrNull { it.uuid == review.uuid } != review) return false
         val id = newId()
         return authorize(Receipt(id, current.serverAt), review.encode(id, current.serverAt))
+    }
+
+    fun submitWipe(drive: ProvisionDrive, confirmation: String): Boolean {
+        val current = state.value
+        if (!ready(current) || !current.wipeDrive || !drive.canWipe ||
+            confirmation != drive.device || drive !in current.drives) return false
+        val id = newId()
+        val raw = JSONObject().put("id", id)
+            .put("wipe", JSONObject().put("id", drive.id).put("revision", drive.revision))
+            .put("confirm", confirmation).put("reviewed_at", current.serverAt).toString()
+        val payload = Base64.getUrlEncoder().withoutPadding().encodeToString(raw.toByteArray(Charsets.UTF_8))
+        return authorize(Receipt(id, current.serverAt), payload)
     }
 
     fun submitScrub(array: ProvisionArrayHealth, cancel: Boolean): Boolean {
