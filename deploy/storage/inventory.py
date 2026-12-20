@@ -102,7 +102,7 @@ def _probe(name):
                          entry.get("label") or "") for entry in data["signatures"]))
 
 
-def _discover(root):
+def _discover(root, *, reserved_label=LABEL):
     nodes, children, numbers, paths = _tree()
     blocked = defaultdict(set)
     mounts = defaultdict(set)
@@ -111,7 +111,7 @@ def _discover(root):
     edges = {}
     disks = []
     for name, row in nodes.items():
-        if row["label"] == LABEL:
+        if reserved_label is not None and row["label"] == reserved_label:
             raise StorageError(f"Existing {LABEL} signature detected. No storage changes made.")
         for key in ("label", "uuid", "partuuid", "partlabel"):
             if row[key]:
@@ -299,7 +299,7 @@ def _discover(root):
                     detail = " ".join(filter(None, ("UUID=" + _display(uuid) if uuid else "",
                                                     "label=" + _display(label) if label else "")))
                     signatures.add(f"/dev/{name} {_display(kind)} {detail}")
-            if any(p[3] == LABEL for p in probes):
+            if reserved_label is not None and any(p[3] == reserved_label for p in probes):
                 raise StorageError(f"Existing {LABEL} signature detected. No storage changes made.")
             for kind in filter(None, kinds):
                 if not any(sig.startswith(f"/dev/{name} {_display(kind)} ") for sig in signatures):
@@ -321,8 +321,8 @@ def _discover(root):
     return result
 
 
-def discover() -> list[Disk]:
+def discover(*, reserved_label=LABEL) -> list[Disk]:
     try:
-        return _discover(Path("/"))
+        return _discover(Path("/"), reserved_label=reserved_label)
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
         raise StorageError("Incomplete or inconsistent storage inventory. No disk is safe to select.") from error

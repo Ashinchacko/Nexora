@@ -51,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- Codex/rinto integrated post-install single-drive and multi-drive Btrfs provisioning on `codex/storage-provisioning`. Android UI, filesystem mounting and Snapper registration were developed in separate scopes. The [handoff](NEXORA_CONTEXT.md#post-install-btrfs-provisioning) records verification and remaining integrations.
 - Codex/rinto integrated registered server backup jobs on `codex/backup-infrastructure`. Folder backup, Btrfs replication, and installer policy were developed in separate scopes. The [handoff](NEXORA_CONTEXT.md#independent-backup-infrastructure) records verification and remaining integration.
 - Codex/rinto integrated System Backup on `codex/system-backup`. Installer setup, status collection, and Android presentation used independent reserved scopes. See the [handoff](NEXORA_CONTEXT.md#system-backup-with-btrfs-and-snapper) for verification and remaining coverage.
 - Codex/rinto updated the read-only Processes monitor on `codex/read-only-processes` with Linux state labels and CPU and Memory sorting, and removed the unused demo process action. See the [handoff](NEXORA_CONTEXT.md#live-process-monitoring) for verification.

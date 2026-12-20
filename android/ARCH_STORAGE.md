@@ -10,9 +10,11 @@ Open **System → Storage**. The Physical Drives and RAID Arrays views share the
 
 **File volumes:** Files shows only currently readable, mounted arrays in Storage locations. Each mount root has a stable volume identity; new array paths use IDs, not user-entered names. Files rechecks the canonical source, destination, mount membership and current access for every command. A lost or unmounted volume disappears from browsing, favorites, recents, and transfer views without removing its retained entries. In-flight transfers to/from it fail instead of generating files; after remount the same volume’s data reappears and eligible transfers can be retried. Deleted IDs do not reattach their files to another array with the same name. The mount container and roots cannot be renamed, copied or removed as ordinary folders. An existing ordinary folder with a colliding reserved mount name is retained in private storage but **not** adopted as array data. Files outside the protected namespace are unchanged.
 
-## Future Arch-only Go service — design only
+## Live Arch provisioning
 
-There is **no service, helper, command runner, endpoint or client transport** in this build. A future implementation needs an independent security and device-compatibility review before any real operation.
+The authenticated Storage screen uses a separately installed, root-owned systemd worker and pinned SSH with interactive sudo for provisioning. See the [standalone setup and supported profiles](../docs/storage-provisioning.md). The demo continues to use its simulated repository.
+
+## Design notes for future storage controls
 
 - Separate an unprivileged, authenticated Go control service from a small, independently authorized local helper. Only that local component would receive narrowly scoped capabilities; the Android process and remote accounts would never run with disk privileges. Use OS-enforced local peer identity, restrictive service/socket ownership, sandboxing and explicit administrator policy. Do not expose the helper as a network endpoint.
 - Use versioned, closed operation types and explicit limits. Accept only inventory-issued stable IDs, expected WWN/serial/size, array UUID/slot and an allowlisted filesystem. Never accept arbitrary device paths, arguments, scripts, shell text, utility names, environment variables or executable/unit configuration from a client. No generic privileged execution and no force override.

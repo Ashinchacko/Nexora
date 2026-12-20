@@ -1,0 +1,111 @@
+"""Exercise selected identities and persistent operation decisions without real disks."""
+
+import base64
+import contextlib
+from dataclasses import replace
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy" / "storage-provision"))
+import engine
+from common import StorageError
+from inventory import Disk
+
+
+def drive(index=1, **changes):
+    path = f"/dev/sd{chr(96 + index)}"
+    disk = Disk(path, "Fixture disk", f"Serial-{index}", 10**12, (), (), (),
+                (path, f"8:{index}", str(index), f"serial-{index}", ()))
+    return replace(disk, **changes)
+
+
+def plan(*disks, **overrides):
+    return {"id": "a" * 32, "name": "Test volume", "label": "Test_volume", "target": "/Storage/Test_volume",
+            "profile": "single", "purpose": "general", "snapshot": "skip", "subvolume": "files",
+            "calendar": None, "daily": None, "weekly": None, "monthly": None,
+            "devices": [{"id": engine.drive_id(disk), "revision": engine.revision(disk)} for disk in disks],
+            "confirmation": "Test volume", "erase": False, "reviewed_at": engine.stamp(), **overrides}
+
+
+def encode(request):
+    return base64.urlsafe_b64encode(json.dumps(request).encode()).decode().rstrip("=")
+
+
+class ProvisionPlanTests(unittest.TestCase):
+    def test_single_raid1_and_even_raid10_validate(self):
+        disks = tuple(drive(i) for i in range(1, 5))
+        for profile, count in (("single", 1), ("raid1", 2), ("raid10", 4)):
+            request = plan(*disks[:count], profile=profile)
+            self.assertEqual(engine.parse_request(encode(request)), request)
+        with self.assertRaisesRegex(StorageError, "required number"):
+            engine.parse_request(encode(plan(*disks[:3], profile="raid10")))
+
+    def test_rejects_destructive_request_changes_and_expired_review(self):
+        for fields in ({"target": "/etc"}, {"target": "/Storage/../etc"}, {"label": "General_Storage"},
+                       {"confirmation": "different"}, {"purpose": ["general"]}, {"reviewed_at": 1}):
+            with self.subTest(fields=fields), self.assertRaises(StorageError):
+                engine.parse_request(encode(plan(drive(), **fields)))
+        with self.assertRaises(StorageError):
+            engine.parse_request(encode(plan(drive(), drive(), profile="raid1")))
+
+    def test_protected_and_changed_devices_are_rejected(self):
+        current = drive()
+        for disk in (replace(current, mounts=("/boot",)), replace(current, reasons=("active swap",)),
+                     replace(current, identity=(*current.identity[:2], "999", *current.identity[3:]))):
+            with self.subTest(disk=disk), self.assertRaises(StorageError):
+                engine.selected_disks(plan(current), [disk])
+        protected = replace(current, reasons=("operating system",))
+        with self.assertRaisesRegex(StorageError, "protected"):
+            engine.selected_disks(plan(protected), [protected])
+
+    def test_formatted_disk_requires_separate_acknowledgement(self):
+        formatted = drive(signatures=("/dev/sda ext4",))
+        with self.assertRaisesRegex(StorageError, "Acknowledge"):
+            engine.selected_disks(plan(formatted), [formatted])
+        self.assertEqual(engine.selected_disks(plan(formatted, erase=True), [formatted]), [formatted])
+
+    def test_format_argument_profiles_and_force_are_scoped(self):
+        fsid = "e7621278-819a-4ae3-81a7-82f71909012c"
+        probe = f"TYPE=btrfs\nLABEL=Test_volume\nUUID={fsid}\nUUID_SUB={fsid}\n"
+        for profile, metadata, signature in (("single", "dup", False), ("raid1", "raid1", True),
+                                             ("raid10", "raid10", True)):
+            disk = drive(signatures=("/dev/sda ext4",) if signature else ())
+            with patch.object(engine, "run", side_effect=["", "", "", probe]) as command:
+                self.assertEqual(engine.format_filesystem(plan(disk, profile=profile, erase=True), [disk]),
+                                 (fsid, ["/dev/sda"]))
+            args = command.call_args_list[0].args
+            self.assertEqual(args[:8], ("mkfs.btrfs", "-K", "-d", profile, "-m", metadata, "-L", "Test_volume"))
+            self.assertEqual(args[8:], ("-f", "--", "/dev/sda") if signature else ("--", "/dev/sda"))
+
+    def test_interrupted_and_consumed_jobs_do_not_format(self):
+        job = {"id": "a" * 32, "status": "running", "boot": "old", "updated": 50}
+        with (patch.object(engine, "read_job", return_value=job), patch.object(engine, "boot_id", return_value="new"),
+              patch.object(engine, "acquire", return_value=contextlib.nullcontext()),
+              patch.object(engine, "format_filesystem") as format_filesystem):
+            self.assertEqual(engine.observed_status(job)["status"], "interrupted")
+            with self.assertRaisesRegex(StorageError, "already used"):
+                engine.work(job["id"])
+        format_filesystem.assert_not_called()
+
+    def test_validation_failure_is_recorded_without_attempting_format(self):
+        job = {"id": "a" * 32, "status": "queued", "boot": "current", "stage": "validation",
+               "created": engine.stamp(), "completed": [], "format_started": False,
+               "plan": {"account": "owner"}}
+        saved = Mock()
+        with (patch.object(engine, "read_job", return_value=job), patch.object(engine, "boot_id", return_value="current"),
+              patch.object(engine, "acquire", return_value=contextlib.nullcontext()),
+              patch.object(engine, "account", return_value=SimpleNamespace(pw_name="owner")),
+              patch.object(engine, "preflight", side_effect=StorageError("Drive changed.")),
+              patch.object(engine, "atomic", saved), patch.object(engine, "format_filesystem") as format_filesystem):
+            self.assertEqual(engine.work(job["id"]), 1)
+        format_filesystem.assert_not_called()
+        self.assertEqual(saved.call_args.args[1]["status"], "failed")
+        self.assertEqual(saved.call_args.args[1]["error"], "Drive changed.")
+
+
+if __name__ == "__main__":
+    unittest.main()

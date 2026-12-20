@@ -125,15 +125,20 @@ internal class SshTransport(context: Context) {
         updateSession: Boolean = false,
         backupSession: Boolean = false,
         allowed: () -> Boolean = { true },
+        storageAuthorization: String? = null,
     ): SshConnection = withSession(pairing, target, onStage, attempt) { session ->
         val width = columns.coerceIn(2, 500)
         val height = rows.coerceIn(2, 500)
         val channel: Channel
         val resize: (Int, Int, Int, Int) -> Unit
-        if (updateSession || backupSession) {
+        if (updateSession || backupSession || storageAuthorization != null) {
             check(allowed())
             val exec = session.openChannel("exec") as ChannelExec
-            exec.setCommand(if (backupSession) SshBackupCommand.Attach.command else SshUpdateCommand.Attach.command)
+            exec.setCommand(when {
+                storageAuthorization != null -> storageAuthorizationCommand(storageAuthorization)
+                backupSession -> SshBackupCommand.Attach.command
+                else -> SshUpdateCommand.Attach.command
+            })
             exec.setPty(true)
             exec.setPtyType("xterm-256color", width, height, 0, 0)
             channel = exec
@@ -172,6 +177,9 @@ internal class SshTransport(context: Context) {
         require(if (command == SshBackupCommand.Start) payload != null && payload.size in 1..8192 else payload == null)
         return fixedRequest(pairing, command.command, attempt, payload, allowed)
     }
+
+    fun storageProvisionReport(pairing: Pairing, attempt: SshConnectAttempt, allowed: () -> Boolean): String =
+        fixedRequest(pairing, "/usr/bin/cat /run/nexora-storage-provision/status.json", attempt, null, allowed)
 
     private fun fixedRequest(
         pairing: Pairing, command: String, attempt: SshConnectAttempt, payload: ByteArray?, allowed: () -> Boolean,
@@ -308,6 +316,11 @@ internal class SshTransport(context: Context) {
             override fun log(level: Int, message: String) = Unit
         }
     }
+}
+
+internal fun storageAuthorizationCommand(request: String): String {
+    require(request.matches(Regex("[A-Za-z0-9_-]{1,8192}")))
+    return "/usr/bin/sudo -k -- /usr/bin/python3 -I -B /usr/local/libexec/nexora-storage-provision/engine.py submit $request"
 }
 
 internal class DeviceIdentity(private val seed: ByteArray) : Identity {

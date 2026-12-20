@@ -26,6 +26,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import io.nexora.mock.R
@@ -47,10 +48,15 @@ internal fun SystemUpdateTerminal(
     onDetach: () -> Unit,
     modifier: Modifier = Modifier,
     backup: Boolean = false,
+    storageAuthorization: String? = null,
 ) {
     val activity = LocalActivity.current as ComponentActivity
-    val terminal = remember(activity, backup) {
-        val key = if (backup) "system-backup-terminal" else "system-update-terminal"
+    val terminal = remember(activity, backup, storageAuthorization != null) {
+        val key = when {
+            storageAuthorization != null -> "storage-provision-terminal"
+            backup -> "system-backup-terminal"
+            else -> "system-update-terminal"
+        }
         ViewModelProvider(activity)[key, SshTerminalModel::class.java]
     }
     val status by terminal.status.collectAsStateWithLifecycle()
@@ -60,8 +66,10 @@ internal fun SystemUpdateTerminal(
     val keyboard = remember(view) { TerminalKeyboard(view) }
     val connected = status == TerminalStatus.Connected
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(terminal, sessionId, pairing, lifecycle, backup) {
-        if (backup) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+    LaunchedEffect(terminal, sessionId, pairing, lifecycle, backup, storageAuthorization) {
+        if (storageAuthorization != null) {
+            terminal.openStorage(sessionId, pairing, storageAuthorization) { access() }
+        } else if (backup) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             terminal.openBackup(sessionId, pairing) { access() }
             try {
                 kotlinx.coroutines.awaitCancellation()
@@ -70,13 +78,26 @@ internal fun SystemUpdateTerminal(
             }
         } else terminal.openUpdate(sessionId, pairing) { access() }
     }
-    DisposableEffect(terminal) { onDispose { terminal.clear() } }
+    DisposableEffect(terminal, lifecycle, storageAuthorization != null) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (storageAuthorization != null && event == Lifecycle.Event.ON_STOP) terminal.clear()
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            terminal.clear()
+        }
+    }
 
     Column(modifier.fillMaxSize().background(Color.Black)) {
         Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Column(Modifier.weight(1f)) {
-                Text(if (backup) "Snapshot operation" else "Update session")
+                Text(when {
+                    storageAuthorization != null -> "Authorize storage"
+                    backup -> "Snapshot operation"
+                    else -> "Update session"
+                })
                 MetricLabel(status.label)
             }
             MotionIconButton(enabled = connected && access(), onClick = {
@@ -94,9 +115,14 @@ internal fun SystemUpdateTerminal(
         }
         if (!connected && status !in setOf(TerminalStatus.Connecting, TerminalStatus.Verifying, TerminalStatus.Authenticating)) {
             Column(Modifier.padding(12.dp)) {
-                MetricLabel(if (backup) "Return to Backup to check the server’s recorded result."
-                    else "Return to Updates to check the server’s recorded result.")
-                MotionTextButton(onClick = terminal::connect, enabled = access()) { Text("Reattach") }
+                MetricLabel(when {
+                    storageAuthorization != null -> "Return to Storage to check the server’s recorded result."
+                    backup -> "Return to Backup to check the server’s recorded result."
+                    else -> "Return to Updates to check the server’s recorded result."
+                })
+                if (storageAuthorization == null) {
+                    MotionTextButton(onClick = terminal::connect, enabled = access()) { Text("Reattach") }
+                }
             }
         }
     }

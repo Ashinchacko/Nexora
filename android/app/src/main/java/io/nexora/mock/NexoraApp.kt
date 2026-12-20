@@ -71,6 +71,7 @@ import io.nexora.mock.home.*
 import io.nexora.mock.monitoring.*
 import io.nexora.mock.notifications.data.PersistentNotificationsRepository
 import io.nexora.mock.notifications.data.ServerEventTemplates
+import io.nexora.mock.notifications.data.ServerEventType
 import io.nexora.mock.notifications.ui.NotificationPermissionScreen
 import io.nexora.mock.notifications.ui.NotificationSettingsScreen
 import io.nexora.mock.notifications.ui.NotificationsScreen
@@ -83,6 +84,7 @@ import io.nexora.mock.updates.SystemUpdatesScreen
 import io.nexora.mock.updates.SystemUpdatesState
 import io.nexora.mock.updates.UpdateJobStatus
 import io.nexora.mock.raid.ui.RaidStorageScreen
+import io.nexora.mock.raid.provision.StorageProvisioning
 import io.nexora.mock.widgets.WidgetRefresh
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -125,9 +127,10 @@ private const val NOTIFICATION_PERMISSION = "Notification permission"
 private const val TEST_NOTIFICATION = "Test Notification"
 private const val UPDATE_SESSION = "Update session"
 private const val BACKUP_SESSION = "Snapshot operation"
+private const val STORAGE_AUTHORIZATION = "Authorize storage"
 private val notificationRoutes = setOf(NOTIFICATIONS, NOTIFICATION_SETTINGS, NOTIFICATION_PERMISSION, TEST_NOTIFICATION)
 private fun rootFor(route: String) = when {
-    route in sections || route == "Logs" || route == FAILED || route.startsWith("unit:") ||
+    route in sections || route == "Logs" || route == FAILED || route == STORAGE_AUTHORIZATION || route.startsWith("unit:") ||
         route.startsWith("drive:") || route.startsWith("array:") -> Destination.System
     route == "Apps" -> Destination.Apps
     route == "Terminal" -> Destination.Terminal
@@ -235,6 +238,89 @@ internal fun NexoraApp(
         else -> null
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val storageAccess by rememberUpdatedState(allowTerminal)
+    val provisioning = remember(auth.session.id, connection.pairing, scope, lifecycle) {
+        StorageProvisioning(context, scope, connection.pairing) {
+            lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && storageAccess()
+        }
+    }
+    val provisionState by provisioning.state.collectAsStateWithLifecycle()
+    val provisionVisible = route == "Storage" || route == STORAGE_AUTHORIZATION ||
+        route.startsWith("drive:") || route.startsWith("array:")
+    LaunchedEffect(provisioning, lifecycle, provisionVisible) {
+        if (provisionVisible) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { provisioning.observe() }
+    }
+    val observedPhysicalIds = remember(provisioning) { mutableSetOf<String>() }
+    var physicalBaseline by remember(provisioning) { mutableStateOf(false) }
+    val observedMounts = remember(provisioning) { mutableSetOf<String>() }
+    val degradedArrays = remember(provisioning) { mutableSetOf<String>() }
+    val observedScrubs = remember(provisioning) { mutableMapOf<String, Pair<String?, String?>>() }
+    LaunchedEffect(provisionState, raid, profile?.id) {
+        val current = profile ?: return@LaunchedEffect
+        if (!provisionState.fresh || !storageAccess()) return@LaunchedEffect
+        val fingerprint = connection.pairing.fingerprint
+        val storageReading = raid
+        val storageAt = storageReading.at
+        fun storageEvent(id: String, type: ServerEventType, at: Long, message: String, ongoing: String? = null) {
+            notifications.accept(ServerEventTemplates.create("provision:$fingerprint:$id",
+                current.id, current.name, type, at, detail = message, ongoingKey = ongoing))
+        }
+        for (drive in provisionState.drives) {
+            if (observedPhysicalIds.add(drive.id) && physicalBaseline) {
+                storageEvent("detected:${drive.id}", ServerEventType.STORAGE_DRIVE_DETECTED,
+                    provisionState.serverAt, "${drive.model} at ${drive.device}.")
+            }
+        }
+        physicalBaseline = true
+        for (array in provisionState.arrays) {
+            val previous = observedScrubs.put(array.uuid, array.status to array.started)
+            val summary = array.errorSummary
+            if (previous != null && previous != (array.status to array.started) &&
+                array.status == "finished" && array.started != null && summary != null) {
+                val type = if (summary.equals("no errors found", true)) ServerEventType.STORAGE_SCRUB_COMPLETED
+                    else ServerEventType.STORAGE_SCRUB_ERRORS
+                storageEvent("scrub:${array.uuid}:${array.started}", type, provisionState.serverAt,
+                    "${array.target} · $summary")
+            }
+        }
+        if (storageAt != null && storageReading.error == null && !storageReading.loading) {
+            for (device in storageReading.devices) {
+                val array = device.raid ?: continue
+                val ongoing = "raid-members:$fingerprint:${device.id}"
+                val missing = array.members.count { it.state.equals("missing", true) }
+                if (array.health.equals("degraded", true) || missing > 0) {
+                    if (degradedArrays.add(device.id)) {
+                        storageEvent("raid:${device.id}:${storageAt.toEpochMilli()}", ServerEventType.RAID_DEGRADED,
+                            storageAt.toEpochMilli(), "${device.model.ifBlank { device.name }} · ${array.level}", ongoing)
+                    }
+                } else if (array.configured != null && array.active == array.configured && array.failed == 0) {
+                    degradedArrays.remove(device.id)
+                    notifications.resolveOngoing(current.id, ongoing)
+                }
+            }
+        }
+        for (job in provisionState.jobs) {
+            val type = when (job.status) {
+                "succeeded" -> ServerEventType.STORAGE_PROVISIONED
+                "failed", "partial", "interrupted" -> if (job.stage == "snapshot") ServerEventType.BACKUP_FAILED
+                    else ServerEventType.STORAGE_PROVISION_FAILED
+                else -> continue
+            }
+            storageEvent("job:${job.id}", type, job.finished ?: provisionState.serverAt,
+                "${job.name} · ${job.error ?: job.target}")
+            if (job.status == "succeeded" && storageReading.error == null && !storageReading.loading && storageAt != null) {
+                val ongoing = "provision-mount:$fingerprint:${job.id}"
+                val mounted = storageReading.devices.any { device -> device.filesystems.any { job.target in it.mounts } }
+                if (mounted) {
+                    observedMounts.add(job.id)
+                    notifications.resolveOngoing(current.id, ongoing)
+                } else if (observedMounts.remove(job.id)) {
+                    storageEvent("mount:${job.id}:${storageAt.toEpochMilli()}", ServerEventType.STORAGE_DISCONNECTED,
+                        storageAt.toEpochMilli(), "${job.target} is unavailable.", ongoing)
+                }
+            }
+        }
+    }
     val backupObserved by backupModel.state.collectAsStateWithLifecycle()
     val backup = backupObserved.takeIf { backupModel.belongsTo(auth.session.id, connection.pairing) } ?: BackupState()
     val backupVisible = route == "Backup" || route == BACKUP_SESSION
@@ -451,7 +537,8 @@ internal fun NexoraApp(
             backOffset = 0f
         }
     }
-    val terminalInsetsRoute = route == "Terminal" || route == UPDATE_SESSION || route == BACKUP_SESSION
+    val terminalInsetsRoute = route == "Terminal" || route == UPDATE_SESSION || route == BACKUP_SESSION ||
+        route == STORAGE_AUTHORIZATION
     val terminalImeVisible = terminalInsetsRoute && WindowInsets.isImeVisible
     PredictiveBackHandler(enabled = stack.size > 1 && profile != null && !terminalImeVisible) { events ->
         previewBack(events, ::back)
@@ -908,7 +995,31 @@ internal fun NexoraApp(
                         onInspect = { open("unit:$it") }, onAction = metrics::serviceAction)
                     route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> RaidStorageScreen(
                         raid, content, inspected.takeIf { route != "Storage" }, ::inspectStorage,
-                        onPerformance = { performance.value = it })
+                        onPerformance = { performance.value = it },
+                        provision = provisionState, provisionAccount = provisionState.account,
+                        refreshProvision = provisioning::refresh,
+                        submitProvision = { plan ->
+                            if (provisioning.submit(plan)) open(STORAGE_AUTHORIZATION) else provisioning.refresh()
+                        },
+                        openProvisionAuthorization = {
+                            if (provisioning.payload() != null) open(STORAGE_AUTHORIZATION) else provisioning.discard()
+                        },
+                        discardProvisionAuthorization = provisioning::discard,
+                        requestScrub = { array, cancel ->
+                            if (provisioning.submitScrub(array, cancel)) open(STORAGE_AUTHORIZATION) else provisioning.refresh()
+                        })
+                    route == STORAGE_AUTHORIZATION -> {
+                        val payload = provisioning.payload()
+                        if (payload != null) {
+                            SystemUpdateTerminal(auth.session.id, connection.pairing, allowTerminal,
+                                terminalImeVisible, ::back, content, storageAuthorization = payload)
+                        } else {
+                            Column(content.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MetricLabel("Return to Storage to check the server’s recorded job.")
+                                MotionTextButton(onClick = ::back) { Text("Back to Storage") }
+                            }
+                        }
+                    }
                     route == "Network" || route.startsWith("metric:") -> ResourceScreen(raid, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
                         prefs.range, network, { range -> model.display { it.copy(range = range) } },
                         { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory)

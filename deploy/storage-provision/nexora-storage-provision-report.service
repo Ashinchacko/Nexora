@@ -1,0 +1,10 @@
+[Unit]
+Description=Read physical drive eligibility and publish Nexora storage job status
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/nexora-storage-provision/engine.py report
+UMask=0077
+TimeoutStartSec=50s
+NoNewPrivileges=yes

@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Nexora storage inventory and provisioning job reports
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=10s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

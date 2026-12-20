@@ -1,0 +1,11 @@
+[Unit]
+Description=Nexora storage provisioning %i
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemd-inhibit --what=shutdown --mode=block --who=Nexora --why=Storage-provisioning /usr/bin/python3 -I -B /usr/local/libexec/nexora-storage-provision/engine.py work %i
+UMask=0077
+TimeoutStartSec=infinity
+TimeoutStopSec=30s
+NoNewPrivileges=yes
