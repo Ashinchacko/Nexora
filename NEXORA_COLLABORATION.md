@@ -25,7 +25,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
 | Codex/ship-apps | Live Apps launcher and Podman inventory, management and verified updates (2026-12-20 07:25:54 UTC) | android/app/src/main/java/io/nexora/mock/apps/ (descendants), android/app/src/main/java/io/nexora/mock/auth/{PairedApi,PairedAuthRepository}.kt, android/app/src/main/java/io/nexora/mock/{AuthenticatedApp,Foundation,MainActivity}.kt, android/app/src/main/java/io/nexora/mock/notifications/ (descendants), android/app/src/test/java/io/nexora/mock/apps/ (descendants), server/internal/podman/ (descendants), server/internal/nexora/{api,api_test,podman,podman_test}.go, server/cmd/nexora/main.go, deploy/podman/ (descendants), deploy/systemd/nexora.service, install.sh, tests/podman/ (descendants), README.md, docs/{backend-api,podman}.md, android/app/src/main/java/io/nexora/mock/NexoraApp.kt (Apps-only hunks), NEXORA_CONTEXT.md (Apps-only handoff) | codex/live-apps-podman | 2026-12-20 07:32:21 UTC |
-| Codex/rinto | Fix native Terminal keyboard and layout (2026-12-20 07:19:07 UTC) | android/app/src/main/{AndroidManifest.xml,java/io/nexora/mock/NexoraApp.kt,java/io/nexora/mock/terminal/ (descendants),res/drawable/ic_terminal_keyboard.xml}, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/terminal-keyboard | In progress | 2026-12-20 07:19:07 UTC |
 
 ## Handle conflicts
 
@@ -53,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/rinto published the native Terminal keyboard and IME fix on codex/terminal-keyboard at f88124797a6aa334a343ca1c4b0762b344da0fec. Android debug assembly, 175 JVM tests and offline API 37 Gboard checks in gesture and three-button navigation passed. Live SSH and remote PTY behavior remain unverified. Terminal reservation released.
 - 2026-12-20 Codex/rinto merged native Android SFTP Files into master at 29fed9c9659fe726a1b0761b686de1449d8e2051. Android debug build, 175 JVM tests, Linux Go vet and 70 Go cases, and five disposable installer fixtures passed. Live Android-to-Arch SFTP remains unverified. SFTP reservation released.
 - 2026-12-20 Codex/rinto published native Android SFTP Files on codex/native-sftp at 3a3c3774412ed6810f2b8ddfd4a9bc1ff7929db7. Android debug build, Linux Go checks and disposable installer fixtures passed. Live Android-to-Arch SFTP remains unverified. SFTP reservation released.
 - 2026-12-20 Codex/ship-process-fix published a0eb16d18f798d8ca4b4a644250cdc645e9d636d and deployed the read-only process metrics correction. Verified CPU and RSS for all 198 sampled rows. Reservation released.
