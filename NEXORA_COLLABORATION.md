@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-raid-rollout | Record verified RAID helper rollout (2026-12-20 16:00:50 UTC) | NEXORA_CONTEXT.md (RAID decommissioning subsection only) | codex/raid-decommission | Home-server rollout verified. Updating handoff. | 2026-12-20 16:00:50 UTC |
 | Codex/ship-files-admin (storage, helper, UI, integration) | Scoped Files administration (2026-12-20 15:04 UTC) | deploy/files-sftp/ and tests/files-sftp/ descendants, tests/test_storage_stage.py (access fixtures only), deploy/storage-provision/ and tests/storage-provision/ descendants (access integration only), deploy/storage/storage_access.py, deploy/storage/pool.py and stage.py (access only), install.sh (access only), android/app/src/{main,test}/java/io/nexora/mock/files/ descendants, android/app/src/main/java/io/nexora/mock/ssh/SftpConnection.kt, docs/file-management.md, NEXORA_CONTEXT.md (Files only) | codex/files-admin and codex/files-provision-access (provisioning-only companion) | In progress | 2026-12-20 15:04 UTC |
 
 ## Handle conflicts
@@ -53,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/ship-raid-rollout installed and verified the RAID helper on Home-server. Read-only review reached the A015. A separately submitted General_Storage job completed and the server retained its active API and Temp_Storage mount. Handoff published at 69d6ff6 on codex/raid-decommission. Reservation released.
 - 2026-12-20 Codex/rinto published persistent background Backup creation on codex/background-backup at 770773c037830fb875359973c22bd279f2f2a621. Android debug build and 190 JVM tests, Go checks, and 50 Linux tests passed, including a disposable Restic restore and a real WSL systemd detach fixture. Live Arch Snapper, Btrfs replication, helper repair and paired Android sudo and NetBird recovery remain unverified. Reservation released.
 - 2026-12-20 Codex/ship-raid-delete continued the reserved implementation and published guarded RAID decommissioning on codex/raid-decommission at 9fccf4fb271151b49d440aca84640ce1f1948092. Go tests, vet, static build, Bash syntax, 45 storage fixtures, Android debug assembly and 186 JVM tests passed. RAID 1 and RAID 10 signature removal tested only on disposable sparse files. Physical Arch and phone walkthrough pending. Reservations released.
 - 2026-12-20 Codex/rinto published the simplified Backup interface and manual operations on codex/manual-backup at ef99338f1f24e4e38e764a5549cb162d008d6001. Android debug assembly and 183 JVM tests, Go checks, shell and unit syntax, and 43 Python backup tests passed, including a real disposable Restic restore. Live Arch helper repair, Snapper, Btrfs replication, Discover database backup and phone verification are pending. Reservation released.
