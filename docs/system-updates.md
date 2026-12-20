@@ -31,7 +31,7 @@ systemctl show nexora-update-checker.service -p DynamicUser -p NoNewPrivileges
 journalctl -u nexora-update-checker.service -n 20 --no-pager
 ```
 
-The HTTPS service should still allow only loopback and the configured NetBird interface. Open System Updates and refresh to check the time, package count and advisory status. The check does not perform an upgrade.
+A pre-existing checkupdates link with repeated slashes in the local database path is supported. An unrelated link is rejected and reported in the checker journal. The HTTPS service should still allow only loopback and the configured NetBird interface. Open System Updates and refresh to check the time, package count and advisory status. The check does not perform an upgrade.
 
 ## Starting and recovering an upgrade
 
