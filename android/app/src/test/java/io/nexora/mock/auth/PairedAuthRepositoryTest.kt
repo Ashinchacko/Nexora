@@ -1,6 +1,10 @@
 package io.nexora.mock.auth
 
 import io.nexora.mock.ServerMetrics
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.SECONDS
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -16,7 +20,7 @@ class PairedAuthRepositoryTest {
     private class Fixture : PairedTransport, PairingStorage {
         val first = Pairing.manual("https://100.79.120.231:8443", "AB01".repeat(16))
         val second = Pairing.manual("https://100.79.120.232:8443", "CD23".repeat(16))
-        val calls = mutableListOf<String>()
+        val calls = Collections.synchronizedList(mutableListOf<String>())
         val bearer = "x".repeat(43)
         var time = 1_800_000_000_000L
         var elapsed = 1_000L
@@ -25,6 +29,7 @@ class PairedAuthRepositoryTest {
         var badCredentials = false
         var invalidSession = false
         var rejectCa = false
+        var vaultWrites = 0
         var duringRequest: (String) -> Unit = {}
 
         fun repository() = PairedAuthRepository(this, this, { elapsed }, { time })
@@ -33,7 +38,7 @@ class PairedAuthRepositoryTest {
             connection: PairedConnection, path: String, token: String?, payload: JSONObject?,
         ): JSONObject {
             calls += path
-            if (offline) throw ApiFailure(0, "Server unreachable")
+            if (offline) throw ApiFailure(0, "Server unreachable", connectivityFailure = true)
             duringRequest(path)
             return when (path) {
                 "health" -> JSONObject().put("service", "nexora").put("status", "online")
@@ -87,7 +92,10 @@ class PairedAuthRepositoryTest {
         }
 
         override fun read() = record
-        override fun write(record: PairedRecord) { this.record = record }
+        override fun write(record: PairedRecord) {
+            vaultWrites++
+            this.record = record
+        }
         override fun clear() { record = null }
     }
 
@@ -249,8 +257,8 @@ class PairedAuthRepositoryTest {
         assertTrue(repo.signIn("owner", "fixture password", true).success)
         val id = (repo.state.value as AuthState.SignedIn).session.id
         val requests = MutableStateFlow(MonitorRange.Minute to "")
-        val metrics = ServerMetrics(repo)
-        val job = launch { metrics.observeNetwork(id, requests) }
+        val metrics = ServerMetrics(repo).forSession(id, f.first)
+        val job = launch { metrics.observeNetwork(requests) }
         try {
             withTimeout(5000) {
                 for ((name, index) in listOf("" to 7, "overlay" to 8)) {
@@ -267,9 +275,11 @@ class PairedAuthRepositoryTest {
             job.cancelAndJoin()
         }
         assertNull(metrics.network.value.selected)
+        assertEquals(2, metrics.network.value.interfaces.size)
+        assertEquals(1, f.calls.count { it == "metrics/network" })
     }
 
-    @Test fun slowNetworkReturnKeepsInventoryAndHistory() = runBlocking {
+    @Test fun slowNetworkReturnKeepsBothInventoryAndHistory() = runBlocking {
         val f = Fixture()
         val repo = f.repository()
         assertTrue(repo.pair(f.first).success)
@@ -278,11 +288,11 @@ class PairedAuthRepositoryTest {
         f.calls.clear()
         f.duringRequest = { if (it.startsWith("metrics/")) Thread.sleep(80) }
         val requests = MutableStateFlow(MonitorRange.Minute to "")
-        val metrics = ServerMetrics(repo)
+        val metrics = ServerMetrics(repo).forSession(id, f.first)
         val elapsed = mutableListOf<Long>()
         repeat(11) {
             val start = System.nanoTime()
-            val job = launch { metrics.observeNetwork(id, requests) }
+            val job = launch { metrics.observeNetwork(requests) }
             withTimeout(5000) { metrics.network.first { it.history.isNotEmpty() } }
             elapsed += (System.nanoTime() - start) / 1_000_000L
             job.cancelAndJoin()
@@ -313,12 +323,65 @@ class PairedAuthRepositoryTest {
             assertTrue(runCatching { repo.metricRequest(id, endpoint) }.isFailure)
             assertTrue(repo.state.value is AuthState.ConnectionLost)
             assertFalse(repo.hasCurrentAccess())
+            assertEquals(id, repo.cachedSessionId())
             f.offline = false
             val restored = repo.refresh() as AuthState.SignedIn
             f.invalidSession = true
             assertTrue(runCatching { repo.metricRequest(restored.session.id, endpoint) }.isFailure)
             assertTrue(repo.state.value is AuthState.SignedOut)
             assertNull(f.record?.rememberedToken)
+            assertNull(repo.cachedSessionId())
         }
+    }
+
+    @Test fun slowMetricDoesNotBlockOtherReadsOrLogoutAndItsResultIsDiscarded() = runBlocking {
+        val f = Fixture()
+        val repo = f.repository()
+        assertTrue(repo.pair(f.first).success)
+        assertTrue(repo.signIn("owner", "fixture password", true).success)
+        val id = (repo.state.value as AuthState.SignedIn).session.id
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        f.duringRequest = { path ->
+            if (path == MetricEndpoint.Cpu.path) {
+                started.countDown()
+                check(release.await(8, SECONDS))
+            }
+        }
+        val slow = async(kotlinx.coroutines.Dispatchers.Default) { runCatching { repo.metricRequest(id, MetricEndpoint.Cpu) } }
+        try {
+            assertTrue(started.await(4, SECONDS))
+            withTimeout(4_000) {
+                repo.metricRequest(id, MetricEndpoint.Memory)
+                assertTrue(repo.signOut(id).success)
+            }
+            assertNull(repo.cachedSessionId())
+        } finally {
+            release.countDown()
+        }
+        assertTrue(slow.await().isFailure)
+    }
+
+    @Test fun cacheScopeSurvivesReverificationAndHidesOnUnclassifiedFailureOrExpiry() = runBlocking {
+        val f = Fixture()
+        val repo = f.repository()
+        assertTrue(repo.pair(f.first).success)
+        assertTrue(repo.signIn("owner", "fixture password", true).success)
+        val id = (repo.state.value as AuthState.SignedIn).session.id
+        val vaultWrites = f.vaultWrites
+        repo.beginChecking()
+        assertFalse(repo.hasCurrentAccess())
+        assertEquals(id, repo.cachedSessionId())
+        assertEquals(id, (repo.refresh() as AuthState.SignedIn).session.id)
+        assertEquals(vaultWrites, f.vaultWrites)
+        f.duringRequest = { throw ApiFailure(0, "Certificate validation failed") }
+        assertTrue(repo.refresh() is AuthState.ConnectionLost)
+        assertNull(repo.cachedSessionId())
+        repo.networkChanged()
+        assertNull(repo.cachedSessionId())
+        f.duringRequest = {}
+        assertEquals(id, (repo.refresh() as AuthState.SignedIn).session.id)
+        f.time += 3_600_000
+        assertNull(repo.cachedSessionId())
     }
 }

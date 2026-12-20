@@ -59,8 +59,18 @@ private fun number(value: Double?): String = value?.let { String.format(Locale.R
     var sort by rememberSaveable { mutableStateOf("CPU") }
     var pending by remember { mutableStateOf<DemoProcess?>(null) }
     var message by rememberSaveable { mutableStateOf("") }
-    val matching = state.processes.filter { it.running && (it.name.contains(query, true) || it.user.contains(query, true) || it.pid.toString().contains(query)) }
-    val rows = when (sort) { "Memory" -> matching.sortedByDescending { it.memoryBytes ?: -1 }; "PID" -> matching.sortedBy { it.pid }; "Name" -> matching.sortedBy { it.name }; else -> matching.sortedByDescending { it.cpuPercent ?: -1.0 } }
+    val rows = remember(state.processes, query, sort) {
+        val matching = state.processes.filter { process ->
+            process.running && (process.name.contains(query, true) ||
+                process.user.contains(query, true) || process.pid.toString().contains(query))
+        }
+        when (sort) {
+            "Memory" -> matching.sortedByDescending { it.memoryBytes ?: -1 }
+            "PID" -> matching.sortedBy { it.pid }
+            "Name" -> matching.sortedBy { it.name }
+            else -> matching.sortedByDescending { it.cpuPercent ?: -1.0 }
+        }
+    }
     LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item { Header("Processes", "${rows.size} matching · shared demo runtime") }
         item { NexoraSearchBar(query, { query = it }, prompt = "Search name, user or PID") }
@@ -189,7 +199,14 @@ private fun applicable(container: DemoContainer): List<ContainerAction> = when (
     var input by rememberSaveable { mutableStateOf("") }
     var transcript by rememberSaveable { mutableStateOf("Nexora local demo terminal\nNo shell, process execution, SSH or network access. Type help.\n") }
     val scroll = rememberScrollState()
-    LaunchedEffect(transcript) { scroll.animateScrollTo(scroll.maxValue) }
+    var followOutput by remember { mutableStateOf(false) }
+    LaunchedEffect(transcript, followOutput) {
+        if (followOutput) {
+            withFrameNanos { }
+            scroll.animateScrollTo(scroll.maxValue)
+            followOutput = false
+        }
+    }
     Column(modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Terminal", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -215,6 +232,7 @@ private fun applicable(container: DemoContainer): List<ContainerAction> = when (
                 val response = verb?.let { runDemoVerb(repository, it) } ?: "Unsupported demo verb. Type help; shell syntax is never executed."
                 transcript = (transcript + "\n> $input\n$response\n").takeLast(24000)
                 input = ""
+                followOutput = true
             },
             enabled = input.isNotBlank(), modifier = Modifier.fillMaxWidth(),
         ) { Text("Run locally in demo") }

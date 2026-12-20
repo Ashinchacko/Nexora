@@ -70,11 +70,7 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             auth.state.collect {
-                when (val access = auth.state.value) {
-                    is AuthState.SignedIn -> model.metrics.retainOnly(access.session.id)
-                    is AuthState.SignedOut, is AuthState.Unpaired, AuthState.Restoring -> model.metrics.retainOnly(null)
-                    else -> Unit
-                }
+                model.metrics.retainOnly(auth.cachedSessionId())
             }
         }
         lifecycleScope.launch {

@@ -70,10 +70,17 @@ internal class PairedAuthRepository(
     private var token: String? = null
     private var remembered = false
     private var session: AuthSession? = null
+    private var cachedSession: AuthSession? = null
+    private var cacheDisplayAllowed = false
 
     fun hasCurrentAccess(): Boolean = synchronized(accessLock) {
         val signedIn = state.value as? AuthState.SignedIn
         signedIn != null && signedIn.session.expiresAt > now() && elapsedMillis() < verifiedUntil
+    }
+
+    /** Identifies telemetry for recovery only. It does not grant access to protected screens or endpoints. */
+    fun cachedSessionId(): String? = synchronized(accessLock) {
+        cachedSession?.takeIf { cacheDisplayAllowed && it.expiresAt > now() }?.id
     }
 
     fun networkChanged() {
@@ -107,6 +114,7 @@ internal class PairedAuthRepository(
             val verified = verifyHealth(PairedConnection(candidate))
             requireCurrent(epoch)
             vault.write(PairedRecord(verified, null))
+            clearCachedSession()
             token = null
             remembered = false
             session = null
@@ -151,7 +159,7 @@ internal class PairedAuthRepository(
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
             if (connection.value == null) publish(AuthState.Unpaired(message(failure)))
-            else loseAccess(epoch, message(failure))
+            else loseAccess(epoch, message(failure), (failure as? ApiFailure)?.connectivityFailure == true)
         }
         state.value
     }
@@ -201,6 +209,7 @@ internal class PairedAuthRepository(
         }
         val current = token
         val epoch = currentGeneration()
+        clearCachedSession()
         publish(AuthState.Restoring)
         try {
             clearSession(stored)
@@ -218,6 +227,7 @@ internal class PairedAuthRepository(
     suspend fun forget(): AuthResult = serialized {
         val old = connection.value
         val current = token
+        clearCachedSession()
         publish(AuthState.Restoring)
         try {
             vault.clear()
@@ -247,11 +257,7 @@ internal class PairedAuthRepository(
     }
 
     /** Keep the bearer private. The caller can only select a predefined metric. */
-    suspend fun metricRequest(sessionId: String, endpoint: MetricEndpoint, range: MonitorRange? = null, interfaceIndex: Int? = null, deviceId: String? = null): JSONObject = serialized {
-        val epoch = currentGeneration()
-        check(hasCurrentAccess() && session?.id == sessionId)
-        val paired = checkNotNull(connection.value)
-        val bearer = checkNotNull(token)
+    suspend fun metricRequest(sessionId: String, endpoint: MetricEndpoint, range: MonitorRange? = null, interfaceIndex: Int? = null, deviceId: String? = null): JSONObject {
         require((endpoint == MetricEndpoint.Network && range != null) == (interfaceIndex != null))
         require(interfaceIndex == null || interfaceIndex > 0)
         require((endpoint == MetricEndpoint.Storage && range != null) == (deviceId != null))
@@ -261,24 +267,39 @@ internal class PairedAuthRepository(
             if (deviceId != null) append("&id=$deviceId")
             if (interfaceIndex != null) append("&interface=$interfaceIndex")
         }
-        try {
-            val response = api.request(paired, path, bearer)
-            requireCurrent(epoch)
-            check(hasCurrentAccess())
-            response
+        val (epoch, paired, bearer) = mutex.withLock {
+            val epoch = currentGeneration()
+            check(hasCurrentAccess() && session?.id == sessionId)
+            Triple(epoch, checkNotNull(connection.value), checkNotNull(token))
+        }
+        val response = try {
+            withContext(Dispatchers.IO) { api.request(paired, path, bearer) }
         } catch (failure: ApiFailure) {
-            if (failure.status == 401) {
-                try {
-                    clearSession(paired)
-                    grant(epoch, AuthState.SignedOut(failure.message))
-                } catch (error: Exception) {
-                    loseAccess(epoch, message(error))
-                    throw error
+            if (failure.status == 401 || failure.status == 0) serialized {
+                if (currentGeneration() == epoch && session?.id == sessionId && token == bearer &&
+                    connection.value?.pairing == paired.pairing && connection.value?.ca == paired.ca
+                ) {
+                    if (failure.status == 401) {
+                        try {
+                            // Keep current identity and observation time when verification raced this request.
+                            clearSession(checkNotNull(connection.value))
+                            grant(epoch, AuthState.SignedOut(failure.message))
+                        } catch (error: Exception) {
+                            loseAccess(epoch, message(error))
+                            throw error
+                        }
+                    } else {
+                        loseAccess(epoch, message(failure), failure.connectivityFailure)
+                    }
                 }
-            } else if (failure.status == 0) {
-                loseAccess(epoch, message(failure))
             }
             throw failure
+        }
+        return mutex.withLock {
+            requireCurrent(epoch)
+            check(hasCurrentAccess() && session?.id == sessionId && token == bearer &&
+                connection.value?.pairing == paired.pairing && connection.value?.ca == paired.ca)
+            response
         }
     }
 
@@ -292,11 +313,19 @@ internal class PairedAuthRepository(
     }
 
     private fun saveVerified(verified: PairedConnection) {
-        vault.write(PairedRecord(verified, token.takeIf { remembered }))
+        val before = connection.value
+        // Verification time and uptime are refreshed in memory. Pairing, login and logout
+        // persist their credentials immediately, and a changed certificate or identity is saved here.
+        if (before == null || before.pairing != verified.pairing || before.ca != verified.ca ||
+            before.server?.name != verified.server?.name || before.server?.platform != verified.server?.platform
+        ) {
+            vault.write(PairedRecord(verified, token.takeIf { remembered }))
+        }
         mutableConnection.value = verified
     }
 
     private fun clearSession(stored: PairedConnection) {
+        clearCachedSession()
         session = null
         token = null
         remembered = false
@@ -321,10 +350,18 @@ internal class PairedAuthRepository(
         return AuthSession(session?.id ?: UUID.randomUUID().toString(), username, seconds * 1000, remember)
     }
 
-    private fun enter(epoch: Long, active: AuthSession) {
+    private fun enter(epoch: Long, active: AuthSession) = synchronized(accessLock) {
+        requireCurrent(epoch)
         val username = active.accountId
-        grant(epoch, AuthState.SignedIn(AdministratorAccount(username, username, username, true, false), active))
         session = active
+        cachedSession = active
+        cacheDisplayAllowed = true
+        grant(epoch, AuthState.SignedIn(AdministratorAccount(username, username, username, true, false), active))
+    }
+
+    private fun clearCachedSession() = synchronized(accessLock) {
+        cachedSession = null
+        cacheDisplayAllowed = false
     }
 
     private fun identity(connection: PairedConnection, token: String): PairedServer {
@@ -368,8 +405,11 @@ internal class PairedAuthRepository(
         access
     }
 
-    private fun loseAccess(epoch: Long, reason: String) = synchronized(accessLock) {
-        if (epoch == generation) publish(AuthState.ConnectionLost(reason))
+    private fun loseAccess(epoch: Long, reason: String, connectivityFailure: Boolean = false) = synchronized(accessLock) {
+        if (epoch == generation) {
+            cacheDisplayAllowed = cacheDisplayAllowed && connectivityFailure
+            publish(AuthState.ConnectionLost(reason))
+        }
     }
 
     private suspend fun <T> serialized(block: () -> T): T = mutex.withLock {

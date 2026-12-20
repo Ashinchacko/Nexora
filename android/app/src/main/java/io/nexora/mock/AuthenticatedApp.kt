@@ -31,7 +31,9 @@ import io.nexora.mock.design.NexoraMotion
 import io.nexora.mock.design.NexoraTheme
 import io.nexora.mock.design.PrimaryButton
 import io.nexora.mock.notifications.data.PersistentNotificationsRepository
+import io.nexora.mock.monitoring.stampLabel
 import io.nexora.mock.settings.Appearance
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
@@ -61,6 +63,20 @@ internal fun AuthenticatedApp(
     val paired = connection
     val signedIn = (access as? AuthState.SignedIn)?.takeIf { !changingServer && auth.hasCurrentAccess() }
     val identity = paired?.server
+    val recoverySession by produceState<String?>(null, access, changingServer) {
+        value = null
+        while (access is AuthState.ConnectionLost && !changingServer) {
+            value = auth.cachedSessionId()
+            if (value == null) break
+            delay(1_000)
+        }
+    }
+    var savedSessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(access, signedIn?.session?.id) {
+        val permitted = signedIn?.session?.id ?: auth.cachedSessionId()
+        savedSessionId?.takeIf { it != permitted }?.let(protectedState::removeState)
+        savedSessionId = permitted
+    }
 
     fun reconnect() {
         if (busy) return
@@ -177,6 +193,8 @@ internal fun AuthenticatedApp(
                         access is AuthState.SignedOut -> signIn(true)
                         else -> ConnectionRecovery(
                             reason = (access as? AuthState.ConnectionLost)?.reason,
+                            lastReadings = recoverySession?.takeIf { it == auth.cachedSessionId() }
+                                ?.let(dashboard.metrics::cachedReadings).orEmpty(),
                             onRetry = ::reconnect,
                             onChangeServer = ::changeServer,
                             onForget = { confirmForget = true },
@@ -226,7 +244,10 @@ internal fun AuthenticatedApp(
 }
 
 @Composable
-private fun ConnectionRecovery(reason: String?, onRetry: () -> Unit, onChangeServer: () -> Unit, onForget: () -> Unit) {
+private fun ConnectionRecovery(
+    reason: String?, lastReadings: List<OfflineReading>,
+    onRetry: () -> Unit, onChangeServer: () -> Unit, onForget: () -> Unit,
+) {
     Box(Modifier.fillMaxSize()) {
         AuthBackdrop(Modifier.matchParentSize())
         Column(Modifier.align(Alignment.Center).widthIn(max = 420.dp).fillMaxWidth().safeDrawingPadding()
@@ -237,6 +258,10 @@ private fun ConnectionRecovery(reason: String?, onRetry: () -> Unit, onChangeSer
                 style = MaterialTheme.typography.headlineSmall)
             if (reason != null) {
                 Text(reason, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                for (reading in lastReadings) {
+                    Text("${reading.label} · ${reading.value} · Stale · ${stampLabel.format(reading.at)}",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                }
                 PrimaryButton(onClick = onRetry, modifier = Modifier.fillMaxWidth()) { Text("Retry") }
                 MotionTextButton(onClick = onChangeServer) { Text("Change server") }
                 MotionTextButton(onClick = onForget) { Text("Forget server") }

@@ -103,7 +103,7 @@ internal fun restoreRoutes(stack: List<String>, drives: Set<String>, arrays: Set
 
 // Retained for the standalone reference snapshot screen.
 internal enum class SystemPage { Services, Storage }
-private val sections = listOf("Services", "Storage", "Processes", "Network", "Logs", "Hardware", "Administration")
+private val sections = listOf("Services", "Storage", "Processes", "Network", "Hardware", "Administration")
 private const val FAILED = "Failed services"
 private const val NOTIFICATIONS = "Notifications"
 private const val NOTIFICATION_SETTINGS = "Notification Settings"
@@ -111,7 +111,8 @@ private const val NOTIFICATION_PERMISSION = "Notification permission"
 private const val TEST_NOTIFICATION = "Test Notification"
 private val notificationRoutes = setOf(NOTIFICATIONS, NOTIFICATION_SETTINGS, NOTIFICATION_PERMISSION, TEST_NOTIFICATION)
 private fun rootFor(route: String) = when {
-    route in sections || route == FAILED || route.startsWith("unit:") || route.startsWith("drive:") || route.startsWith("array:") -> Destination.System
+    route in sections || route == "Logs" || route == FAILED || route.startsWith("unit:") ||
+        route.startsWith("drive:") || route.startsWith("array:") -> Destination.System
     route == "Apps" -> Destination.Apps
     route == "Terminal" -> Destination.Terminal
     route == "Files" -> Destination.Files
@@ -152,7 +153,10 @@ internal fun NexoraApp(
         loaded
     }
     val files = storage?.files
-    val raid by model.metrics.storage.collectAsStateWithLifecycle()
+    val metrics = remember(model.metrics, auth.session.id, connection.pairing) {
+        model.metrics.forSession(auth.session.id, connection.pairing)
+    }
+    val raid by metrics.storage.collectAsStateWithLifecycle()
     val appState = storage?.apps?.state?.collectAsStateWithLifecycle()?.value
     val scope = rememberCoroutineScope()
     val projection = remember(storage, model.demo) { storage?.let { AppsDemoProjection(model.demo, it.apps, scope) } }
@@ -194,7 +198,6 @@ internal fun NexoraApp(
         route == "Home" -> MonitorRange.FifteenMinutes
         else -> null
     }
-    val metrics = model.metrics
     val cpu by metrics.cpu.collectAsStateWithLifecycle()
     val memory by metrics.memory.collectAsStateWithLifecycle()
     val memoryDetail = route == "metric:Ram" || route == "metric:Swap"
@@ -205,12 +208,12 @@ internal fun NexoraApp(
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val storageRoute = route == "Storage" || route.startsWith("drive:") || route.startsWith("array:")
-    val performance = remember(route) { mutableStateOf<String?>(null) }
+    val performance = rememberSaveable(route) { mutableStateOf<String?>(null) }
     if (storageRoute || route == "Home" || route == "Hardware" || route == "metric:Temperature") {
         val selection by rememberUpdatedState(performance.value)
         LaunchedEffect(metrics, lifecycle, auth.session.id) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                metrics.observeStorage(auth.session.id, snapshotFlow { selection })
+                metrics.observeStorage(snapshotFlow { selection })
             }
         }
     }
@@ -221,15 +224,15 @@ internal fun NexoraApp(
         val request by rememberUpdatedState(range to (linkedNic ?: prefs.nicId))
         LaunchedEffect(metrics, lifecycle, auth.session.id) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                metrics.observeNetwork(auth.session.id, snapshotFlow { request })
+                metrics.observeNetwork(snapshotFlow { request })
             }
         }
     }
     if (cpuRange != null || route == "Hardware") {
-        val visibleRange by rememberUpdatedState(cpuRange)
+        val visibleRequest by rememberUpdatedState(cpuRange to if (route == "metric:Temperature") 9_000L else 3_000L)
         LaunchedEffect(metrics, lifecycle, auth.session.id) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                metrics.observeCpu(auth.session.id, snapshotFlow { visibleRange })
+                metrics.observeCpu(snapshotFlow { visibleRequest })
             }
         }
     }
@@ -237,7 +240,7 @@ internal fun NexoraApp(
         val visibleRange by rememberUpdatedState(memoryRange)
         LaunchedEffect(metrics, lifecycle, auth.session.id) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                metrics.observeMemory(auth.session.id, snapshotFlow { visibleRange })
+                metrics.observeMemory(snapshotFlow { visibleRange })
             }
         }
     }
@@ -268,11 +271,7 @@ internal fun NexoraApp(
     fun switchRoot(dest: Destination) {
         routeDirection = dest.ordinal.compareTo(rootFor(route).ordinal)
         linkedNic = null
-        val root = if (dest == Destination.System) systemSection else dest.name
-        if (dest == Destination.Apps) {
-            category = null; allApps = false; detailId = null; installingId = null
-            addScreen = null; addSheet = false; pickedMetadata = null; pickerError = null; pickedIcon = null; removeId = null
-        }
+        val root = if (dest == Destination.System) systemSection.takeIf { it in sections } ?: sections.first() else dest.name
         stack = if (root == "Home") arrayListOf(root) else arrayListOf("Home", root)
     }
     fun followLink(link: NexoraLink, replace: Boolean) {
@@ -289,6 +288,17 @@ internal fun NexoraApp(
             "service" -> listOfNotNull("Services", link.resourceId?.let { "unit:$it" })
             "podman", "apps", "app-updates" -> {
                 switchRoot(Destination.Apps)
+                // Explicit shortcuts open their target tab. Ordinary tab switches keep the current Apps page.
+                category = null
+                allApps = false
+                detailId = null
+                installingId = null
+                addScreen = null
+                addSheet = false
+                pickedMetadata = null
+                pickerError = null
+                pickedIcon = null
+                removeId = null
                 appTab = when (link.destination) { "podman" -> 3; "app-updates" -> 2; else -> 0 }
                 listOf("Apps")
             }

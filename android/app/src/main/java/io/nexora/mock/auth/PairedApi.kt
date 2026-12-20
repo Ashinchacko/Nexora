@@ -7,8 +7,11 @@ import android.net.NetworkCapabilities
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.net.ConnectException
 import java.net.InetAddress
 import java.net.Proxy
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -19,10 +22,13 @@ import java.util.Base64
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
+import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
-internal class ApiFailure(val status: Int, message: String) : IOException(message)
+internal class ApiFailure(
+    val status: Int, message: String, val connectivityFailure: Boolean = false,
+) : IOException(message)
 
 internal interface PairedTransport {
     fun request(connection: PairedConnection, path: String, token: String? = null, payload: JSONObject? = null): JSONObject
@@ -43,6 +49,20 @@ internal fun ConnectivityManager.overlayNetwork(pairing: Pairing): Network? {
 
 internal class PairedApi(context: Context) : PairedTransport {
     private val manager = context.getSystemService(ConnectivityManager::class.java)
+    private data class TlsBinding(
+        val network: Network, val pairing: Pairing, val ca: String?, val factory: SSLSocketFactory,
+    )
+    private var tlsBinding: TlsBinding? = null
+
+    @Synchronized
+    private fun socketFactory(network: Network, paired: PairedConnection): SSLSocketFactory {
+        tlsBinding?.let {
+            if (it.network == network && it.pairing == paired.pairing && it.ca == paired.ca) return it.factory
+        }
+        val tls = SSLContext.getInstance("TLS")
+        tls.init(null, arrayOf(PinnedCaTrustManager(paired.pairing, paired.ca)), null)
+        return tls.socketFactory.also { tlsBinding = TlsBinding(network, paired.pairing, paired.ca, it) }
+    }
 
     override fun request(connection: PairedConnection, path: String, token: String?, payload: JSONObject?): JSONObject {
         check(connection.ca != null || (path == "health" && token == null && payload == null))
@@ -62,22 +82,20 @@ internal class PairedApi(context: Context) : PairedTransport {
 
     private fun requestBody(paired: PairedConnection, path: String, token: String?, payload: JSONObject?): ByteArray {
         val network = manager.overlayNetwork(paired.pairing)
-            ?: throw ApiFailure(0, "Connect to NetBird on this phone and try again.")
+            ?: throw ApiFailure(0, "Connect to NetBird on this phone and try again.", connectivityFailure = true)
         val connection = try {
             network.openConnection(URL("${paired.pairing.address}/api/v1/$path"), Proxy.NO_PROXY) as HttpsURLConnection
-        } catch (_: IOException) {
-            throw ApiFailure(0, "The server is unreachable over NetBird.")
+        } catch (failure: IOException) {
+            throw ApiFailure(0, "The server is unreachable over NetBird.", isConnectionFailure(failure))
         }
+        var responseConsumed = false
         try {
-            val tls = SSLContext.getInstance("TLS")
-            tls.init(null, arrayOf(PinnedCaTrustManager(paired.pairing, paired.ca)), null)
-            connection.sslSocketFactory = tls.socketFactory
+            connection.sslSocketFactory = socketFactory(network, paired)
             connection.instanceFollowRedirects = false
             connection.useCaches = false
             connection.connectTimeout = 3_000
             connection.readTimeout = 3_000
             connection.setRequestProperty("Accept", if (path == "tls/ca") "application/x-pem-file" else "application/json")
-            connection.setRequestProperty("Connection", "close")
             if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
             if (payload != null || path == "auth/logout") connection.requestMethod = "POST"
             if (payload != null) {
@@ -99,7 +117,7 @@ internal class PairedApi(context: Context) : PairedTransport {
                 429 -> "Too many sign-in attempts. Wait a minute and try again."
                 else -> "The Nexora server returned an error (HTTP $status)."
             })
-            return connection.inputStream.use { input ->
+            val body = connection.inputStream.use { input ->
                 val output = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(1024)
                 val maxBytes = if (path.startsWith("metrics/") || path.startsWith("storage/")) 512 * 1024 else 8192
@@ -114,6 +132,8 @@ internal class PairedApi(context: Context) : PairedTransport {
                 }
                 output.toByteArray()
             }
+            responseConsumed = true
+            return body
         } catch (failure: ApiFailure) {
             throw failure
         } catch (_: SSLException) {
@@ -122,12 +142,17 @@ internal class PairedApi(context: Context) : PairedTransport {
             if (failure.message?.contains("Hostname", ignoreCase = true) == true) {
                 throw ApiFailure(0, "The server certificate does not match the paired address.")
             }
-            throw ApiFailure(0, "The server is unreachable over NetBird. Check the connection and try again.")
+            throw ApiFailure(0, "The server is unreachable over NetBird. Check the connection and try again.",
+                isConnectionFailure(failure))
         } finally {
-            connection.disconnect()
+            // A fully consumed and closed response stream can return the connection to Android's pool.
+            if (!responseConsumed) connection.disconnect()
         }
     }
 }
+
+private fun isConnectionFailure(failure: IOException): Boolean =
+    failure is ConnectException || failure is SocketTimeoutException || failure is SocketException
 
 private fun checkCa(pairing: Pairing, ca: X509Certificate) {
     val expected = pairing.fingerprint.removePrefix("SHA256:").chunked(2)

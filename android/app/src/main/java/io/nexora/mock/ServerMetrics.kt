@@ -7,11 +7,6 @@ import io.nexora.mock.auth.Pairing
 import io.nexora.mock.monitoring.MonitorRange
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -25,63 +20,20 @@ import org.json.JSONObject
 internal class ServerMetrics(private val auth: PairedAuthRepository) {
     private var active: MetricSession? = null
 
-    private val visibleCpu = MutableStateFlow(CpuUiState())
-    val cpu = visibleCpu.asStateFlow()
-    private val visibleMemory = MutableStateFlow(MemoryUiState())
-    val memory = visibleMemory.asStateFlow()
-    private val visibleNetwork = MutableStateFlow(NetworkUiState())
-    val network = visibleNetwork.asStateFlow()
-    private val visibleStorage = MutableStateFlow(StorageUiState())
-    val storage = visibleStorage.asStateFlow()
-
-    suspend fun observeCpu(id: String, ranges: Flow<MonitorRange?>) =
-        publish(id, visibleCpu, MetricSession::cpu) { observeCpu(ranges.map { it to 3_000L }) }
-
-    suspend fun observeMemory(id: String, ranges: Flow<MonitorRange?>) =
-        publish(id, visibleMemory, MetricSession::memory) { observeMemory(ranges) }
-
-    suspend fun observeNetwork(id: String, requests: Flow<Pair<MonitorRange, String>>) =
-        publish(id, visibleNetwork, MetricSession::network) { observeNetwork(requests) }
-
-    suspend fun observeStorage(id: String, selections: Flow<String?>) =
-        publish(id, visibleStorage, MetricSession::storage) { observeStorage(selections) }
-
-    private suspend fun <T> publish(
-        id: String, target: MutableStateFlow<T>, source: (MetricSession) -> StateFlow<T>,
-        observe: suspend MetricSession.() -> Unit,
-    ): Unit = coroutineScope {
-        val pairing = auth.connection.value?.pairing ?: return@coroutineScope
-        val connected = forSession(id, pairing)
-        val publisher = launch(start = CoroutineStart.UNDISPATCHED) {
-            source(connected).collect { if (active === connected) target.value = it }
-        }
-        try {
-            connected.observe()
-        } finally {
-            publisher.cancel()
-        }
-    }
-
-    private fun forSession(id: String, pairing: Pairing): MetricSession {
-        active?.takeIf { it.id == id && it.pairing == pairing }?.let { return it }
-        clear()
-        return MetricSession(id, pairing,
+    fun forSession(id: String, pairing: Pairing): MetricSession =
+        active?.takeIf { it.id == id && it.pairing == pairing } ?: MetricSession(id, pairing,
             fetch = { endpoint, range, index, device -> auth.metricRequest(id, endpoint, range, index, device) },
         ).also { active = it }
-    }
 
     fun retainOnly(id: String?) {
-        if (active?.id != id) clear()
+        if (active?.id != id) active = null
     }
 
-    private fun clear() {
-        active = null
-        visibleCpu.value = CpuUiState()
-        visibleMemory.value = MemoryUiState()
-        visibleNetwork.value = NetworkUiState()
-        visibleStorage.value = StorageUiState()
-    }
+    fun cachedReadings(id: String): List<OfflineReading> =
+        active?.takeIf { it.id == id }?.offlineReadings().orEmpty()
 }
+
+internal data class OfflineReading(val label: String, val value: String, val at: Instant)
 
 /** There is one sequential polling loop per visible resource, with no background fetches. */
 internal class MetricSession(
@@ -107,6 +59,15 @@ internal class MetricSession(
     private val memorySeries = MetricCache<MonitorRange, MetricHistory<MemorySample>>(5, now)
     private val networkSeries = MetricCache<Triple<String, Int, MonitorRange>, MetricHistory<NetworkSample>>(12, now)
     private val storageSeries = MetricCache<String, MetricHistory<StorageSample>>(12, now)
+
+    fun offlineReadings(): List<OfflineReading> = buildList {
+        cpuNow[Unit]?.let { it.usagePercent?.let { used ->
+            add(OfflineReading("CPU", io.nexora.mock.monitoring.percent(used), it.at))
+        } }
+        memoryNow[Unit]?.let { it.usedBytes?.let { used ->
+            add(OfflineReading("RAM used", io.nexora.mock.design.formatBytes(used), it.at))
+        } }
+    }
 
     suspend fun observeCpu(requests: Flow<Pair<MonitorRange?, Long>>) = poll(requests, "CPU") { (range, interval), error ->
         fun publish(issue: String?) {
