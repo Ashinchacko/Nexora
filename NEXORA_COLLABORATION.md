@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship-files-sudo-rejection | Distinguish rejected Files sudo credentials from unconfirmed delete jobs (2026-12-20 20:26 UTC) | Android Files SFTP client, Files SSH sudo transport and related JVM tests, NEXORA_CONTEXT.md and docs/file-management.md (Files sections only) | codex/admin-files-system-backup | In progress | 2026-12-20 20:26 UTC |
 
 ## Handle conflicts
 
