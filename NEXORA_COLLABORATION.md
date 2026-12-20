@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto | Merge native SFTP into master (2026-12-20 07:13:05 UTC) | NEXORA_CONTEXT.md, Android Files and SSH integration paths on master | codex/native-sftp | Integration verification | 2026-12-20 07:13:05 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 Codex/rinto merged native Android SFTP Files into master at 29fed9c9659fe726a1b0761b686de1449d8e2051. Android debug build, 175 JVM tests, Linux Go vet and 70 Go cases, and five disposable installer fixtures passed. Live Android-to-Arch SFTP remains unverified. SFTP reservation released.
 - 2026-12-20 Codex/rinto published native Android SFTP Files on codex/native-sftp at 3a3c3774412ed6810f2b8ddfd4a9bc1ff7929db7. Android debug build, Linux Go checks and disposable installer fixtures passed. Live Android-to-Arch SFTP remains unverified. SFTP reservation released.
 - 2026-12-20 Codex/ship-process-fix published a0eb16d18f798d8ca4b4a644250cdc645e9d636d and deployed the read-only process metrics correction. Verified CPU and RSS for all 198 sampled rows. Reservation released.
 - 2026-12-20 Codex/rinto published native Android SSH and Arch key setup on master at fbaa4fca43038df3fae60db34223380a4e0f5811. Android debug build, Linux Go checks and disposable installer fixtures passed. Live phone-to-Arch SSH and service activation remain unverified. SSH reservation released.
