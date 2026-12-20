@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-discover | Immich Discover and rootless Compose (2026-12-20 08:29 UTC) | Apps descendants, Android SSH deployment transport, NexoraApp.kt and shared Live Apps integration paths, Android Apps tests/resources, catalog/, deploy/apps/, install.sh, deploy/podman/, server Podman and API integration, tests/apps/, README.md, docs/podman.md, docs/backend-api.md, docs/immich.md, NEXORA_CONTEXT.md | codex/discover-immich | Verified locally, publishing | 2026-12-20 08:48 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-20 08:49 UTC Codex/ship-discover published and verified Immich Discover at d1d3768f0c2ccc3331dcfac25c00fd019675bbb1 on codex/discover-immich. Android debug assembly and 197 JVM cases, Go checks, 35 Apps Python tests, installer fixtures, official release asset verification, real Arch Compose configuration and isolated rootless lifecycle passed. Full Immich deployment, live backup, reboot and phone recovery remain unverified. No production rollout. File reservations released.
 - 2026-12-20 08:45 UTC Codex/ship-checker verified 2bddac18de22fefec420c1c4bbfd83141b73851e on codex/isolated-update-checker. Cache migration fixed and activated on Home-server. Zero updates, advisory data and news available. NetBird restrictions verified. Go checks passed, Android build and tests up to date. A015 disconnected for final refresh. Reservations released.
 - 2026-12-20 08:41 UTC Codex/ship-checker verified 3d193023e146b89d9b0e0fcaafc10c642431b5bf on codex/isolated-update-checker. Initial deployment rolled back on pacman sync failure. Corrected sandbox check passed on Home-server along with Go tests, vet and builds. Staged for interactive activation and phone verification. Reservations released.
 - 2026-12-20 08:36 UTC Codex/ship-checker verified 9e3fe246a0030c8afae92f540430b6d4584ce49c on codex/isolated-update-checker. Go tests, vet, static build, Android assembly and 178 JVM tests passed. Temporary unprivileged Home-server checker verified cache, zero updates, advisory and news access. Staged for interactive activation. Installed service and phone refresh pending. Reservations released.
