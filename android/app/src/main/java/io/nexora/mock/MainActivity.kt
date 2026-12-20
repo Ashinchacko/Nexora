@@ -185,7 +185,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         if (!isChangingConfigurations) {
             terminal.clear()
-            sftp.clear(preservePrompt = true)
+            sftp.leaveForeground()
         }
         super.onStop()
     }

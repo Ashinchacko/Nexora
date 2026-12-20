@@ -30,6 +30,29 @@ class SftpFilesPolicyTest {
     }
 
     @Test
+    fun manualNavigationUsesMostSpecificLocationAndKeepsLiteralNames() {
+        val root = LiveLocation("root", "Root", "/", "", null, null, null, true, true)
+        val home = root.copy(id = "home", mountPath = "/home/owner", isHome = true)
+        val mount = root.copy(id = "mount", mountPath = "/home/owner/Volume", system = false)
+        val locations = listOf(root, home, mount)
+        assertEquals(FileTarget("mount", "O'Brien 世界"), SftpPathPolicy.targetFor("/home/owner/Volume/O'Brien 世界/", locations))
+        assertEquals(FileTarget("home", "Volume 2"), SftpPathPolicy.targetFor("/home/owner/Volume 2", locations))
+        assertEquals(FileTarget("root"), SftpPathPolicy.targetFor("/", locations))
+        assertThrows(LiveFilesFailure::class.java) { SftpPathPolicy.targetFor("/home/owner/../guest", locations) }
+        assertThrows(LiveFilesFailure::class.java) { SftpPathPolicy.targetFor("/home/owner/.ssh", locations) }
+    }
+
+    @Test
+    fun typeSortingRetainsFoldersFirstWithEitherDirection() {
+        val folder = LiveEntry("Folder", "Folder", true, 0, 0, "")
+        val archive = LiveEntry("z.ArChive", "z.ArChive", false, 0, 0, "")
+        val video = LiveEntry("a.Video", "a.Video", false, 0, 0, "")
+        val entries = listOf(video, archive, folder)
+        assertEquals(listOf(folder, archive, video), sortLiveEntries(entries, FileOrder.Type, false))
+        assertEquals(listOf(folder, video, archive), sortLiveEntries(entries, FileOrder.Type, true))
+    }
+
+    @Test
     fun buildsReadOnlyVolumesFromFreshStorageInventoryAndDeduplicatesMounts() {
         val pool = StorageDevice(id = "pool", raid = StorageRaid(level = "Btrfs RAID 1"), filesystems = listOf(
             StorageFilesystem(type = "btrfs", mounts = listOf("/Storage/main", "/"), totalBytes = 500,

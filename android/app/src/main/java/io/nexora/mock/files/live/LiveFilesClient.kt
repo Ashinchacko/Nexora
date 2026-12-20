@@ -19,6 +19,7 @@ internal data class LiveLocation(
     val readOnly: Boolean,
     val system: Boolean,
     val isHome: Boolean = false,
+    val filesystemReadOnly: Boolean? = null,
 )
 
 internal data class LiveShortcut(val label: String, val target: FileTarget)
@@ -44,11 +45,15 @@ internal data class LiveEntry(
     val modifiedMs: Long,
     val permissions: String,
     val kind: RemoteEntryKind = if (directory) RemoteEntryKind.Directory else RemoteEntryKind.File,
+    val ownerUid: Long? = null,
+    val groupGid: Long? = null,
+    val linkTarget: String? = null,
+    val sizeKnown: Boolean = true,
 )
 
 internal enum class RemoteEntryKind { Directory, File, Link, Other }
 
-internal enum class FileOrder(val query: String) { Name("name"), Size("size"), Modified("modified") }
+internal enum class FileOrder(val query: String) { Name("name"), Size("size"), Modified("modified"), Type("type") }
 
 internal data class LivePage(
     val directory: LiveEntry,
@@ -56,9 +61,11 @@ internal data class LivePage(
     val nextCursor: String?,
     val writable: Boolean,
     val canRename: Boolean = writable,
+    val filesystemReadOnly: Boolean? = null,
 )
 
 internal class LiveFilesFailure(val code: String, message: String) : IOException(message)
+internal data class LiveScan(val matches: List<LiveEntry>, val bytes: Long, val partial: Boolean)
 
 internal interface FilesDataSource {
     suspend fun locations(): LiveCatalog
@@ -66,6 +73,14 @@ internal interface FilesDataSource {
     suspend fun stat(target: FileTarget): LiveEntry
     suspend fun mkdir(parent: FileTarget, name: String): LiveEntry
     suspend fun rename(target: FileTarget, name: String): LiveEntry
+    val supportsContent: Boolean get() = false
+    suspend fun copyTo(target: FileTarget, expected: LiveEntry, output: java.io.OutputStream,
+        limit: Long, progress: (Long, Long) -> Unit) {
+        throw LiveFilesFailure("unsupported", "This connection does not support file contents.")
+    }
+    suspend fun scan(target: FileTarget, query: String?, hidden: Boolean): LiveScan {
+        throw LiveFilesFailure("unsupported", "This connection does not support subfolder scans.")
+    }
     fun cachedLocations(): LiveCatalog? = null
     fun cached(target: FileTarget, order: FileOrder, descending: Boolean, hidden: Boolean): LivePage? = null
 }
@@ -103,6 +118,7 @@ internal class LiveFilesClient(
         cursor: String? = null,
     ): LivePage {
         val query = buildList {
+            require(order != FileOrder.Type) { "Type sorting is available with native SFTP." }
             add("sort" to order.query)
             add("descending" to descending.toString())
             add("hidden" to hidden.toString())

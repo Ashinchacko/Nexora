@@ -13,6 +13,7 @@ internal class SftpFilesModel(application: Application) : AndroidViewModel(appli
     private data class Scope(val sessionId: String, val pairing: Pairing)
     private var pending: Scope? = null
     private var unlocked: Scope? = null
+    private var documentPicker: SftpFilesClient? = null
     private val mutableUnlocked = MutableStateFlow(false)
     val isUnlocked = mutableUnlocked.asStateFlow()
     private val mutableClient = MutableStateFlow<SftpFilesClient?>(null)
@@ -55,10 +56,32 @@ internal class SftpFilesModel(application: Application) : AndroidViewModel(appli
     fun clear(preservePrompt: Boolean = false) {
         if (!preservePrompt) pending = null
         unlocked = null
+        documentPicker = null
         mutableUnlocked.value = false
         mutableClient.value?.close()
         mutableClient.value = null
         mutableError.value = null
+    }
+
+    fun beginDocumentPicker(active: FilesDataSource): Boolean {
+        val client = mutableClient.value ?: return false
+        if (client !== active || documentPicker != null) return false
+        documentPicker = client
+        return true
+    }
+
+    fun endDocumentPicker(active: FilesDataSource): Boolean {
+        val picking = documentPicker ?: return false
+        if (picking !== active || mutableClient.value !== picking) return false
+        documentPicker = null
+        picking.resume()
+        return true
+    }
+
+    fun leaveForeground() {
+        val picking = documentPicker
+        if (picking != null && picking === mutableClient.value) picking.pause()
+        else clear(preservePrompt = true)
     }
 
     fun retainPairing(pairing: Pairing?) {

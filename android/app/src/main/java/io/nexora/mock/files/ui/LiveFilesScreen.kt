@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -11,6 +12,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -38,12 +40,15 @@ private data class NameChange(val target: FileTarget, val originalName: String? 
 private enum class LocationPicker { Browse, CreateFolder }
 
 /** The paired route mounts only inside the verified server's existing navigation scope. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun FilesScreen(
     client: FilesDataSource,
     history: LiveFilesHistory,
     serverName: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    beginDocumentPicker: () -> Boolean = { false },
+    endDocumentPicker: () -> Boolean = { false },
 ) {
     val localHistory by history.state.collectAsStateWithLifecycle()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -52,6 +57,7 @@ internal fun FilesScreen(
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val haptic = rememberNexoraHaptics()
+    val context = LocalContext.current
 
     var stack by rememberSaveable(stateSaver = navigationSaver) { mutableStateOf(emptyList<FileTarget>()) }
     val target = stack.lastOrNull()
@@ -72,6 +78,14 @@ internal fun FilesScreen(
     var changing by remember { mutableStateOf(false) }
     var changeError by remember(change) { mutableStateOf<String?>(null) }
     var revision by remember { mutableIntStateOf(0) }
+    var query by rememberSaveable(target?.locationId, target?.path) { mutableStateOf("") }
+    var selection by remember(target) { mutableStateOf(emptySet<FileTarget>()) }
+    var pathDialog by remember { mutableStateOf(false) }
+    var pathIssue by remember { mutableStateOf<String?>(null) }
+    var preview by remember(target) { mutableStateOf<LiveDownload?>(null) }
+    var scanQuery by remember(target) { mutableStateOf<String?>(null) }
+    var scan by remember(target, scanQuery) { mutableStateOf<LiveScan?>(null) }
+    var scanIssue by remember(target, scanQuery) { mutableStateOf<String?>(null) }
 
     var catalog by remember(client) { mutableStateOf(client.cachedLocations()) }
     var catalogIssue by remember(client) { mutableStateOf<LiveFilesFailure?>(null) }
@@ -130,7 +144,9 @@ internal fun FilesScreen(
     }
 
     val canGoBack = target != null
-    BackHandler(enabled = canGoBack) { back() }
+    BackHandler(enabled = canGoBack) {
+        if (selection.isNotEmpty()) selection = emptySet() else back()
+    }
 
     LaunchedEffect(client, foreground, catalogRevision) {
         if (!foreground) return@LaunchedEffect
@@ -198,12 +214,37 @@ internal fun FilesScreen(
     val currentCatalogIssue = catalogIssue
     val currentBrowseIssue = browseIssue
     val currentPage = page
-    val currentEntries = currentPage?.entries.orEmpty()
+    val contentAllowed = client.supportsContent && canList && freshPage &&
+        location?.let { it.isHome || !it.system } == true
+    LaunchedEffect(client, target, scanQuery, hidden, contentAllowed) {
+        val term = scanQuery ?: return@LaunchedEffect
+        if (target == null || !contentAllowed) return@LaunchedEffect
+        try {
+            scan = client.scan(target, term, hidden)
+        } catch (failure: LiveFilesFailure) {
+            scanIssue = fileMessage(failure)
+            disconnected(failure)
+        }
+    }
+    val currentEntries = remember(currentPage, query, scanQuery, scan, order, descending) {
+        if (scanQuery == null) currentPage?.entries.orEmpty().filter { it.name.contains(query.trim(), ignoreCase = true) }
+        else sortLiveEntries(scan?.matches.orEmpty(), order, descending)
+    }
+    val download = rememberLiveDownload(client, contentAllowed, ::notice, beginDocumentPicker, endDocumentPicker)
+    val selectedDownloads = (if (scanQuery == null) currentPage?.entries.orEmpty() else scan?.matches.orEmpty()).filter {
+        FileTarget(target?.locationId.orEmpty(), it.path) in selection
+    }.map { LiveDownload(FileTarget(target?.locationId.orEmpty(), it.path), it) }
     val writable = canList && freshPage && currentCatalogIssue == null && location?.readOnly == false && currentPage?.writable == true
     val favoriteTargets = localHistory.favorites.mapTo(mutableSetOf()) { it.target }
     val selectedInfo = info
     val writableLocations = locations.filterNot { it.readOnly }
     val directoryKey = target?.let { "${it.locationId}:${it.path}" } ?: "files-home"
+    fun copyPath(file: FileTarget) {
+        val path = locations.firstOrNull { it.id == file.locationId }?.absolutePath(file) ?: return
+        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java) ?: return
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Server path", path))
+        notice("Path copied.")
+    }
     LaunchedEffect(directoryKey) {
         val keys = (stateKeys - directoryKey) + directoryKey
         val retained = keys.takeLast(48)
@@ -231,6 +272,9 @@ internal fun FilesScreen(
                     Modifier.weight(1f).semantics { heading() },
                     style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold
                 )
+                if (catalogIssue == null && locations.isNotEmpty()) {
+                    Tool(Mark.Search, "Go to folder", { pathIssue = null; pathDialog = true })
+                }
                 if (target != null) {
                     Box {
                         Tool(Mark.More, "Folder options", { options = true })
@@ -247,6 +291,15 @@ internal fun FilesScreen(
                                 options = false
                                 refresh()
                             })
+                            if (contentAllowed) DropdownMenuItem(
+                                text = { Text(if (scanQuery == null) "Search subfolders" else "Exit subfolder search") },
+                                enabled = scanQuery != null || query.isNotBlank(),
+                                onClick = {
+                                    options = false
+                                    selection = emptySet()
+                                    scanQuery = if (scanQuery == null) query.trim() else null
+                                },
+                            )
                             DropdownMenuItem(text = { Text("Folder properties") }, enabled = currentPage != null, onClick = {
                                 options = false
                                 info = target
@@ -318,8 +371,41 @@ internal fun FilesScreen(
                                         onSort = { sortDialog = true },
                                         onGrid = { grid = !grid }
                                     )
-                                    if (!writable) EmptyNote("Read-only folder")
-                                    key(target) {
+                                    if (!writable) EmptyNote(when {
+                                        currentPage.filesystemReadOnly == true -> "Read-only filesystem"
+                                        location?.isHome != true -> "Read-only in Nexora"
+                                        !freshPage -> "Folder access is being verified"
+                                        else -> "Writing is not available for this folder"
+                                    })
+                                    LiveFolderSearch(query) {
+                                        query = it
+                                        scanQuery = null
+                                        selection = emptySet()
+                                    }
+                                    if (scanQuery != null) {
+                                        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Text(when {
+                                                scanIssue != null -> requireNotNull(scanIssue)
+                                                scan == null -> "Searching subfolders…"
+                                                scan?.partial == true -> "Partial results · Search limit or unreadable folders"
+                                                else -> "Subfolder search results"
+                                            }, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                            io.nexora.mock.design.MotionTextButton(onClick = { scanQuery = null; selection = emptySet() }) {
+                                                Text(if (scan == null) "Cancel" else "Clear")
+                                            }
+                                        }
+                                    }
+                                    if (selection.isNotEmpty()) LiveSelectionToolbar(
+                                        selection.size,
+                                        contentAllowed && selectedDownloads.isNotEmpty() &&
+                                            selectedDownloads.size == selection.size && selectedDownloads.all { it.entry.kind == RemoteEntryKind.File },
+                                        selectAll = { selection = currentEntries.mapTo(mutableSetOf()) { FileTarget(target.locationId, it.path) } },
+                                        deselectAll = { selection = emptySet() },
+                                        download = { download(selectedDownloads) },
+                                    )
+                                    PullToRefreshBox(isRefreshing = !freshPage && canList && browseIssue == null,
+                                        onRefresh = ::refresh, modifier = Modifier.weight(1f)) {
+                                        key(target) {
                                         LiveDirectory(
                                             entries = currentEntries,
                                             locationId = target.locationId,
@@ -337,8 +423,14 @@ internal fun FilesScreen(
                                             open = ::open,
                                             showInfo = { info = it },
                                             toggleFavorite = { bookmark -> saveHistory { history.toggle(bookmark) } },
-                                            rename = { fileTarget, name -> change = NameChange(fileTarget, name) }
+                                            rename = { fileTarget, name -> change = NameChange(fileTarget, name) },
+                                            download = if (contentAllowed) {{ file, entry -> download(listOf(LiveDownload(file, entry))) }} else null,
+                                            preview = if (contentAllowed) {{ file, entry -> preview = LiveDownload(file, entry) }} else null,
+                                            selected = selection,
+                                            toggleSelection = { file -> selection = if (file in selection) selection - file else selection + file },
+                                            copyPath = ::copyPath,
                                         )
+                                        }
                                     }
                                 }
                                 currentCatalogIssue != null -> LiveFilesStatus(fileMessage(currentCatalogIssue), ::refresh)
@@ -387,6 +479,27 @@ internal fun FilesScreen(
 
     if (sortDialog) {
         LiveSortDialog(order, descending, { order = it }, { descending = it }, { sortDialog = false })
+    }
+
+    if (pathDialog) LivePathDialog(location?.let { base -> target?.let(base::absolutePath) } ?: "/",
+        pathIssue, { pathDialog = false }) { path ->
+        scope.launch {
+            try {
+                val destination = SftpPathPolicy.targetFor(path, locations)
+                val entry = client.stat(destination)
+                if (!entry.directory) throw LiveFilesFailure("invalid_path", "This path is not a folder.")
+                pathDialog = false
+                open(destination)
+            } catch (failure: LiveFilesFailure) {
+                pathIssue = fileMessage(failure)
+                disconnected(failure)
+            }
+        }
+    }
+    preview?.takeIf { contentAllowed }?.let { active ->
+        LivePreview(client, active.target, active.entry, onOpened = {
+            saveHistory { history.record(LiveBookmark(active.target, active.entry.name, false)) }
+        }, dismiss = { preview = null })
     }
 
     if (selectedInfo != null) {

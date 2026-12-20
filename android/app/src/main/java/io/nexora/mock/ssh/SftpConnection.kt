@@ -6,6 +6,7 @@ import com.jcraft.jsch.SftpATTRS
 import com.jcraft.jsch.SftpException
 import java.io.Closeable
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
@@ -15,6 +16,8 @@ internal data class SftpAttributes(
     val size: Long?,
     val modifiedSeconds: Long?,
     val permissions: Int?,
+    val uid: Long?,
+    val gid: Long?,
 )
 internal data class SftpEntry(val name: String, val attributes: SftpAttributes)
 internal data class SftpFilesystem(val id: Long, val readOnly: Boolean)
@@ -35,6 +38,13 @@ internal class SftpConnection(
     fun home(): String = request { checkedPath(channel.home) }
     fun realpath(path: String): String = request { checkedPath(channel.realpath(checkedPath(path))) }
     fun lstat(path: String): SftpAttributes = request { attributes(channel.lstat(sftpGlobLiteral(path))) }
+    fun linkTarget(path: String): String = request { channel.readlink(sftpGlobLiteral(path)) }
+
+    fun read(path: String, consume: (InputStream) -> Unit) {
+        request(timeoutSeconds = 120) {
+            channel.get(sftpGlobLiteral(path)).use(consume)
+        }
+    }
 
     fun statVfs(path: String): SftpFilesystem = request {
         val stats = channel.statVFS(sftpGlobLiteral(path))
@@ -85,9 +95,9 @@ internal class SftpConnection(
     // JSch's POSIX rename extension also replaces destination entries by design.
     val canRename: Boolean get() = false
 
-    private inline fun <T> request(block: () -> T): T {
+    private inline fun <T> request(timeoutSeconds: Long = 15, block: () -> T): T {
         if (!isConnected) throw SftpFailure(SftpFailure.Kind.CONNECTION)
-        val deadline = timer.schedule({ attempt.close() }, 15, TimeUnit.SECONDS)
+        val deadline = timer.schedule({ attempt.close() }, timeoutSeconds, TimeUnit.SECONDS)
         try {
             return block()
         } catch (failure: SftpException) {
@@ -101,6 +111,9 @@ internal class SftpConnection(
                 failure.message.equals("Read-only file system", ignoreCase = true) -> SftpFailure.Kind.READ_ONLY
                 else -> SftpFailure.Kind.FAILED
             })
+        } catch (failure: IOException) {
+            if (failure !is SftpFailure && !isConnected) throw SftpFailure(SftpFailure.Kind.CONNECTION)
+            throw failure
         } finally {
             deadline.cancel(false)
         }
@@ -125,6 +138,8 @@ internal class SftpConnection(
             raw.size.takeIf { flags and 1 != 0 && it >= 0 },
             raw.mTime.toLong().and(0xffffffffL).takeIf { flags and 8 != 0 },
             raw.permissions.takeIf { flags and 4 != 0 },
+            raw.uId.toLong().and(0xffffffffL).takeIf { flags and 2 != 0 },
+            raw.gId.toLong().and(0xffffffffL).takeIf { flags and 2 != 0 },
         )
     }
 

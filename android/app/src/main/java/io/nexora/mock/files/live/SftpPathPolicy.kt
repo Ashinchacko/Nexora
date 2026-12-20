@@ -29,4 +29,13 @@ internal object SftpPathPolicy {
         }
         return result
     }
+
+    fun targetFor(path: String, locations: List<LiveLocation>): FileTarget {
+        val absolute = path.trimEnd('/').ifEmpty { if (path.startsWith('/')) "/" else path }
+        if (!allowed(absolute)) throw LiveFilesFailure("invalid_path", "Enter an allowed absolute server path.")
+        val location = locations.filter { beneath(absolute, it.mountPath) }.maxByOrNull { it.mountPath.length }
+            ?: throw LiveFilesFailure("unmounted", "This path is outside the available storage locations.")
+        val relative = absolute.removePrefix(location.mountPath.trimEnd('/')).trimStart('/')
+        return FileTarget(location.id, relative)
+    }
 }
