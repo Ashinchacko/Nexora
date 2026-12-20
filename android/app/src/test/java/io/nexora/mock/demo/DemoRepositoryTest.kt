@@ -80,8 +80,7 @@ class DemoRepositoryTest {
         val unit = "[Unit]\nDescription=Edited demo\n[Service]\nExecStart=/demo/never-executed\n"
         assertTrue(repository.saveUnit(id, unit).success)
         assertEquals(unit, repository.state.value.services.first { it.id == id }.unit)
-        val pid = repository.state.value.services.first { it.id == id }.pid!!
-        assertTrue(repository.stopProcess(pid).success)
+        assertTrue(repository.serviceAction(id, ServiceAction.Stop).success)
         assertEquals(ServiceStatus.Stopped, repository.state.value.services.first { it.id == id }.status)
         assertTrue(repository.state.value.logs(id).size > 5)
         assertTrue(repository.serviceAction("backup.service", ServiceAction.ResetFailed).success)
@@ -126,7 +125,6 @@ class DemoRepositoryTest {
         val repository = repo()
         val before = repository.state.value
         assertFalse(repository.serviceAction("missing", ServiceAction.Start).success)
-        assertFalse(repository.stopProcess(-1).success)
         assertFalse(repository.containerAction("missing", ContainerAction.Start).success)
         assertFalse(repository.storageAction("missing", StorageAction.CheckHealth).success)
         assertEquals(before, repository.state.value)

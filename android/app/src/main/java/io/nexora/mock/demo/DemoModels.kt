@@ -44,7 +44,6 @@ interface DemoRepository {
     fun advance(seconds: Long = 5)
     fun serviceAction(id: String, action: ServiceAction): OperationResult
     fun saveUnit(id: String, text: String): OperationResult
-    fun stopProcess(pid: Int): OperationResult
     fun containerAction(id: String, action: ContainerAction): OperationResult
     fun power(action: PowerAction, confirmed: Boolean = false): OperationResult
     fun storageAction(driveId: String, action: StorageAction, confirmed: Boolean = false): OperationResult

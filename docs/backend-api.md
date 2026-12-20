@@ -129,6 +129,8 @@ Both reads require the existing administrator bearer over the paired HTTPS conne
 
 ## Processes
 
-`GET /api/v1/processes` requires an administrator bearer token. It returns `timestamp_ms`, `total` and a `processes` array with `name`, `pid`, `start_ticks`, `owner`, nullable `cpu_percent` and nullable `rss_bytes`. The kernel comm name omits command arguments. The effective UID maps to a local account name where available and to its numeric string otherwise. Blank owner and null metrics indicate unavailable data.
+`GET /api/v1/processes` requires an administrator bearer token. It returns `timestamp_ms`, `total` and a `processes` array with `name`, `pid`, `start_ticks`, `owner`, `state`, nullable `cpu_percent` and nullable `rss_bytes`. The kernel comm name omits command arguments. The effective UID maps to a local account name where available and to its numeric string otherwise. Blank owner and null metrics indicate unavailable data.
+
+`state` is the Linux code from field 3 of `/proc/<pid>/stat`. Running is `R`, sleeping is `S`, idle is `I`, stopped includes `T` and `t`, uninterruptible sleep is `D`, and zombie is `Z`. A missing field on an older backend or an unrecognized state appears as Unknown in Android. The inventory is read-only. [Linux process stat reference](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)
 
 CPU uses the change in user plus system ticks, monotonic elapsed time and the kernel tick frequency. One saturated logical CPU is 100%. New, replaced or reset processes and gaps over 30 seconds have null CPU readings. Resident bytes come from VmRSS. Samples are collected on demand and shared for 2.5 seconds between requests. The Android client bounds the response to 4 MiB.

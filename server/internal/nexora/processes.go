@@ -26,6 +26,7 @@ type processRow struct {
 	PID   int      `json:"pid"`
 	Start uint64   `json:"start_ticks"`
 	Owner string   `json:"owner"`
+	State string   `json:"state"`
 	CPU   *float64 `json:"cpu_percent"`
 	RSS   *uint64  `json:"rss_bytes"`
 }
@@ -111,7 +112,11 @@ func parseProcessStat(stat string, pid int) (processRow, uint64, bool) {
 		}
 		return r
 	}, stat[len(prefix):right])
-	row := processRow{Name: name, PID: pid, Start: start}
+	state := fields[0]
+	if len(state) != 1 || !strings.Contains("RSDZTtIXxKWP", state) {
+		state = "?"
+	}
+	row := processRow{Name: name, PID: pid, Start: start, State: state}
 	// stat field 24 is resident memory in pages. Kernel threads have
 	// a measured zero here even though status omits their VmRSS field.
 	if len(fields) > 21 {

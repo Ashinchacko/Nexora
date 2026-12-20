@@ -83,15 +83,6 @@ class InMemoryDemoRepository(clock: DemoClock = FixedDemoClock, private val seed
         return result(true, "Saved in memory only")
     }
 
-    @Synchronized override fun stopProcess(pid: Int): OperationResult {
-        val old = mutable.value
-        val process = old.processes.find { it.pid == pid && it.running } ?: return result(false, "Process is not running")
-        if (old.powerState == "Off") return result(false, "Demo host is off")
-        if (process.serviceId != null) return serviceAction(process.serviceId, ServiceAction.Stop)
-        mutable.value = journal(old.copy(processes = old.processes.map { if (it.pid == pid) it.copy(running = false, cpuPercent = 0.0, memoryBytes = 0) else it }), null, "Demo process $pid stopped")
-        return result(true, "Process stop simulated")
-    }
-
     @Synchronized override fun containerAction(id: String, action: ContainerAction): OperationResult {
         val old = mutable.value
         val container = old.containers.find { it.id == id } ?: return result(false, "Unknown demo container")

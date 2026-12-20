@@ -18,12 +18,11 @@ import io.nexora.mock.design.NexoraSearchBar
 import io.nexora.mock.design.ShadedCard
 import io.nexora.mock.design.formatBytes
 import io.nexora.mock.design.formatNumber
-import java.util.Locale
 import org.json.JSONObject
 
 internal data class LiveProcess(
     val name: String, val pid: Int, val start: String, val owner: String,
-    val cpu: Double?, val rss: Long?,
+    val cpu: Double?, val rss: Long?, val state: String,
 ) {
     val key: String get() = "$pid:$start"
 }
@@ -43,21 +42,34 @@ internal fun decodeProcesses(data: JSONObject): ProcessesUi {
             row.getLong("start_ticks").also { require(it >= 0) }.toString(), row.getString("owner"),
             row.optDouble("cpu_percent").takeIf { it.isFinite() && it >= 0 },
             if (row.isNull("rss_bytes")) null else row.getLong("rss_bytes").takeIf { it >= 0 },
+            row.optString("state", ""),
         )
     }
     require(rows.distinctBy(LiveProcess::pid).size == rows.size)
     return ProcessesUi(rows, data.getLong("timestamp_ms").also { require(it > 0) }, loading = false)
 }
 
-internal enum class ProcessSort { CPU, Memory, PID, Name }
+internal fun processStateLabel(state: String): String = when (state) {
+    "R" -> "Running"
+    "S" -> "Sleeping"
+    "I" -> "Idle"
+    "T", "t" -> "Stopped"
+    "D" -> "Uninterruptible sleep"
+    "Z" -> "Zombie"
+    "X", "x" -> "Dead"
+    "K" -> "Wakekill"
+    "W" -> "Waking or paging"
+    "P" -> "Parked"
+    else -> "Unknown"
+}
+
+internal enum class ProcessSort { CPU, Memory }
 
 internal fun processResults(rows: List<LiveProcess>, query: String, sort: ProcessSort, descending: Boolean): List<LiveProcess> {
     val needle = query.trim()
     val order = when (sort) {
         ProcessSort.CPU -> nullableOrder(descending, LiveProcess::cpu)
         ProcessSort.Memory -> nullableOrder(descending, LiveProcess::rss)
-        ProcessSort.PID -> compareBy(LiveProcess::pid).let { if (descending) it.reversed() else it }
-        ProcessSort.Name -> compareBy<LiveProcess> { it.name.lowercase(Locale.ROOT) }.let { if (descending) it.reversed() else it }
     }
     return rows.asSequence().filter {
         it.name.contains(needle, true) || it.owner.contains(needle, true) || it.pid.toString().contains(needle)
@@ -90,7 +102,7 @@ internal fun LiveProcessesScreen(state: ProcessesUi, modifier: Modifier = Modifi
                         if (sort == option) descending = !descending
                         else {
                             sort = option
-                            descending = option == ProcessSort.CPU || option == ProcessSort.Memory
+                            descending = true
                         }
                     }, label = { Text(option.name + if (sort != option) "" else if (descending) " ↓" else " ↑") })
                 }
@@ -113,7 +125,8 @@ internal fun LiveProcessesScreen(state: ProcessesUi, modifier: Modifier = Modifi
                             style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         val owner = process.owner.ifBlank { "Unavailable" }
                         val cpu = process.cpu?.let { "${formatNumber(it)}%" } ?: "Unavailable"
-                        Text("$owner · CPU $cpu · RAM ${formatBytes(process.rss)}", style = MaterialTheme.typography.bodySmall)
+                        Text("$owner · ${processStateLabel(process.state)} · CPU $cpu · RAM ${formatBytes(process.rss)}",
+                            style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }

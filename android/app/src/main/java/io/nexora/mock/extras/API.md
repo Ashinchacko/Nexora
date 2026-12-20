@@ -3,7 +3,6 @@
 All composables are public in `io.nexora.mock.extras`, inherit the Material 3/Nexora Monochrome theme, and accept the **same shared** `DemoRepository` instance as the dashboard/system screens. No shell/root scaffold changes were made.
 
 ```kotlin
-@Composable fun DemoProcessesScreen(repository: DemoRepository, modifier: Modifier = Modifier)
 @Composable fun DemoHardwareScreen(repository: DemoRepository, modifier: Modifier = Modifier)
 @Composable fun DemoJournalScreen(repository: DemoRepository, modifier: Modifier = Modifier)
 @Composable fun DemoAppsScreen(repository: DemoRepository, modifier: Modifier = Modifier)
@@ -11,7 +10,6 @@ All composables are public in `io.nexora.mock.extras`, inherit the Material 3/Ne
 @Composable fun DemoPowerSheet(repository: DemoRepository, onDismiss: () -> Unit, modifier: Modifier = Modifier)
 ```
 
-- Processes: name/user/PID search, CPU/memory/PID/name sorts, resource details, explicit confirmed simulated termination. A service-backed process updates its shared service and journal.
 - Hardware: inventory, drive models, typed current CPU frequency/temperature, Linux-style load averages, balanced memory components.
 - Journal: shared live repository entries, unit/host/severity/text filters, UTC ISO timestamp range fields, scrollable selectable messages. Live switch pauses the journal snapshot; resuming receives current entries and follows newest at the top. Empty results are explicit. Invalid ranges show a validation message.
 - Apps: container search, image/ports/resources/restart detail, only applicable start/stop/restart/pause/resume actions. Stop requires confirmation. All operations publish shared state and journal events.

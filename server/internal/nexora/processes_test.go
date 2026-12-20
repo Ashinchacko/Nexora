@@ -2,6 +2,7 @@ package nexora
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,13 +14,13 @@ import (
 
 func TestProcessSnapshotLifecycle(t *testing.T) {
 	root := t.TempDir()
-	write := func(pid int, start, ticks int) {
+	write := func(pid int, start, ticks int, state string) {
 		t.Helper()
 		dir := filepath.Join(root, fmt.Sprint(pid))
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
-		stat := fmt.Sprintf("%d (sleep ) tricky) S 0 0 0 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0 %d", pid, ticks, start)
+		stat := fmt.Sprintf("%d (sleep ) tricky) %s 0 0 0 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0 %d", pid, state, ticks, start)
 		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -32,26 +33,30 @@ func TestProcessSnapshotLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := processMonitor{proc: root, passwd: passwd}
-	write(31, 4, 10)
+	write(31, 4, 10, "S")
 	s, err := m.read(context.Background())
 	if err != nil || s.Total != 1 {
 		t.Fatalf("%+v %v", s, err)
 	}
 	p := s.Processes[0]
-	if p.Name != "sleep ) tricky" || p.Owner != "tester" || p.Start != 4 || p.CPU != nil || p.RSS == nil || *p.RSS != 512000 {
+	if p.Name != "sleep ) tricky" || p.Owner != "tester" || p.State != "S" || p.Start != 4 || p.CPU != nil || p.RSS == nil || *p.RSS != 512000 {
 		t.Fatalf("%+v", p)
 	}
-	m.at = time.Now().Add(-3 * time.Second)
 	m.ticksPerSecond = 100
 	m.previous[31] = processSample{start: 4, ticks: 10, at: time.Now().Add(-3 * time.Second)}
-	write(31, 4, 610)
+	write(31, 4, 610, "R")
+	cached, err := m.read(context.Background())
+	if err != nil || cached.Processes[0].State != "S" {
+		t.Fatalf("changed state before cache expiry: %+v %v", cached, err)
+	}
+	m.at = time.Now().Add(-3 * time.Second)
 	present, _ := m.read(context.Background())
-	if cpu := present.Processes[0].CPU; cpu == nil || *cpu < 195 || *cpu > 205 {
+	if cpu := present.Processes[0].CPU; cpu == nil || *cpu < 195 || *cpu > 205 || present.Processes[0].State != "R" {
 		t.Fatal(present)
 	}
 	m.at = time.Now().Add(-3 * time.Second)
-	write(31, 9, 1)
-	write(32, 10, 0)
+	write(31, 9, 1, "D")
+	write(32, 10, 0, "I")
 	replaced, _ := m.read(context.Background())
 	if replaced.Total != 2 || replaced.Processes[0].CPU != nil || replaced.Processes[1].CPU != nil {
 		t.Fatal(replaced)
@@ -66,6 +71,22 @@ func TestProcessSnapshotLifecycle(t *testing.T) {
 	}
 }
 
+func TestProcessStatStates(t *testing.T) {
+	for _, code := range []string{"R", "S", "I", "T", "t", "D", "Z", "X", "P", "malformed", "!"} {
+		t.Run(code, func(t *testing.T) {
+			stat := fmt.Sprintf("31 (worker (trace) done) %s 0 0 0 0 0 0 0 0 0 0 1 2 0 0 0 0 0 0 4 0 0", code)
+			row, _, ok := parseProcessStat(stat, 31)
+			want := code
+			if code == "malformed" || code == "!" {
+				want = "?"
+			}
+			if !ok || row.State != want {
+				t.Fatalf("parsed %+v, want state %q", row, want)
+			}
+		})
+	}
+}
+
 func TestProcessRouteRejectsAnonymous(t *testing.T) {
 	mux := http.NewServeMux()
 	(&api{}).processRoutes(mux)
@@ -74,6 +95,48 @@ func TestProcessRouteRejectsAnonymous(t *testing.T) {
 	if response.Code != http.StatusUnauthorized {
 		t.Fatal(response.Code)
 	}
+	response = httptest.NewRecorder()
+	mux.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/processes", nil))
+	if response.Code != http.StatusMethodNotAllowed {
+		t.Fatal(response.Code)
+	}
+}
+
+func TestAuthenticatedProcessInventoryReportsLinuxState(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "process-fixture.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	credentials := Credentials{Username: "fixture", Password: "process inventory fixture passphrase"}
+	if _, err := store.Provision(credentials); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := store.login(context.Background(), credentials, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/processes", nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	Handler(store, nil, "Process fixture", nil).ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("inventory status = %d", response.Code)
+	}
+	var snapshot processSnapshot
+	if err := json.Unmarshal(response.Body.Bytes(), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range snapshot.Processes {
+		if row.PID != os.Getpid() {
+			continue
+		}
+		if row.State == "" || row.State == "?" || row.Name == "" || row.Owner == "" || row.RSS == nil {
+			t.Fatalf("current test process has incomplete readings: %+v", row)
+		}
+		return
+	}
+	t.Fatal("authenticated inventory did not include the test process")
 }
 
 func TestProcessRestrictedReadings(t *testing.T) {
