@@ -463,14 +463,24 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
         StorageMenu(device, remove = remove, details = click)
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            MetricLabel("Capacity")
-            Text(formatBytes(device.capacityBytes), style = MaterialTheme.typography.titleLarge)
-        }
-        device.health?.temperatureC?.let { value ->
-            ThermometerIcon()
-            Text("${formatNumber(value)} °C", style = MaterialTheme.typography.titleLarge)
+    val showCapacity = presentation.memberships.isEmpty()
+    val temperature = device.health?.temperatureC
+    if (showCapacity || temperature != null) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (showCapacity) {
+                Column(Modifier.weight(1f)) {
+                    MetricLabel("Capacity")
+                    Text(formatBytes(device.capacityBytes), style = MaterialTheme.typography.titleLarge)
+                }
+            }
+            if (temperature != null) {
+                ThermometerIcon()
+                Text("${formatNumber(temperature)} °C", style = MaterialTheme.typography.titleLarge)
+            }
         }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -645,38 +655,4 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
             dismissButton = { MotionTextButton(onClick = { confirmScrub = null }) { Text("Back") } },
         )
     }
-}
-
-
-@Composable internal fun StorageDemoScreen(modifier: Modifier) {
-    var selected by rememberSaveable { mutableStateOf<String?>(null) }
-    androidx.activity.compose.BackHandler(enabled = selected != null) { selected = null }
-    val demo = remember {
-        val seed = io.nexora.mock.raid.data.RaidSeed.state()
-        val drives = seed.drives.map { drive ->
-            val root = io.nexora.mock.StorageFilesystem("ext4", listOf("/"), 490_000_000_000, 95_000_000_000, 382_000_000_000, label = "System")
-            StorageDevice(id = drive.id, name = drive.deviceName, model = drive.model, serial = drive.serial,
-                kind = drive.kind.name, system = drive.system, capacityBytes = drive.capacityBytes,
-                filesystems = if (drive.system) listOf(root) else emptyList(),
-                partitions = if (drive.system) listOf(io.nexora.mock.StoragePartition("nvme0n1p2", "ext4", root.totalBytes, root.mounts)) else emptyList(),
-                health = io.nexora.mock.StorageHealth(drive.health.name, drive.temperatureC?.toDouble()))
-        }
-        val arrays = seed.arrays.map { array ->
-            StorageDevice(id = array.id, name = "md0", model = array.name, kind = "RAID",
-                filesystems = listOf(io.nexora.mock.StorageFilesystem("ext4", listOfNotNull(array.mountPath),
-                    array.usable(), 1_700_000_000_000, 2_200_000_000_000, label = array.name)),
-                raid = StorageRaid(level = array.level.label(), health = "healthy",
-                    members = array.members.map { io.nexora.mock.StorageMember(it.slot, it.driveId, state = "active") }))
-        }
-        StorageUiState(devices = drives + arrays, loading = false)
-    }
-    var refreshing by remember { mutableStateOf(false) }
-    LaunchedEffect(refreshing) {
-        if (refreshing) {
-            kotlinx.coroutines.delay(250)
-            refreshing = false
-        }
-    }
-    RaidStorageScreen(demo, modifier, selected, { selected = it }, {},
-        refreshing = refreshing, onRefresh = { refreshing = true })
 }

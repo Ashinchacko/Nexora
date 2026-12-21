@@ -1,6 +1,6 @@
 # Private application certificates
 
-**System → Certificates** discovers web services published by the enrolled rootless Podman account, groups Compose services, and shows the most recent server observation. The development menu also offers a simulated Certificates screen. Live status, authorization and job receipts travel over Nexora's existing pinned native SSH connection.
+**System → Certificates** discovers web services published by the enrolled rootless Podman account, groups Compose services, and shows the most recent server observation. Status, authorization and job receipts travel over Nexora's existing pinned native SSH connection.
 
 ## Install or repair on Arch
 

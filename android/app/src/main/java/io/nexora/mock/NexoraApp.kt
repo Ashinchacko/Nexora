@@ -95,7 +95,6 @@ import io.nexora.mock.updates.SystemUpdatesScreen
 import io.nexora.mock.updates.SystemUpdatesState
 import io.nexora.mock.updates.UpdateJobStatus
 import io.nexora.mock.raid.ui.RaidStorageScreen
-import io.nexora.mock.raid.ui.StorageDemoScreen
 import io.nexora.mock.raid.ui.StorageLogsScreen
 import io.nexora.mock.raid.provision.StorageProvisioning
 import io.nexora.mock.widgets.WidgetRefresh
@@ -111,10 +110,16 @@ internal enum class Destination(val glyph: DashGlyph?) {
 }
 
 /** Migrate saved navigation from the older drill-down without stranding Back on an obsolete item. */
-internal fun restoreRoutes(stack: List<String>, drives: Set<String>, arrays: Set<String> = emptySet(), aliases: Map<String, String> = emptyMap()): ArrayList<String> {
+internal fun restoreRoutes(
+    stack: List<String>, drives: Set<String>, arrays: Set<String> = emptySet(),
+    aliases: Map<String, String> = emptyMap(), inventoryReady: Boolean = true,
+): ArrayList<String> {
     val routes = arrayListOf<String>()
     for (old in stack) {
         val route = when {
+            old == "Storage demo" -> "Storage"
+            old == "Certificates demo" -> "Certificates"
+            !inventoryReady -> old
             old == "More" -> "Settings"
             old == "Processes" -> "Certificates"
             old == "Authorize storage" -> "Storage"
@@ -274,9 +279,11 @@ internal fun NexoraApp(
     val appSnackbar = remember(profile?.id) { SnackbarHostState() }
     val restored = remember(stack, raid.devices, raid.loading, raid.error) {
         // Preserve a pending route until the authenticated inventory is available.
-        if (raid.loading || raid.error != null) stack else restoreRoutes(stack,
+        restoreRoutes(stack,
             raid.devices.filter { it.raid == null }.mapTo(mutableSetOf()) { it.id },
-            raid.devices.filter { it.raid != null }.mapTo(mutableSetOf()) { it.id })
+            raid.devices.filter { it.raid != null }.mapTo(mutableSetOf()) { it.id },
+            inventoryReady = !raid.loading && raid.error == null,
+        )
     }
     LaunchedEffect(restored) { if (stack != restored) stack = restored }
     val route = restored.last()
@@ -719,8 +726,7 @@ internal fun NexoraApp(
                         }
                         DropdownMenu(expanded = toolsMenu, onDismissRequest = { toolsMenu = false }) {
                             val tools = listOf("Settings" to "Appearance & settings", "Account" to "Server connection",
-                                "Backup" to "Backup", "Updates" to "Updates", "Reference snapshot" to "Bundled snapshot") +
-                                if (development) listOf("Certificates demo" to "Certificates demo", "Storage demo" to "Storage demo") else emptyList()
+                                "Backup" to "Backup", "Updates" to "Updates", "Reference snapshot" to "Bundled snapshot")
                             tools.forEach { (next, label) ->
                                 DropdownMenuItem(text = { Text(label) }, onClick = { toolsMenu = false; open(next) })
                             }
@@ -966,8 +972,6 @@ internal fun NexoraApp(
                         } == true, sshAccount = connection.pairing.ssh?.username,
                         onPassword = updatesModel::providePassword)
                     route == "Reference snapshot" -> ReferenceSnapshotScreen(state.snapshot, model::reload, content)
-                    route == "Certificates demo" && development -> CertificateManagerScreen(content, demo = true)
-                    route == "Storage demo" && development -> StorageDemoScreen(content)
                 }
             }
         }

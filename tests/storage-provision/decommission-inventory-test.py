@@ -48,6 +48,35 @@ def member(**overrides):
 
 
 class DecommissionInventoryTests(unittest.TestCase):
+    def test_mountinfo_retains_non_utf8_kernel_path_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mountinfo"
+            path.write_bytes(b"14 8 8:1 / /tmp/raw-\xff rw - ext4 /dev/sda1 rw\n")
+            self.assertEqual(evidence.os.fsencode(evidence._mountinfo(path)[0]["target"]), b"/tmp/raw-\xff")
+
+    def test_open_files_and_unreadable_process_evidence_block_deletion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proc, volume = root / "proc", root / "storage"
+            volume.mkdir()
+            target = volume / "open.txt"
+            target.touch()
+            task = proc / "912345"
+            for folder in (task / "fd", task / "ns", proc / "self/ns"):
+                folder.mkdir(parents=True)
+            namespace = proc / "self/ns/mnt"
+            namespace.touch()
+            (task / "ns/mnt").symlink_to(namespace)
+            (task / "comm").write_bytes(b"storage-test\n")
+            descriptor = task / "fd/0"
+            descriptor.symlink_to(target)
+            review = {"mount_records": [], "mount": str(volume), "members": [], "uuid": ARRAY_UUID}
+            self.assertEqual(evidence._consumer_inventory(review, proc=proc), ["Process: storage-test (PID 912345)"])
+            descriptor.unlink()
+            (task / "maps").write_text("7ff0-7ff1 r--p 00000000 malformed 42 /other\n")
+            with self.assertRaisesRegex(StorageError, "Could not verify storage use"):
+                evidence._consumer_inventory(review, proc=proc)
+
     def test_definition_reader_rejects_paths_outside_configuration_and_changed_parents(self):
         with tempfile.TemporaryDirectory(prefix="nexora-definition-fixture-") as directory:
             root = Path(directory)

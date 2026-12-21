@@ -181,7 +181,6 @@ internal fun TelemetryChart(
                 val fill = Path()
                 val path = Path()
                 val dots = mutableListOf<Offset>()
-                val extrema = mutableListOf<Pair<Offset, Offset>>()
                 var count = 0
                 var first = Offset.Zero
                 var last = Offset.Zero
@@ -201,11 +200,6 @@ internal fun TelemetryChart(
                         finishRun()
                     } else {
                         last = Offset(x(point.at), y(value))
-                        val minimum = point.minimum
-                        val maximum = point.maximum
-                        if (minimum != null && maximum != null && minimum < maximum) {
-                            extrema += Offset(last.x, y(maximum)) to Offset(last.x, y(minimum))
-                        }
                         when (count++) {
                             0 -> first = last
                             1 -> {
@@ -231,7 +225,7 @@ internal fun TelemetryChart(
                     moveTo(prior.x, prior.y)
                     lineTo(latest.x, latest.y)
                 } else null
-                SeriesGeometry(line.color, path, fill, dots, extrema, stroke, accent, latest, latestPath,
+                SeriesGeometry(line.color, path, fill, dots, stroke, accent, latest, latestPath,
                     Brush.verticalGradient(listOf(line.color.copy(alpha = .23f), Color.Transparent)))
             }
             val dotRadius = 2.dp.toPx()
@@ -253,9 +247,6 @@ internal fun TelemetryChart(
                         } else if (geometry.latest != null) {
                             drawCircle(geometry.color, dotRadius * 1.5f, geometry.latest, alpha = glow)
                         }
-                    }
-                    geometry.extrema.forEach { (top, bottom) ->
-                        drawLine(geometry.color, top, bottom, strokeWidth = 1.dp.toPx(), alpha = .45f * opacity)
                     }
                     drawPath(geometry.path, geometry.color, alpha = opacity, style = geometry.stroke)
                     geometry.dots.forEach { dot -> drawCircle(geometry.color, dotRadius, dot, alpha = opacity) }
@@ -283,7 +274,6 @@ private data class SeriesGeometry(
     val path: Path,
     val fill: Path,
     val dots: List<Offset>,
-    val extrema: List<Pair<Offset, Offset>>,
     val stroke: Stroke,
     val accent: Stroke,
     val latest: Offset?,

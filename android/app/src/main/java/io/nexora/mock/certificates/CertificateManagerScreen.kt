@@ -57,7 +57,6 @@ import kotlinx.coroutines.withContext
 internal fun CertificateManagerScreen(
     modifier: Modifier = Modifier,
     target: CertificateTarget? = null,
-    demo: Boolean = false,
     onNotice: (CertificateNotice) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
@@ -65,7 +64,7 @@ internal fun CertificateManagerScreen(
     val context = LocalContext.current
     val identity = target?.identity
     val receipts = remember(context) { context.getSharedPreferences("nexora-certificate-jobs", 0) }
-    var snapshot by remember(identity, demo) { mutableStateOf(if (demo) demoCertificates() else null) }
+    var snapshot by remember(identity) { mutableStateOf<CertificateSnapshot?>(null) }
     var pendingId by remember(identity) { mutableStateOf(identity?.let { receipts.getString(it, null) }?.takeIf(receiptId::matches)) }
     var absentReads by remember(identity) { mutableIntStateOf(0) }
     var error by remember(identity) { mutableStateOf<String?>(null) }
@@ -108,8 +107,8 @@ internal fun CertificateManagerScreen(
             identity?.let { receipts.edit().remove(it).apply() }
         }
     }
-    LaunchedEffect(target, demo, refresh) {
-        if (target == null || demo) return@LaunchedEffect
+    LaunchedEffect(target, refresh) {
+        if (target == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 if (!submitting) {
@@ -133,10 +132,6 @@ internal fun CertificateManagerScreen(
     fun submit(action: String, endpoint: CertificateEndpoint?) {
         confirmation = null
         if (submitting) return
-        if (demo) {
-            snapshot = simulateCertificate(snapshot ?: demoCertificates(), action, endpoint?.id)
-            return
-        }
         val connection = target ?: return
         val id = UUID.randomUUID().toString().replace("-", "")
         submitting = true
@@ -177,7 +172,7 @@ internal fun CertificateManagerScreen(
     val secured = apps.count { it.endpoints.any(CertificateEndpoint::secured) }
     val job = snapshot?.jobs?.maxByOrNull(CertificateJob::updatedAt)
     val busy = submitting || pendingId != null || job?.active == true
-    val online = demo || target != null && snapshot != null && error == null
+    val online = target != null && snapshot != null && error == null
     BackHandler(enabled = showCa || selected != null) { showCa = false; selected = null }
     LazyColumn(modifier, contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
@@ -197,7 +192,7 @@ internal fun CertificateManagerScreen(
                 else -> receipt.error.ifBlank { "Certificate operation failed" }
             })
         } }
-        if (target == null && !demo) item { MetricLabel("Pair a server with native SSH to manage certificates.") }
+        if (target == null) item { MetricLabel("Pair a server with native SSH to manage certificates.") }
         if (showCa) item {
             MonitorPanel {
                 val ca = snapshot?.ca
@@ -236,7 +231,7 @@ internal fun CertificateManagerScreen(
                         if (endpoint.managed) MetricLabel("The client device must trust this server’s application CA to open the URL.")
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             MotionOutlinedButton(onClick = { runCatching { uriHandler.openUri(url) } },
-                                enabled = !demo && endpoint.secured) { Text("Open") }
+                                enabled = endpoint.secured) { Text("Open") }
                             MotionTextButton(onClick = { clipboard.setText(AnnotatedString(url)) }) { Text("Copy URL") }
                         }
                     }

@@ -19,4 +19,12 @@ class FilesNavigationTest {
         val services = listOf("Home", "Failed services", "unit:backup.service")
         assertEquals(services, restoreRoutes(services, drives))
     }
+
+    @Test fun restoresRemovedDemoScreensToLiveDestinationsWhileInventoryLoads() {
+        val saved = listOf("Home", "Storage demo", "drive:cached", "Certificates demo")
+        assertEquals(
+            listOf("Home", "Storage", "drive:cached", "Certificates"),
+            restoreRoutes(saved, emptySet(), inventoryReady = false),
+        )
+    }
 }
