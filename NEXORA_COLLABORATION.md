@@ -24,7 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-storage-verification | Verify the published Storage redesign and install the tested APK (2026-12-21 17:22 UTC) | NEXORA_CONTEXT.md Storage verification only | codex/storage-verification | Recording verification | 2026-12-21 17:30 UTC |
+| Codex/ship-storage-verification | Storage verification, A015 APK install and removal of exposed Storage and Certificates demo modes (2026-12-21 17:22 UTC) | NEXORA_CONTEXT.md Storage and Certificates demo guidance, docs/certificates.md, android/app/src/main/java/io/nexora/mock/NexoraApp.kt, android/app/src/main/java/io/nexora/mock/raid/ui/StorageViews.kt, android/app/src/main/java/io/nexora/mock/certificates/CertificateManagerScreen.kt and DemoCertificates.kt, android/app/src/test/java/io/nexora/mock/FilesNavigationTest.kt | codex/storage-verification | In progress | 2026-12-21 17:34 UTC |
 | Codex/pcheck | Podman Updates and Immich | server/internal/podman and nexora/podman*, Android Apps Updates and live models/tests, deploy/podman and tests/podman, docs/podman.md, deploy/apps Immich update helper and worker.py, tests/apps/test_immich_update.py, server/cmd/nexora/main.go Podman checker only; install.sh, NEXORA_CONTEXT.md and NEXORA_COLLABORATION.md Updates only cleared by owner | codex/podman-check-repair | Active. Supplemental work on codex/podman-digest-recovery covers deploy/podman/install.sh, registry_release.go, registry_test.go and NEXORA_CONTEXT.md while the unpublished worktree is recovered. | 2026-12-21 08:34 UTC |
 
 ## Handle conflicts
