@@ -52,19 +52,58 @@ internal fun raidArraySpace(a: RaidArray): Space? {
 internal val StorageDevice.isBtrfsPool: Boolean get() = name.startsWith("btrfs-")
 internal val StorageDevice.identifier: String get() = if (isBtrfsPool) name else "/dev/$name"
 
+private fun String.configuredName() = trim().takeIf(String::isNotEmpty)
+
+internal fun List<String>.primaryStorageMount(): String? =
+    filter(String::isNotBlank).minWithOrNull(compareBy<String>({ it.count { char -> char == '/' } }, { it.length }, { it }))
+
+internal val StorageDevice.primaryFilesystem
+    get() = filesystems.minWithOrNull(compareBy({ fs ->
+        when {
+            "/" in fs.mounts -> 0
+            fs.mounts.isNotEmpty() -> 1
+            else -> 2
+        }
+    }, { it.mounts.primaryStorageMount().orEmpty() }))
+
 internal val StorageDevice.displayName: String
-    get() = filesystems.singleOrNull { it.mounts.isNotEmpty() }?.label
-        ?.takeIf { it.isNotBlank() } ?: model.ifBlank { name }
+    get() {
+        val filesystem = primaryFilesystem
+        val label = filesystem?.label?.configuredName()
+        val hardware = model.configuredName()?.takeUnless { isBtrfsPool && it == "Btrfs" }
+        val mountName = filesystem?.mounts?.primaryStorageMount()
+            ?.substringAfterLast('/')?.configuredName()
+        return when {
+            system && raid == null && kind != "Logical" -> hardware ?: label ?: name.ifBlank { "System storage" }
+            else -> label ?: hardware ?: mountName ?: when {
+                raid != null -> "RAID storage"
+                isBtrfsPool -> "Btrfs storage"
+                else -> name.ifBlank { "Storage device" }
+            }
+        }
+    }
+
+internal fun StorageDevice.presentationName(devices: List<StorageDevice>): String {
+    if (primaryFilesystem?.mounts?.contains("/") != true || raid != null || kind != "Logical") return displayName
+    val byId = devices.associateBy { it.id }
+    val seen = mutableSetOf(id)
+    fun models(device: StorageDevice): List<String> = device.childIds
+        .mapNotNull { child -> byId[child]?.takeIf { seen.add(child) } }
+        .flatMap { child -> if (child.kind == "Logical" || child.raid != null) models(child)
+            else listOfNotNull(child.model.configuredName()) }
+    return models(this).distinct().singleOrNull() ?: displayName
+}
 
 internal fun String.storageLabel() = ifBlank { "Unavailable" }.replace('_', ' ').replaceFirstChar { it.uppercase() }
 
 internal val StorageDevice.statusLabel: String
-    get() = raid?.health?.storageLabel() ?: when (health?.reason) {
-        "sleeping" -> "Sleeping"
-        "unsupported" -> "SMART unsupported"
-        "permission_denied" -> "SMART access denied"
-        "collection_failed" -> "SMART refresh failed"
-        else -> health?.status.orEmpty().storageLabel()
+    get() = when ((raid?.health ?: health?.status).orEmpty().lowercase()) {
+        "healthy", "passed" -> "Healthy"
+        "all present" -> "All drives present"
+        "warning" -> "Warning"
+        "degraded" -> "Degraded"
+        "failed", "failing" -> "Failing"
+        else -> "Health unknown"
     }
 
 internal fun StorageDevice.members(devices: List<StorageDevice>): List<StorageDevice> {

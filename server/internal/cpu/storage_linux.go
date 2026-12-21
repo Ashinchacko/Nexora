@@ -32,9 +32,18 @@ type StorageDevice struct {
 	Read             *float64            `json:"read_bytes_per_second"`
 	Write            *float64            `json:"write_bytes_per_second"`
 	Partitions       []string            `json:"-"`
+	PartitionDetails []StoragePartition  `json:"partitions,omitempty"`
+}
+
+type StoragePartition struct {
+	Name          string   `json:"name"`
+	Type          string   `json:"type,omitempty"`
+	CapacityBytes *int64   `json:"capacity_bytes,omitempty"`
+	Mounts        []string `json:"mounts,omitempty"`
 }
 
 type StorageFilesystem struct {
+	UUID           string            `json:"uuid,omitempty"`
 	MountIDs       map[string]uint64 `json:"-"`
 	Label          string            `json:"label,omitempty"`
 	Type           string            `json:"type"`
@@ -236,7 +245,30 @@ func (r *Reader) ReadStorage() ([]StorageDevice, error) {
 			}
 		}
 	}
-	r.attachFilesystems(devices, owners, byNumber, properties)
+	mounts := ParseStorageMounts(readText(filepath.Join(r.root, "proc/self/mountinfo")))
+	r.attachFilesystems(devices, owners, byNumber, properties, mounts)
+	partitionMounts := map[string][]StorageMount{}
+	for _, mount := range mounts {
+		name := byNumber[mount.Number]
+		if name == "" && strings.HasPrefix(mount.Source, "/dev/") {
+			name = filepath.Base(mount.Source)
+		}
+		if _, ok := partitions[name]; ok {
+			partitionMounts[name] = append(partitionMounts[name], mount)
+		}
+	}
+	for _, d := range devices {
+		for _, name := range d.Partitions {
+			part := StoragePartition{Name: name, Type: properties[name]["ID_FS_TYPE"], CapacityBytes: storageMemberSize(filepath.Join(base, name, "size"))}
+			for _, mount := range partitionMounts[name] {
+				part.Type = mount.Type
+				part.Mounts = append(part.Mounts, mount.Path)
+			}
+			slices.Sort(part.Mounts)
+			part.Mounts = slices.Compact(part.Mounts)
+			d.PartitionDetails = append(d.PartitionDetails, part)
+		}
+	}
 	byStableID := map[string]*StorageDevice{}
 	for _, d := range devices {
 		byStableID[d.ID] = d
@@ -394,7 +426,7 @@ func (r *Reader) storageVolumes(props map[string]map[string]string) map[string]*
 	return byMember
 }
 
-func (r *Reader) attachFilesystems(devices, owners map[string]*StorageDevice, byNumber map[string]string, props map[string]map[string]string) {
+func (r *Reader) attachFilesystems(devices, owners map[string]*StorageDevice, byNumber map[string]string, props map[string]map[string]string, mounts []StorageMount) {
 	volumes := r.storageVolumes(props)
 	// A Btrfs volume may span several disks or partitions. Report its filesystem
 	// statistics once at the volume level, never as usage on each physical member.
@@ -430,11 +462,11 @@ func (r *Reader) attachFilesystems(devices, owners map[string]*StorageDevice, by
 			return nil
 		}
 		key := name
-		profile, label := "", ""
+		profile, label, uuid := "", storageFirst(storageModel(props[name]["ID_FS_LABEL_ENC"]), props[name]["ID_FS_LABEL"]), props[name]["ID_FS_UUID"]
 		if kind == "btrfs" {
 			if vol := volumes[name]; vol != nil {
 				key = "btrfs:" + vol.id
-				profile, label = vol.profile, vol.label
+				profile, label, uuid = vol.profile, storageFirst(vol.label, label), vol.id
 				if logical := devices["btrfs-"+vol.id]; logical != nil {
 					d = logical
 				}
@@ -444,11 +476,11 @@ func (r *Reader) attachFilesystems(devices, owners map[string]*StorageDevice, by
 			return nil
 		}
 		if unique[key] == nil {
-			unique[key] = &ownedFS{d, StorageFilesystem{Type: kind, Mounts: []string{}, Profile: profile, Label: label}}
+			unique[key] = &ownedFS{d, StorageFilesystem{Type: kind, Mounts: []string{}, Profile: profile, Label: label, UUID: uuid}}
 		}
 		return unique[key]
 	}
-	for _, m := range ParseStorageMounts(readText(filepath.Join(r.root, "proc/self/mountinfo"))) {
+	for _, m := range mounts {
 		name := byNumber[m.Number]
 		if name == "" && strings.HasPrefix(m.Source, "/dev/") {
 			name = filepath.Base(m.Source)

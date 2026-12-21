@@ -19,7 +19,6 @@ import io.nexora.mock.StorageUiState
 import io.nexora.mock.monitoring.percent
 import io.nexora.mock.raid.provision.ProvisionDrive
 import io.nexora.mock.raid.provision.ProvisionArrayHealth
-import io.nexora.mock.raid.provision.ProvisionJob
 import io.nexora.mock.raid.provision.ProvisionPlan
 import io.nexora.mock.raid.provision.ProvisionState
 import io.nexora.mock.raid.provision.RaidDeletionReview
@@ -38,7 +37,7 @@ import io.nexora.mock.R
 @Composable internal fun Badge(label: String, color: Color = MaterialTheme.colorScheme.primary) {
     Surface(shape = RoundedCornerShape(8.dp), color = color.copy(alpha = .12f)) { Text(label, Modifier.padding(horizontal = 7.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = color) }
 }
-@Composable private fun statusTint(label: String) = when (label) { "Healthy", "Active", "Completed" -> MaterialTheme.colorScheme.primary; "Failed", "Failing", "Faulty", "Missing" -> MaterialTheme.colorScheme.error; "Warning", "Degraded", "Rebuilding", "Resyncing", "Checking", "Unknown" -> attentionColor(); else -> MaterialTheme.colorScheme.onSurfaceVariant }
+@Composable private fun statusTint(label: String) = when (label) { "Healthy", "All drives present", "Active", "Completed" -> MaterialTheme.colorScheme.primary; "Failed", "Failing", "Faulty", "Missing" -> MaterialTheme.colorScheme.error; "Warning", "Degraded", "Rebuilding", "Resyncing", "Checking", "Unknown" -> attentionColor(); else -> MaterialTheme.colorScheme.onSurfaceVariant }
 @Composable internal fun Field(label: String, value: String) { Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) { Text(label, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall); Text(value, modifier = Modifier.weight(1.5f, fill = false), style = MaterialTheme.typography.bodySmall) } }
 @Composable private fun StorageIcon() {
     Box(Modifier.size(36.dp).shadedSurface(RoundedCornerShape(10.dp), elevated = true), contentAlignment = Alignment.Center) {
@@ -72,80 +71,145 @@ import io.nexora.mock.R
     }
 }
 
-@Composable private fun Capacity(device: StorageDevice, details: Boolean = false, raw: Long? = null) {
+@Composable private fun Capacity(device: StorageDevice, summary: Boolean = false) {
     val total = device.fsTotal
     val used = device.fsUsed
-    if (details) {
-        Field("Usable capacity", formatBytes(total ?: device.capacityBytes.takeIf { device.raid != null }))
-        if (device.raid != null) Field("Raw physical capacity", formatBytes(raw))
-        else if (device.capacityBytes != null && device.capacityBytes != total) {
-            Field("Drive capacity", formatBytes(device.capacityBytes))
-        }
+    if (total != null && total > 0 && used != null) {
+        UsageBar((used.toDouble() / total).toFloat().coerceIn(0f, 1f))
+    }
+    if (summary) {
+        if (used != null && total != null) MetricLabel("${formatBytes(used)} used of ${formatBytes(total)}")
+        return
     }
     Field("Used", formatBytes(used))
+    Field("Total usable", formatBytes(total ?: device.capacityBytes.takeIf { device.raid != null }))
     Field("Available", formatBytes(device.fsAvailable))
-    if (total != null && total > 0 && used != null) {
-        val ratio = (used.toDouble() / total).coerceIn(0.0, 1.0)
-        if (details) Field("Utilization", percent(ratio * 100))
-        UsageBar(ratio.toFloat())
-    }
 }
 
-@Composable private fun FilesystemDetails(device: StorageDevice) {
-    device.filesystems.forEach { fs ->
-        HorizontalDivider()
-        Field("Filesystem", fs.type.ifBlank { "Unavailable" })
-        if (fs.label.isNotBlank()) Field("Label", fs.label)
-        if (fs.profile.isNotBlank()) Field("Profile", fs.profile)
-        Field("Mount", fs.mounts.joinToString("\n").ifBlank { "Unmounted" })
-        if (device.filesystems.size > 1) {
-            Field("Used / total", "${formatBytes(fs.usedBytes)} / ${formatBytes(fs.totalBytes)}")
-            Field("Available", formatBytes(fs.availableBytes))
-        }
-    }
-    if (device.filesystems.isEmpty()) Field("Filesystem", "Unavailable")
-}
-
-@Composable private fun Overview(
-    device: StorageDevice, status: String = device.statusLabel, warmestMember: Double? = null,
-) = StorageCard {
+@Composable private fun Overview(device: StorageDevice, devices: List<StorageDevice>, temperature: Double?) = StorageCard {
     SectionTitle("Overview")
-    Text(device.displayName, style = MaterialTheme.typography.titleLarge)
-    Field("Type", device.raid?.level?.storageLabel() ?: device.kind.storageLabel())
-    Field(if (device.raid == null) "SMART health" else "Health", status)
-    val temperature = device.health?.temperatureC ?: warmestMember
-    Field(if (device.raid == null) "Temperature" else "Warmest member",
-        temperature?.let { "${formatNumber(it)} °C" } ?: "Unavailable")
+    Text(device.presentationName(devices), style = MaterialTheme.typography.titleLarge)
+    MetricLabel(device.raid?.level?.storageLabel() ?: device.kind.takeIf(String::isNotBlank)?.storageLabel() ?: "Drive")
+    Badge(device.statusLabel, statusTint(device.statusLabel))
+    Field("Temperature", temperature?.let { "${formatNumber(it)} °C" } ?: "Unavailable")
 }
 
-@Composable private fun DriveInformation(device: StorageDevice) = StorageCard {
+@Composable private fun DriveInformation(device: StorageDevice, devices: List<StorageDevice>) = StorageCard {
     SectionTitle("Drive information")
-    device.model.takeIf(String::isNotBlank)?.let { Field("Model", it) }
-    Field("Filesystem", device.filesystems.map { it.type }.filter(String::isNotBlank).distinct()
-        .joinToString().ifBlank { "Unavailable" })
-    device.transport.takeIf(String::isNotBlank)?.let { Field("Connection", it) }
-    val mounts = device.filesystems.flatMap { it.mounts }.distinct()
-    Field("Primary mount", mounts.minWithOrNull(compareBy<String> { it.length }.thenBy { it }) ?: "Unmounted")
-    device.raid?.let { Field("RAID configuration", it.level.storageLabel()) }
+    val filesystem = device.primaryFilesystem
+    filesystem?.type?.takeIf(String::isNotBlank)?.let { Field("Filesystem", it) }
+    device.transport.takeIf { it.isNotBlank() && it != "Btrfs" }?.let { Field("Connection", it) }
+    Field("Storage role", driveMembership(device, devices))
+    Field("Primary mount", filesystem?.mounts?.primaryStorageMount() ?: "Unmounted")
 }
 
-@Composable private fun AdvancedDetails(id: String, content: @Composable ColumnScope.() -> Unit) {
-    var expanded by rememberSaveable(id) { mutableStateOf(false) }
-    StorageCard {
-        MotionTextButton(onClick = { expanded = !expanded }) {
-            Text(if (expanded) "Hide advanced details" else "Advanced details")
+private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>): String = when {
+    device.raid != null -> "RAID array"
+    device.system -> "System drive"
+    devices.any { array -> array.raid != null &&
+        (device.id in array.childIds || array.raid.members.any { it.deviceId == device.id }) } -> "RAID member"
+    device.filesystems.any { it.mounts.isNotEmpty() } -> "In use"
+    device.filesystems.isEmpty() -> "Storage drive"
+    else -> "Unmounted"
+}
+
+@Composable private fun Identifier(label: String, value: String) {
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    var show by rememberSaveable(label, value) { mutableStateOf(false) }
+    if (show) {
+        Field(label, value)
+        MotionTextButton(onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(value)) }) {
+            Text("Copy ${label.lowercase()}")
         }
-        if (expanded) content()
+    } else {
+        MotionTextButton(onClick = { show = true }) { Text("Show ${label.lowercase()}") }
     }
 }
 
-private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>): String {
-    if (device.system) return "OS drive"
-    val names = arrays.filter { array ->
-        device.id in array.childIds || array.raid?.members.orEmpty().any { it.deviceId == device.id }
-    }.map { it.displayName }.distinct()
-    if (names.isNotEmpty()) return names.joinToString(", ", prefix = "Member of ")
-    return if (device.filesystems.any { it.mounts.isNotEmpty() }) "Standalone storage" else "Unmounted"
+@Composable private fun AdvancedStoragePage(
+    device: StorageDevice,
+    storage: StorageUiState,
+    close: () -> Unit,
+    inspect: (String) -> Unit,
+    maintenance: (@Composable () -> Unit)?,
+) {
+    androidx.activity.compose.BackHandler(onBack = close)
+    val array = device.raid
+    val physical = !device.isBtrfsPool
+    val filesystems = device.filesystems.distinctBy { listOf(it.type, it.profile, it.uuid) }
+    LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Advanced details", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                MotionTextButton(onClick = close) { Text("Back") }
+            }
+        }
+        if (physical) item {
+            StorageCard {
+                SectionTitle("Device information")
+                device.model.takeIf(String::isNotBlank)?.let { Field("Model", it) }
+                device.vendor.takeIf(String::isNotBlank)?.let { Field("Manufacturer", it) }
+                device.name.takeIf(String::isNotBlank)?.let { Field("Device path", device.identifier) }
+                device.transport.takeIf(String::isNotBlank)?.let { Field("Connection", it) }
+                device.serial.takeIf(String::isNotBlank)?.let { Identifier("Serial number", it) }
+            }
+        }
+        if (device.partitions.isNotEmpty()) {
+            item { SectionTitle("Partitions") }
+            items(device.partitions, key = { it.name }) { part ->
+                StorageCard {
+                    Text(part.name, style = MaterialTheme.typography.titleSmall)
+                    val information = listOfNotNull(part.type.takeIf(String::isNotBlank),
+                        part.capacityBytes?.let { formatBytes(it) }, part.mounts.primaryStorageMount())
+                    if (information.isNotEmpty()) MetricLabel(information.joinToString(" · "))
+                }
+            }
+        }
+        if (filesystems.isNotEmpty() || array != null) item {
+            StorageCard {
+                SectionTitle("Filesystem")
+                val types = filesystems.map { it.type }.filter(String::isNotBlank).distinct()
+                if (types.isNotEmpty()) Field("Type", types.joinToString())
+                array?.level?.takeIf(String::isNotBlank)?.let { Field("RAID profile", it.storageLabel()) }
+                val uuids = filesystems.map { it.uuid }.filter(String::isNotBlank).distinct()
+                (device.primaryFilesystem?.uuid?.takeIf(String::isNotBlank) ?: uuids.singleOrNull())
+                    ?.let { Identifier("Filesystem identifier", it) }
+            }
+        }
+        item {
+            StorageCard {
+                SectionTitle("Drive health")
+                Field(if (array == null) "SMART status" else "Status", device.statusLabel)
+                when (device.health?.reason) {
+                    "sleeping" -> MetricLabel("The drive is asleep. Readings refresh when it wakes.")
+                    "permission_denied" -> MetricLabel("The server could not read drive health.")
+                    "collection_failed" -> MetricLabel("The latest drive health check failed.")
+                }
+                device.health?.temperatureC?.let { Field("Temperature", "${formatNumber(it)} °C") }
+                device.health?.powerOnHours?.let { Field("Power-on hours", it.toString()) }
+                device.health?.wearPercent?.let { Field("Wear", percent(it)) }
+                device.health?.warning?.takeIf(String::isNotBlank)?.let { warning ->
+                    Field("Detected warning", if (warning.startsWith("NVMe critical warning"))
+                        "The drive reported a critical warning" else warning)
+                }
+                array?.failed?.takeIf { it > 0 }?.let { Field("Failed or missing drives", it.toString()) }
+                array?.let { SyncProgress(it) }
+            }
+        }
+        if (array != null && array.members.isNotEmpty()) {
+            item { SectionTitle("Member drives") }
+            items(array.members.sortedBy { it.slot ?: Int.MAX_VALUE }) { member ->
+                val drive = storage.devices.find { it.id == member.deviceId && !member.state.equals("missing", true) }
+                val name = drive?.displayName ?: member.name.ifBlank { "Drive unavailable" }
+                StorageCard(onClick = drive?.let { { inspect(it.id) } }) {
+                    Text(name, style = MaterialTheme.typography.titleSmall)
+                    Field("Status", member.state.storageLabel())
+                    member.capacityBytes?.let { Field("Capacity", formatBytes(it)) }
+                }
+            }
+        }
+        if (maintenance != null) item { maintenance() }
+    }
 }
 
 @Composable internal fun RaidStorageScreen(
@@ -167,6 +231,7 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
     var removingStandalone by rememberSaveable { mutableStateOf<String?>(null) }
     val selected = storage.devices.find { it.id == selectedId }
     val array = selected?.raid
+    var advanced by rememberSaveable(selectedId) { mutableStateOf(false) }
     val account = provisionAccount
     val canProvision = provision.authorizationAvailable
     val canWipe = canProvision && provision.wipeDrive
@@ -229,7 +294,6 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
                 }
             }
             item { ProvisionJobCard(jobDetails, provision.fresh, details = true) }
-            item { Field("Operation ID", jobDetails.id) }
             if (jobDetails.status in setOf("queued", "running") && provision.fresh) item {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
@@ -263,13 +327,13 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
             storage.loading && storage.devices.isEmpty() -> LinearProgressIndicator(Modifier.fillMaxWidth())
             storage.error != null && storage.devices.isEmpty() -> Text(storage.error, Modifier.padding(16.dp))
             selected != null && array != null -> ArrayDetail(
-                storage, selected, array, onInspect, onPerformance,
-                provision.jobs.filter { it.fsid.equals(array.uuid, ignoreCase = true) }, provision.fresh,
+                storage, selected, onInspect, onPerformance, advanced, { advanced = it },
                 health = provision.arrays.singleOrNull { it.uuid.equals(array.uuid, ignoreCase = true) },
-                canRequestScrub = canProvision, onScrub = requestScrub, onRefresh = refreshProvision,
+                provisioningFresh = provision.fresh, canRequestScrub = canProvision, onScrub = requestScrub, onRefresh = refreshProvision,
             )
             selected != null -> DriveDetail(
-                storage, selected, onPerformance, provision.matchingDrive(selected),
+                storage, selected, onInspect, onPerformance, advanced, { advanced = it },
+                provision.matchingDrive(selected),
                 if (canProvision) ({ drive -> wizard = drive.id }) else null, onWipe, removeAction(selected),
             )
             selectedId != null -> Text("Storage item unavailable", Modifier.padding(16.dp))
@@ -300,7 +364,7 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
                         }
                         if (tab == 0) {
                             items(drives, key = { "drive-${it.id}" }) { d ->
-                                DriveCard(d, driveMembership(d, arrays), { onInspect(d.id) },
+                                DriveCard(d, driveMembership(d, storage.devices), { onInspect(d.id) },
                                     Modifier.animateItem(placementSpec = NexoraMotion.placement), removeAction(d))
                                 provision.matchingDrive(d)?.let { drive ->
                                     ProvisionDriveAction(drive, if (canProvision) ({ wizard = drive.id }) else null,
@@ -312,7 +376,7 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
                             }
                             items(waiting, key = { "provision-drive-${it.id}" }) { drive ->
                                 StorageCard {
-                                    Text(drive.model.ifBlank { "Drive" }, style = MaterialTheme.typography.titleMedium)
+                                    Text(drive.model.ifBlank { drive.device }, style = MaterialTheme.typography.titleMedium)
                                     MetricLabel(formatBytes(drive.bytes))
                                     ProvisionDriveAction(drive, if (canProvision) ({ wizard = drive.id }) else null,
                                         onWipe?.let { callback -> { callback(drive) } })
@@ -335,7 +399,7 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
                                         StorageIcon()
                                         Spacer(Modifier.width(10.dp))
                                         Column(Modifier.weight(1f)) {
-                                            Text(a.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                            Text(a.presentationName(storage.devices), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                             val count = arrayInfo.configured ?: arrayInfo.members.size.takeIf { it > 0 }
                                             MetricLabel(listOfNotNull(arrayInfo.level.storageLabel(), count?.let {
                                                 if (it == 1) "1 drive" else "$it drives"
@@ -350,7 +414,7 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
                                         } else null
                                         StorageMenu(a, delete = deletion) { onInspect(a.id) }
                                     }
-                                    Capacity(a)
+                                    Capacity(a, summary = true)
                                 }
                             }
                             if (arrays.isEmpty()) item { MetricLabel("No RAID arrays") }
@@ -370,13 +434,13 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
             StorageIcon()
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text(device.model.ifBlank { device.displayName }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(device.displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 MetricLabel("${device.kind.storageLabel()} · ${formatBytes(device.capacityBytes)}")
             }
             StorageMenu(device, remove = remove, details = click)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            Badge("SMART · ${device.statusLabel}", statusTint(device.statusLabel))
+            Badge(device.statusLabel, statusTint(device.statusLabel))
             Spacer(Modifier.weight(1f))
             device.health?.temperatureC?.let { MetricLabel("${formatNumber(it)} °C") }
         }
@@ -384,17 +448,22 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
     }
 
 @Composable private fun DriveDetail(
-    storage: StorageUiState, d: StorageDevice, onPerformance: (String?) -> Unit,
+    storage: StorageUiState, d: StorageDevice, inspect: (String) -> Unit, onPerformance: (String?) -> Unit,
+    advanced: Boolean, onAdvanced: (Boolean) -> Unit,
     provisioningDrive: ProvisionDrive?, onInitialize: ((ProvisionDrive) -> Unit)?,
     onWipe: ((ProvisionDrive) -> Unit)?,
     onRemoveStorage: (() -> Unit)?,
 ) {
-    ObservePerformance(d.id.takeUnless { d.isBtrfsPool }, onPerformance)
+    ObservePerformance(d.id.takeUnless { advanced || d.isBtrfsPool }, onPerformance)
+    if (advanced) {
+        AdvancedStoragePage(d, storage, { onAdvanced(false) }, inspect, null)
+        return
+    }
     LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-        item { Overview(d) }
-        item { StorageCard { SectionTitle("Capacity"); Capacity(d, details = true) } }
+        item { Overview(d, storage.devices, d.health?.temperatureC) }
+        item { StorageCard { SectionTitle("Capacity"); Capacity(d) } }
         item { IoHistory(storage, d.takeUnless { it.isBtrfsPool }) }
-        item { DriveInformation(d) }
+        item { DriveInformation(d, storage.devices) }
         if (onRemoveStorage != null) item {
             MotionTextButton(onClick = onRemoveStorage) { Text("Remove standalone storage") }
         }
@@ -407,28 +476,7 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
                 )
             }
         }
-        item {
-            AdvancedDetails(d.id) {
-                Field("Identifier", d.id)
-                Field("Device", d.identifier)
-                Field("Manufacturer", d.vendor.ifBlank { "Unavailable" })
-                Field("Serial", d.serial.ifBlank { "Unavailable" })
-                Field("Role", driveMembership(d, storage.devices.filter { it.raid != null }))
-                if (d.removable) Field("Removable", "Yes")
-                if (d.unallocatedBytes != null) Field("Unallocated", formatBytes(d.unallocatedBytes))
-                if (d.childIds.isNotEmpty()) Field("Backing devices", d.childIds.joinToString("\n") { id ->
-                    storage.devices.find { it.id == id }?.identifier ?: id
-                })
-                d.health?.powerOnHours?.let { Field("Power-on hours", it.toString()) }
-                d.health?.wearPercent?.let { Field("Wear", percent(it)) }
-                d.health?.warning?.takeIf { it.isNotBlank() }?.let { Field("Warning", it) }
-                provisioningDrive?.let {
-                    Field("Provisioning identifier", it.id)
-                    Field("Signatures", it.signatures.joinToString("\n").ifBlank { "None detected" })
-                }
-                FilesystemDetails(d)
-            }
-        }
+        item { MotionTextButton(onClick = { onAdvanced(true) }) { Text("Advanced details") } }
     }
 }
 
@@ -439,9 +487,9 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
 }
 
 @Composable private fun ArrayDetail(
-    storage: StorageUiState, device: StorageDevice, array: StorageRaid, inspect: (String) -> Unit,
-    onPerformance: (String?) -> Unit, provisioningJobs: List<ProvisionJob>, provisioningFresh: Boolean,
-    health: ProvisionArrayHealth?, canRequestScrub: Boolean,
+    storage: StorageUiState, device: StorageDevice, inspect: (String) -> Unit,
+    onPerformance: (String?) -> Unit, advanced: Boolean, onAdvanced: (Boolean) -> Unit,
+    health: ProvisionArrayHealth?, provisioningFresh: Boolean, canRequestScrub: Boolean,
     onScrub: (ProvisionArrayHealth, Boolean) -> Unit, onRefresh: () -> Unit,
 ) {
     var preferred by rememberSaveable(device.id) { mutableStateOf<String?>(null) }
@@ -449,70 +497,38 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
     val members = device.members(storage.devices)
     val selected = members.find { it.id == preferred } ?: members.firstOrNull()
     val ioDevice = selected ?: device.takeUnless { it.isBtrfsPool }
-    ObservePerformance(ioDevice?.id, onPerformance)
-    val status = if (provisioningFresh && health?.status == "running") "Maintenance" else device.statusLabel
-    LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-        item { Overview(device, status, members.mapNotNull { it.health?.temperatureC }.maxOrNull()) }
-        item {
-            StorageCard {
-                SectionTitle("Capacity")
-                Capacity(device, details = true, raw = device.rawMemberCapacity(storage.devices))
-            }
-        }
-        item { IoHistory(storage, ioDevice, members.takeIf { it.isNotEmpty() }) { preferred = it } }
-        item { DriveInformation(device) }
-        if (device.isBtrfsPool) item {
-            StorageCard {
-                SectionTitle("Scrub")
-                if (health == null) {
-                    MetricLabel("No verified scrub report is available.")
-                } else {
-                    Field("Status", health.status?.storageLabel() ?: "No recorded result")
-                    health.progress?.let { Field("Progress", "$it%") }
-                    health.errorSummary?.let { Field("Result", it) }
-                    if (!provisioningFresh) MetricLabel("Last known scrub status")
-                    val running = health.status == "running"
-                    MotionOutlinedButton(onClick = { confirmScrub = running }, enabled = canRequestScrub) {
-                        Text(if (running) "Cancel scrub" else "Start scrub")
+    ObservePerformance(ioDevice?.id.takeUnless { advanced }, onPerformance)
+    if (advanced) {
+        val maintenance: (@Composable () -> Unit)? = if (device.isBtrfsPool) {
+            {
+                StorageCard {
+                    SectionTitle("Scrub")
+                    if (health == null) MetricLabel("No verified scrub report is available.")
+                    else {
+                        Field("Status", health.status?.storageLabel() ?: "No recorded result")
+                        health.progress?.let { Field("Progress", "$it%") }
+                        health.errorSummary?.let { Field("Result", it) }
+                        health.deviceErrors.filterValues { it > 0 }.forEach { (counter, total) ->
+                            Field(counter.removeSuffix("_errs").storageLabel(), total.toString())
+                        }
+                        if (!provisioningFresh) MetricLabel("Last known scrub status")
+                        val running = health.status == "running"
+                        MotionOutlinedButton(onClick = { confirmScrub = running }, enabled = canRequestScrub) {
+                            Text(if (running) "Cancel scrub" else "Start scrub")
+                        }
                     }
+                    MotionTextButton(onClick = onRefresh) { Text("Refresh health") }
                 }
-                MotionTextButton(onClick = onRefresh) { Text("Refresh health") }
             }
-        }
-        item {
-            AdvancedDetails(device.id) {
-                Field("Identifier", device.id)
-                Field("Device", device.identifier)
-                if (array.uuid.isNotBlank()) Field("UUID", array.uuid)
-                Field("Active members", "${array.active ?: "—"} / ${array.configured ?: "—"}")
-                array.spares?.let { Field("Spares", it.toString()) }
-                array.failed?.let { Field("Failed or missing", it.toString()) }
-                Field("Array state", array.state.storageLabel())
-                SyncProgress(array)
-                if (array.level.equals("raid0", true)) MetricLabel("No redundancy")
-                FilesystemDetails(device)
-                health?.started?.let { Field("Scrub started", it) }
-                health?.deviceErrors?.forEach { (counter, total) ->
-                    Field(counter.removeSuffix("_errs").storageLabel(), total.toString())
-                }
-                if (array.members.isNotEmpty()) SectionTitle("Member drives")
-                array.members.sortedBy { it.slot ?: Int.MAX_VALUE }.forEach { member ->
-                    val drive = storage.devices.find {
-                        it.id == member.deviceId && !member.state.equals("missing", true)
-                    }
-                    val name = drive?.model?.ifBlank { drive.displayName } ?: member.name.ifBlank { "Drive unavailable" }
-                    if (drive != null) {
-                        MotionTextButton(onClick = { inspect(drive.id) }) { Text(name) }
-                    } else Text(name, style = MaterialTheme.typography.bodyMedium)
-                    Field("Status", member.state.storageLabel())
-                    member.slot?.let { Field("Slot", it.toString()) }
-                    member.capacityBytes?.let { Field("Member capacity", formatBytes(it)) }
-                    if (member.name.isNotBlank()) Field("Device", "/dev/${member.name}")
-                    drive?.serial?.takeIf(String::isNotBlank)?.let { Field("Serial", it) }
-                    drive?.health?.status?.takeIf(String::isNotBlank)?.let { Field("SMART health", it.storageLabel()) }
-                }
-                provisioningJobs.forEach { ProvisionJobCard(it, provisioningFresh, details = true) }
-            }
+        } else null
+        AdvancedStoragePage(device, storage, { onAdvanced(false) }, inspect, maintenance)
+    } else {
+        LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            item { Overview(device, storage.devices, members.mapNotNull { it.health?.temperatureC }.maxOrNull()) }
+            item { StorageCard { SectionTitle("Capacity"); Capacity(device) } }
+            item { IoHistory(storage, ioDevice, members.takeIf { it.isNotEmpty() }) { preferred = it } }
+            item { DriveInformation(device, storage.devices) }
+            item { MotionTextButton(onClick = { onAdvanced(true) }) { Text("Advanced details") } }
         }
     }
     val cancel = confirmScrub
@@ -531,4 +547,30 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
             dismissButton = { MotionTextButton(onClick = { confirmScrub = null }) { Text("Back") } },
         )
     }
+}
+
+
+@Composable internal fun StorageDemoScreen(modifier: Modifier) {
+    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    androidx.activity.compose.BackHandler(enabled = selected != null) { selected = null }
+    val demo = remember {
+        val seed = io.nexora.mock.raid.data.RaidSeed.state()
+        val drives = seed.drives.map { drive ->
+            val root = io.nexora.mock.StorageFilesystem("ext4", listOf("/"), 490_000_000_000, 95_000_000_000, 382_000_000_000, label = "System")
+            StorageDevice(id = drive.id, name = drive.deviceName, model = drive.model, serial = drive.serial,
+                kind = drive.kind.name, system = drive.system, capacityBytes = drive.capacityBytes,
+                filesystems = if (drive.system) listOf(root) else emptyList(),
+                partitions = if (drive.system) listOf(io.nexora.mock.StoragePartition("nvme0n1p2", "ext4", root.totalBytes, root.mounts)) else emptyList(),
+                health = io.nexora.mock.StorageHealth(drive.health.name, drive.temperatureC?.toDouble()))
+        }
+        val arrays = seed.arrays.map { array ->
+            StorageDevice(id = array.id, name = "md0", model = array.name, kind = "RAID",
+                filesystems = listOf(io.nexora.mock.StorageFilesystem("ext4", listOfNotNull(array.mountPath),
+                    array.usable(), 1_700_000_000_000, 2_200_000_000_000, label = array.name)),
+                raid = StorageRaid(level = array.level.label(), health = "healthy",
+                    members = array.members.map { io.nexora.mock.StorageMember(it.slot, it.driveId, state = "active") }))
+        }
+        StorageUiState(devices = drives + arrays, loading = false)
+    }
+    RaidStorageScreen(demo, modifier, selected, { selected = it }, {})
 }

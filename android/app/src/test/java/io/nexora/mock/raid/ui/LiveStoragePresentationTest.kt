@@ -38,7 +38,7 @@ class LiveStoragePresentationTest {
         assertFalse(restored.usedComplete)
         assertNull(restored.used)
         assertNull(liveSelection(emptyList(), system.id))
-        assertEquals("Unavailable", data.statusLabel)
+        assertEquals("Health unknown", data.statusLabel)
         assertEquals("Degraded", array.statusLabel)
         assertEquals("btrfs-fsid", system.copy(name = "btrfs-fsid").identifier)
     }

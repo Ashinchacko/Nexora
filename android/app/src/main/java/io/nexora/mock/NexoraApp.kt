@@ -92,6 +92,7 @@ import io.nexora.mock.updates.SystemUpdatesScreen
 import io.nexora.mock.updates.SystemUpdatesState
 import io.nexora.mock.updates.UpdateJobStatus
 import io.nexora.mock.raid.ui.RaidStorageScreen
+import io.nexora.mock.raid.ui.StorageDemoScreen
 import io.nexora.mock.raid.provision.StorageProvisioning
 import io.nexora.mock.widgets.WidgetRefresh
 import kotlinx.coroutines.Dispatchers
@@ -616,8 +617,7 @@ internal fun NexoraApp(
     val isRoot = route in listOf("Home", "Apps", "Files", "Terminal") || isSection
     val inspected = route.substringAfter(':')
     val title = when {
-        route.startsWith("drive:") -> raid.devices.find { it.id == inspected }?.let { it.model.ifBlank { it.name } } ?: "Drive"
-        route.startsWith("array:") -> raid.devices.find { it.id == inspected }?.name ?: "RAID array"
+        route.startsWith("drive:") || route.startsWith("array:") -> "Storage"
         route.startsWith("unit:") -> inspected
         route.startsWith("metric:") -> MonitorResource.valueOf(inspected).title
         else -> route
@@ -677,7 +677,7 @@ internal fun NexoraApp(
                         DropdownMenu(expanded = toolsMenu, onDismissRequest = { toolsMenu = false }) {
                             val tools = listOf("Settings" to "Appearance & settings", "Account" to "Server connection",
                                 "Backup" to "Backup", "Updates" to "Updates", "Reference snapshot" to "Bundled snapshot") +
-                                if (development) listOf("Certificates demo" to "Certificates demo") else emptyList()
+                                if (development) listOf("Certificates demo" to "Certificates demo", "Storage demo" to "Storage demo") else emptyList()
                             tools.forEach { (next, label) ->
                                 DropdownMenuItem(text = { Text(label) }, onClick = { toolsMenu = false; open(next) })
                             }
@@ -918,6 +918,7 @@ internal fun NexoraApp(
                         onPassword = updatesModel::providePassword)
                     route == "Reference snapshot" -> ReferenceSnapshotScreen(state.snapshot, model::reload, content)
                     route == "Certificates demo" && development -> CertificateManagerScreen(content, demo = true)
+                    route == "Storage demo" && development -> StorageDemoScreen(content)
                 }
             }
         }
