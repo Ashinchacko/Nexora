@@ -23,6 +23,13 @@ import io.nexora.mock.apps.live.LiveAppsRepository
 import io.nexora.mock.apps.live.PreferencesLauncherStore
 import io.nexora.mock.apps.live.launcherServerId
 import io.nexora.mock.apps.live.observePodmanNotifications
+import io.nexora.mock.certificates.CertificateSnapshot
+import io.nexora.mock.certificates.certificateNotices
+import io.nexora.mock.notifications.data.ServerEventTemplates
+import io.nexora.mock.notifications.data.ServerEventType
+import io.nexora.mock.ssh.SshConnectAttempt
+import io.nexora.mock.ssh.SshTransport
+import org.json.JSONObject
 import io.nexora.mock.auth.AuthState
 import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.demo.InMemoryDemoRepository
@@ -185,6 +192,46 @@ class MainActivity : ComponentActivity() {
                             val notifications = withContext(Dispatchers.IO) { notificationsFor(applicationContext) }
                             observePodmanNotifications(model.liveApps, notifications, session,
                                 launcherServerId(connection.pairing), serverName)
+                        }
+                        launch {
+                            val connection = auth.connection.value ?: return@launch
+                            val pairing = connection.pairing
+                            if (pairing.ssh == null) return@launch
+                            val transport = SshTransport(applicationContext)
+                            val notifications = withContext(Dispatchers.IO) { notificationsFor(applicationContext) }
+                            val profileId = model.state.value.profile?.id ?: launcherServerId(pairing)
+                            val allowed = { auth.hasCurrentAccess() && auth.connection.value?.pairing == pairing }
+                            while (isActive) {
+                                if (allowed()) {
+                                    try {
+                                        val snapshot = withContext(Dispatchers.IO) {
+                                            SshConnectAttempt().use { attempt ->
+                                                CertificateSnapshot.decode(JSONObject(
+                                                    transport.certificatesStatus(pairing, null, attempt, allowed)))
+                                            }
+                                        }
+                                        if (allowed()) withContext(Dispatchers.IO) {
+                                            for (notice in certificateNotices(snapshot)) {
+                                                val type = when (notice.kind) {
+                                                    "expiring" -> ServerEventType.CERTIFICATE_EXPIRING
+                                                    "expired" -> ServerEventType.CERTIFICATE_EXPIRED
+                                                    "renewal_failed" -> ServerEventType.CERTIFICATE_RENEWAL_FAILED
+                                                    "renewed" -> ServerEventType.CERTIFICATE_RENEWED
+                                                    else -> ServerEventType.CERTIFICATE_CONFIGURATION_FAILED
+                                                }
+                                                notifications.accept(ServerEventTemplates.create(notice.id, profileId,
+                                                    connection.server?.name ?: "Server", type, notice.observedAtMs,
+                                                    detail = notice.detail))
+                                            }
+                                        }
+                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        // A server without the optional certificate helper has no events to deliver.
+                                    }
+                                }
+                                delay(90_000)
+                            }
                         }
                     }
                 }

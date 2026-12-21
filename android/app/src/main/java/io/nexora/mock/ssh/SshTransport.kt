@@ -182,6 +182,27 @@ internal class SshTransport(context: Context) {
             id?.let { " $it" }.orEmpty(), attempt, null, allowed)
     }
 
+    fun certificatesStatus(
+        pairing: Pairing, id: String?, attempt: SshConnectAttempt, allowed: () -> Boolean,
+    ): String {
+        require(id == null || backupOperationId.matches(id))
+        val idArgument = id?.let { " $it" }.orEmpty()
+        return fixedRequest(pairing, "$certificateHelper status$idArgument", attempt, null, allowed)
+    }
+
+    fun certificatesSubmit(
+        pairing: Pairing, id: String, action: String, endpoint: String?, attempt: SshConnectAttempt,
+        allowed: () -> Boolean, onPassword: () -> CharArray?,
+    ): String {
+        require(backupOperationId.matches(id))
+        require(action in setOf("enable", "renew", "remove", "rotate"))
+        require(if (action == "rotate") endpoint == null else endpoint != null && backupOperationId.matches(endpoint))
+        val endpointArgument = endpoint?.let { " $it" }.orEmpty()
+        return sudoAuthorization(pairing, attempt, allowed, onPassword) { prompt ->
+            "/usr/bin/sudo -k -S -p '$prompt' -- $certificateHelper submit $id $action$endpointArgument"
+        }
+    }
+
     fun backgroundUpdateAuthorize(
         pairing: Pairing, id: String, restorePoint: Boolean, response: Pair<String, String>?,
         attempt: SshConnectAttempt, allowed: () -> Boolean, onPassword: () -> CharArray?,
@@ -518,6 +539,7 @@ internal class SshTransport(context: Context) {
     private companion object {
         const val CONNECT_TIMEOUT_MS = 7_000
         const val backupHelper = "/usr/local/libexec/nexora-system-backup"
+        const val certificateHelper = "/usr/local/libexec/nexora-certificates/nexora-certificates"
         val backupOperationId = Regex("[0-9a-f]{32}")
         fun backupAuthFailure(kind: SshBackupAuthorizationFailure.Kind) = SshBackupAuthorizationFailure(kind)
         val timer = Executors.newSingleThreadScheduledExecutor { task ->

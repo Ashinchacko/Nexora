@@ -22,6 +22,10 @@ import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
+import io.nexora.mock.certificates.CertificateManagerScreen
+import io.nexora.mock.certificates.CertificateTarget
+import io.nexora.mock.ssh.SshConnectAttempt
+import io.nexora.mock.ssh.SshTransport
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -57,6 +61,7 @@ import io.nexora.mock.auth.admin.AdministrationScreen
 import io.nexora.mock.apps.live.DiscoverRepository
 import io.nexora.mock.apps.live.LiveAppsScreen
 import io.nexora.mock.apps.live.launcherServerId
+import io.nexora.mock.apps.live.managedDiscoverUrl
 import io.nexora.mock.apps.live.updateEvents
 import kotlinx.coroutines.launch
 import io.nexora.mock.design.*
@@ -86,6 +91,7 @@ import io.nexora.mock.raid.ui.RaidStorageScreen
 import io.nexora.mock.raid.provision.StorageProvisioning
 import io.nexora.mock.widgets.WidgetRefresh
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -101,6 +107,7 @@ internal fun restoreRoutes(stack: List<String>, drives: Set<String>, arrays: Set
     for (old in stack) {
         val route = when {
             old == "More" -> "Settings"
+            old == "Processes" -> "Certificates"
             old == "Authorize storage" -> "Storage"
             old.startsWith("volume:") || old.startsWith("drive:") -> {
                 val id = old.substringAfter(':')
@@ -119,7 +126,7 @@ internal fun restoreRoutes(stack: List<String>, drives: Set<String>, arrays: Set
 
 // Retained for the standalone reference snapshot screen.
 internal enum class SystemPage { Services, Storage }
-private val sections = listOf("Services", "Storage", "Processes", "Network", "Hardware", "Administration")
+private val sections = listOf("Services", "Storage", "Certificates", "Network", "Hardware", "Administration")
 private const val FAILED = "Failed services"
 private const val NOTIFICATIONS = "Notifications"
 private const val NOTIFICATION_SETTINGS = "Notification Settings"
@@ -192,11 +199,35 @@ internal fun NexoraApp(
     var linkedNic by rememberSaveable { mutableStateOf<String?>(null) }
     val appsServerId = launcherServerId(connection.pairing)
     val discoverSsh = remember(context) { DiscoverSsh(context) }
+    val certificateSsh = remember(context) { SshTransport(context.applicationContext) }
     val currentDiscoverAccess by rememberUpdatedState(allowTerminal)
     val discover = remember(discoverSsh, auth.session.id, connection.pairing) {
         val pairing = connection.pairing
         pairing.ssh?.let {
-            DiscoverRepository { request -> discoverSsh.request(pairing, request) { currentDiscoverAccess() } }
+            DiscoverRepository { request ->
+                val response = discoverSsh.request(pairing, request) { currentDiscoverAccess() }
+                if (request.optString("action") == "status" && response.optBoolean("ok") &&
+                    response.optString("state") in setOf("access_required", "ready")) {
+                    val port = response.optJSONObject("config")?.optInt("port")
+                    if (port != null && port in 1..65535) {
+                        val url = try {
+                            withContext(Dispatchers.IO) {
+                                SshConnectAttempt().use { attempt ->
+                                    managedDiscoverUrl(JSONObject(certificateSsh.certificatesStatus(pairing, null,
+                                        attempt) { currentDiscoverAccess() }), pairing.ip, port)
+                                }
+                            }
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (url != null) response.put("state", "ready").put("url", url)
+                            .put("message", "Private HTTPS is available.")
+                    }
+                }
+                response
+            }
         }
     }
     var appTab by rememberSaveable(appsServerId) { mutableIntStateOf(0) }
@@ -362,17 +393,11 @@ internal fun NexoraApp(
         }
     }
     val servicesRoute = route == "Services" || route == FAILED || route.startsWith("unit:")
-    val processesRoute = route == "Processes"
+    val certificatesRoute = route == "Certificates"
     val services by metrics.services.collectAsStateWithLifecycle()
-    val processes by metrics.processes.collectAsStateWithLifecycle()
     if (servicesRoute) {
         LaunchedEffect(metrics, lifecycle) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { metrics.observeServices() }
-        }
-    }
-    if (processesRoute) {
-        LaunchedEffect(metrics, lifecycle) {
-            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { metrics.observeProcesses() }
         }
     }
     val storageRoute = route == "Storage" || route.startsWith("drive:") || route.startsWith("array:")
@@ -472,6 +497,7 @@ internal fun NexoraApp(
             "logs" -> listOf("Logs")
             "updates" -> listOf("Updates")
             "backup" -> listOf("Backup")
+            "certificates" -> listOf("Certificates")
             "notifications" -> listOf(NOTIFICATIONS)
             else -> listOf("Home")
         }
@@ -601,7 +627,8 @@ internal fun NexoraApp(
                         }
                         DropdownMenu(expanded = toolsMenu, onDismissRequest = { toolsMenu = false }) {
                             val tools = listOf("Settings" to "Appearance & settings", "Account" to "Server connection",
-                                "Backup" to "Backup", "Updates" to "Updates", "Reference snapshot" to "Bundled snapshot")
+                                "Backup" to "Backup", "Updates" to "Updates", "Reference snapshot" to "Bundled snapshot") +
+                                if (development) listOf("Certificates demo" to "Certificates demo") else emptyList()
                             tools.forEach { (next, label) ->
                                 DropdownMenuItem(text = { Text(label) }, onClick = { toolsMenu = false; open(next) })
                             }
@@ -620,7 +647,7 @@ internal fun NexoraApp(
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
             if (route != "Apps" && !terminalInsetsRoute && route != "Updates" && route != "Backup" && route != "Files" && !cpuDetail && !memoryDetail && !networkDetail &&
-                !storageRoute && !servicesRoute && !processesRoute) Text(
+                !storageRoute && !servicesRoute && !certificatesRoute) Text(
                 if (route == "Home" || route == "Hardware") "Live resources · Management in preview" else "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
@@ -763,7 +790,36 @@ internal fun NexoraApp(
                     route == "Network" || route.startsWith("metric:") -> ResourceScreen(raid, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
                         prefs.range, network, { range -> model.display { it.copy(range = range) } },
                         { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory)
-                    processesRoute -> LiveProcessesScreen(processes, content)
+                    certificatesRoute -> {
+                        val pairing = connection.pairing
+                        val permitted by rememberUpdatedState(allowTerminal)
+                        val target = remember(pairing, auth.session.id, context) {
+                            pairing.ssh?.let { ssh ->
+                                CertificateTarget(
+                                    identity = "${pairing.address}|${pairing.fingerprint}|${ssh.username}",
+                                    account = ssh.username,
+                                    read = { id ->
+                                        withContext(Dispatchers.IO) {
+                                            SshConnectAttempt().use { attempt ->
+                                                JSONObject(certificateSsh.certificatesStatus(pairing, id, attempt) { permitted() })
+                                            }
+                                        }
+                                    },
+                                    submit = { request, password ->
+                                        withContext(Dispatchers.IO) {
+                                            SshConnectAttempt().use { attempt ->
+                                                JSONObject(certificateSsh.certificatesSubmit(pairing, request.id, request.action,
+                                                    request.endpointId, attempt, { permitted() }) {
+                                                    if (permitted()) runBlocking { password() } else null
+                                                })
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        CertificateManagerScreen(content, target)
+                    }
                     route == "Hardware" -> DemoHardwareScreen(model.demo, content, cpu.current, memory.current, raid)
                     route == "Logs" -> DemoJournalScreen(model.demo, content)
                     route == "Files" -> {
@@ -811,6 +867,7 @@ internal fun NexoraApp(
                         } == true, sshAccount = connection.pairing.ssh?.username,
                         onPassword = updatesModel::providePassword)
                     route == "Reference snapshot" -> ReferenceSnapshotScreen(state.snapshot, model::reload, content)
+                    route == "Certificates demo" && development -> CertificateManagerScreen(content, demo = true)
                 }
             }
         }

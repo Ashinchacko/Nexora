@@ -34,7 +34,7 @@ import io.nexora.mock.raid.ui.identifier
 import io.nexora.mock.updates.SystemUpdatesState
 import io.nexora.mock.updates.homeNotice
 
-internal enum class HomeAction { Services, Processes, Apps, Logs, Terminal, Files, Power, Storage, Backup, Updates, FailedServices, Host }
+internal enum class HomeAction { Services, Certificates, Apps, Logs, Terminal, Files, Power, Storage, Backup, Updates, FailedServices, Host }
 
 @Composable
 internal fun HomeScreen(state: DemoState, connection: PairedConnection, network: NetworkUiState, storageId: String,
@@ -99,7 +99,7 @@ internal fun HomeScreen(state: DemoState, connection: PairedConnection, network:
             if (storageAlerts.isEmpty() && failed == 0 && backupAlert == null && updateNotice == null && state.powerState != "Off") MetricLabel("No active alerts")
             SectionTitle("Server tools")
             ActionGrid(
-                listOf(HomeAction.Processes to DashGlyph.Processes, HomeAction.Logs to DashGlyph.Logs,
+                listOf(HomeAction.Certificates to DashGlyph.Certificates, HomeAction.Logs to DashGlyph.Logs,
                     HomeAction.Storage to DashGlyph.Storage, HomeAction.Power to DashGlyph.Power),
                 columns, onAction,
             )

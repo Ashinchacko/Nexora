@@ -16,7 +16,7 @@ internal data class NexoraLink(
 internal object NexoraLinks {
     private const val ACTION = "io.nexora.mock.OPEN_DESTINATION"
     private val destinations = setOf("home", "cpu", "ram", "network", "storage", "raid", "services",
-        "service", "podman", "apps", "app-updates", "devices", "updates", "backup", "notifications", "logs")
+        "service", "podman", "apps", "app-updates", "devices", "updates", "backup", "certificates", "notifications", "logs")
     private val resourcePattern = Regex("[A-Za-z0-9_.:@-]{1,160}")
 
     fun intent(context: Context, destination: String, resourceId: String? = null): Intent =
@@ -35,6 +35,7 @@ internal object NexoraLinks {
             NotificationDestination.UPDATES -> "updates"
             NotificationDestination.APP_UPDATES -> "app-updates"
             NotificationDestination.BACKUP -> "backup"
+            NotificationDestination.CERTIFICATES -> "certificates"
             NotificationDestination.NOTIFICATION_HISTORY -> "notifications"
             NotificationDestination.SYSTEM_LOGS -> "logs"
         },

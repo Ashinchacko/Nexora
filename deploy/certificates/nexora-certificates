@@ -1,0 +1,540 @@
+#!/usr/bin/python3 -I
+"""Fixed privileged certificate operations for Nexora's private Caddy proxy."""
+
+import contextlib
+import concurrent.futures
+import fcntl
+import grp
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+sys.path.insert(0, "/usr/local/libexec/nexora-certificates")
+from certificate_discovery import DiscoveryError, discover, inspect_certificate, published_ports, verify_netbird
+
+CONFIG = Path("/etc/nexora-certificates")
+STATE = Path("/var/lib/nexora-certificates")
+PUBLIC = Path("/run/nexora-certificates/status.json")
+PROXY = "nexora-certificate-proxy.service"
+ADMIN = "unix//run/nexora-certificate-proxy/admin.sock"
+IDENT = re.compile(r"[a-f0-9]{32}")
+PORTS = range(18443, 18543)
+ACTIONS = {"enable", "renew", "remove", "rotate"}
+ENV = {"PATH": "/usr/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+
+
+class Rejected(Exception):
+    pass
+
+
+def require(valid, message):
+    if not valid:
+        raise Rejected(message)
+
+
+def command(*args, timeout=30):
+    return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=ENV, timeout=timeout, check=True).stdout
+
+
+def timestamp():
+    return time.time_ns() // 1_000_000
+
+
+def safe_root(path, mode):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == mode,
+            "Certificate management directories are unsafe.")
+
+
+def atomic(path, content, group=None):
+    descriptor, filename = tempfile.mkstemp(dir=path.parent, prefix=".next-")
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            if group is not None:
+                os.fchown(stream.fileno(), 0, grp.getgrnam(group).gr_gid)
+                os.fchmod(stream.fileno(), 0o640)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(filename, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(filename).unlink(missing_ok=True)
+
+
+def save(path, value, group=None):
+    atomic(path, json.dumps(value, separators=(",", ":")).encode(), group)
+
+
+def read(path, default=None):
+    try:
+        with path.open("rb") as stream:
+            content = stream.read(1_048_577)
+    except FileNotFoundError:
+        if default is not None:
+            return default
+        raise
+    require(len(content) <= 1_048_576, "Certificate state exceeded its size limit.")
+    return json.loads(content)
+
+
+def policy():
+    safe_root(CONFIG, 0o750)
+    safe_root(STATE, 0o700)
+    path = CONFIG / "policy.json"
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+            "Certificate enrollment policy could not be trusted.")
+    config = read(path)
+    verify_netbird(config)
+    return config
+
+
+@contextlib.contextmanager
+def locked():
+    with (STATE / "operations.lock").open("a+b") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def ca_path():
+    selected = read(STATE / "active-ca.json", {"generation": "ca"})["generation"]
+    require(selected == "ca" or selected.startswith("ca-") and IDENT.fullmatch(selected[3:]),
+            "The current application CA could not be verified.")
+    return STATE / selected / "ca.pem"
+
+
+def ensure_ca(destination):
+    if not os.path.lexists(destination):
+        with tempfile.TemporaryDirectory(dir=STATE) as scratch:
+            folder = Path(scratch) / "ca"
+            folder.mkdir(mode=0o700)
+            command("/usr/bin/openssl", "req", "-x509", "-newkey", "ec",
+                    "-pkeyopt", "ec_paramgen_curve:P-256", "-noenc", "-sha256", "-days", "3650",
+                    "-subj", "/CN=Nexora Local Application CA",
+                    "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                    "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                    "-out", str(folder / "ca.pem"), "-keyout", str(folder / "ca.key"))
+            folder.rename(destination)
+    safe_root(destination, 0o700)
+    certificate, key = destination / "ca.pem", destination / "ca.key"
+    require(key.is_file() and not key.is_symlink() and key.stat().st_uid == 0 and
+            stat.S_IMODE(key.stat().st_mode) == 0o600, "Application CA private key permissions are unsafe.")
+    require(certificate.is_file() and not certificate.is_symlink(), "Application CA certificate is unavailable.")
+    pem = certificate.read_text(encoding="ascii")
+    require(pem.startswith("-----BEGIN CERTIFICATE-----\n") and "PRIVATE KEY" not in pem,
+            "Application CA certificate is unavailable.")
+
+
+def initialize(config):
+    ensure_ca(ca_path().parent)
+    if not (CONFIG / "proxy.json").exists():
+        save(CONFIG / "proxy.json", proxy_config(config, {}), "nexora-cert-proxy")
+
+
+def proxy_config(config, routes):
+    address = str(ipaddress.IPv4Address(config["address"]))
+    servers = {}
+    certificates = []
+    for route in routes.values():
+        port = route["port"]
+        require(type(port) is int and port in PORTS, "An HTTPS listener is outside the reserved range.")
+        upstream = str(ipaddress.ip_address(route["upstream_host"]))
+        upstream_port = route["host_port"]
+        require(upstream in {"127.0.0.1", "::1", address} and type(upstream_port) is int and
+                1 <= upstream_port <= 65535 and upstream_port not in PORTS and upstream_port != 8443,
+                "An upstream is outside the approved application bindings.")
+        leaf = route["leaf"]
+        require(re.fullmatch(r"[a-f0-9]{32}-[a-f0-9]{32}", leaf), "Invalid certificate reference.")
+        certificate = CONFIG / "leaves" / leaf
+        certificates.append({"certificate": str(certificate) + ".pem", "key": str(certificate) + ".key",
+                             "tags": [leaf]})
+        scheme = route.get("upstream_scheme", "http")
+        require(scheme in {"http", "https"}, "Unsupported application upstream protocol.")
+        dial = f"[{upstream}]:{upstream_port}" if ":" in upstream else f"{upstream}:{upstream_port}"
+        handler = {"handler": "reverse_proxy", "upstreams": [{"dial": dial}]}
+        if scheme == "https":
+            handler["transport"] = {"protocol": "http", "tls": {"server_name": upstream}}
+            handler["headers"] = {"request": {"set": {"Host": [dial]}}}
+        servers[f"app-{port}"] = {
+            "listen": [f"{address}:{port}"], "automatic_https": {"disable": True},
+            "tls_connection_policies": [{"default_sni": address, "certificate_selection": {"any_tag": [leaf]}}],
+            "routes": [{"match": [{"host": [address]}],
+                        "handle": [handler],
+                        "terminal": True},
+                       {"handle": [{"handler": "static_response", "status_code": 421}]}],
+        }
+    return {"admin": {"listen": ADMIN}, "apps": {
+        "http": {"servers": servers}, "tls": {"certificates": {"load_files": certificates}},
+    }}
+
+
+def make_leaf(config, endpoint, job_id):
+    leaf = f"{endpoint}-{job_id}"
+    destination = CONFIG / "leaves" / leaf
+    with tempfile.TemporaryDirectory(dir=STATE) as scratch:
+        folder = Path(scratch)
+        cert, key, csr, extensions = (folder / name for name in ("leaf.pem", "leaf.key", "leaf.csr", "ext.cnf"))
+        address = str(ipaddress.IPv4Address(config["address"]))
+        extensions.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                              f"extendedKeyUsage=serverAuth\nsubjectAltName=IP:{address}\n", encoding="ascii")
+        command("/usr/bin/openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-noenc", "-subj", "/CN=Nexora Application", "-keyout", str(key), "-out", str(csr))
+        command("/usr/bin/openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca_path()),
+                "-CAkey", str(ca_path().with_name("ca.key")), "-days", "90", "-sha256",
+                "-extfile", str(extensions), "-out", str(cert))
+        command("/usr/bin/openssl", "verify", "-CAfile", str(ca_path()), "-verify_ip", address, str(cert))
+        atomic(destination.with_suffix(".key"), key.read_bytes(), "nexora-cert-proxy")
+        atomic(destination.with_suffix(".pem"), cert.read_bytes(), "nexora-cert-proxy")
+    return leaf
+
+
+def cleanup_leaf(leaf):
+    if re.fullmatch(r"[a-f0-9]{32}-[a-f0-9]{32}", leaf):
+        for extension in (".pem", ".key"):
+            (CONFIG / "leaves" / (leaf + extension)).unlink(missing_ok=True)
+
+
+def allocate_port(config, routes):
+    reserved = {item["port"] for item in routes.values()} | set(published_ports(config))
+    # Both tables include wildcard and address-specific active TCP listeners.
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for line in Path(path).read_text(encoding="ascii").splitlines()[1:]:
+            fields = line.split()
+            if len(fields) > 3 and fields[3] == "0A":
+                reserved.add(int(fields[1].split(":")[-1], 16))
+    for port in PORTS:
+        if port not in reserved:
+            return port
+    raise Rejected("All private application HTTPS ports are already reserved.")
+
+
+def live_leaf(config, route, verify_http=False):
+    address = config["address"]
+    context = ssl.create_default_context(cafile=str(ca_path()))
+    with socket.create_connection((address, route["port"]), timeout=3) as stream:
+        with context.wrap_socket(stream, server_hostname=address) as secure:
+            cert = secure.getpeercert(binary_form=True)
+            if verify_http:
+                secure.sendall(f"HEAD / HTTP/1.1\r\nHost: {address}:{route['port']}\r\nConnection: close\r\n\r\n".encode())
+                response = http.client.HTTPResponse(secure)
+                response.begin()
+                require(200 <= response.status < 500 and response.status != 421,
+                        "The private route did not reach a healthy HTTP application.")
+    local = CONFIG / "leaves" / (route["leaf"] + ".pem")
+    pem = local.read_text(encoding="ascii")
+    require(ssl.PEM_cert_to_DER_cert(pem) == cert, "The endpoint did not serve the expected certificate.")
+    return inspect_certificate(cert) | {"pem": pem}
+
+
+def deploy(config, active, verify, proposed=None, safe_rollback=True, verify_http=True):
+    path = CONFIG / "proxy.json"
+    old = read(path)
+    candidate = proxy_config(config, active)
+    with tempfile.TemporaryDirectory(dir=STATE) as scratch:
+        staged = Path(scratch) / "proxy.json"
+        save(staged, candidate)
+        command("/usr/bin/caddy", "validate", "--config", str(staged))
+    save(path, candidate, "nexora-cert-proxy")
+    try:
+        command("/usr/bin/systemctl", "reload", PROXY)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as checks:
+            list(checks.map(lambda route: live_leaf(config, route, verify_http=verify_http), verify))
+        if proposed is not None:
+            save(STATE / "routes.json", proposed)
+    except (OSError, Rejected, subprocess.SubprocessError, http.client.HTTPException):
+        if not safe_rollback:
+            command("/usr/bin/systemctl", "stop", "--no-block", PROXY)
+            raise Rejected("The proxy was stopped because an application binding changed.") from None
+        save(path, old, "nexora-cert-proxy")
+        try:
+            command("/usr/bin/systemctl", "reload", PROXY)
+        except (OSError, subprocess.SubprocessError):
+            raise Rejected("The proxy could not restore its previous configuration.") from None
+        raise
+
+
+def active_routes(routes, applications):
+    endpoints = {item["id"]: (app, item) for app in applications for item in app["endpoints"]}
+    result = {}
+    for identifier, route in routes.items():
+        pair = endpoints.get(identifier)
+        if pair:
+            app, item = pair
+            if (app["id"] == route["app_id"] and item.get("http_verified") is True
+                    and item["scheme"] == route.get("upstream_scheme", "http")
+                    and all(item[key] == route[key] for key in ("binding", "host_port", "container_port", "upstream_host"))):
+                result[identifier] = route
+    return result
+
+
+def change(config, job, applications):
+    action, endpoint = job["action"], job["endpoint_id"]
+    previous = read(STATE / "routes.json", {})
+    current = previous.get(endpoint)
+    updated = dict(previous)
+    confirmed = active_routes(previous, applications)
+    if read(CONFIG / "proxy.json") != proxy_config(config, confirmed):
+        deploy(config, confirmed, [], safe_rollback=False)
+    if action == "rotate":
+        require(not previous, "Remove managed HTTPS routes before rotating the application CA.")
+        stage(job, "Rotating the application certificate authority")
+        generation = "ca-" + job["id"]
+        ensure_ca(STATE / generation)
+        save(STATE / "active-ca.json", {"generation": generation})
+        return
+    if action == "remove":
+        if current:
+            stage(job, "Removing private HTTPS route")
+            del updated[endpoint]
+            remaining = active_routes(updated, applications)
+            deploy(config, remaining, remaining.values(), proposed=updated, verify_http=False)
+            cleanup_leaf(current["leaf"])
+        return
+    pair = next(((app, item) for app in applications for item in app["endpoints"] if item["id"] == endpoint), None)
+    require(pair is not None, "The running application's web endpoint could not be verified.")
+    app, item = pair
+    require(item["scheme"] in {"http", "https"} and item.get("http_verified") is True,
+            "The upstream did not pass the verified web probe.")
+    if action == "enable" and current and endpoint in confirmed:
+        live_leaf(config, current, verify_http=True)
+        return
+    require(action != "renew" or current is not None, "Only a Nexora-managed certificate may be renewed.")
+    port = current["port"] if current else allocate_port(config, previous)
+    stage(job, "Issuing application certificate")
+    leaf = make_leaf(config, endpoint, job["id"])
+    route = {"port": port, "leaf": leaf, "upstream_host": item["upstream_host"], "host_port": item["host_port"],
+             "upstream_scheme": item["scheme"],
+             "app_id": app["id"], "name": app["name"], "binding": item["binding"],
+             "container_port": item["container_port"], "project": app.get("compose_project"),
+             "issued_at_ms": timestamp()}
+    updated[endpoint] = route
+    stage(job, "Verifying reverse proxy and certificate")
+    deploy(config, active_routes(updated, applications), [route], proposed=updated)
+    if current and current["leaf"] != leaf:
+        cleanup_leaf(current["leaf"])
+
+
+def job_path(identifier):
+    require(IDENT.fullmatch(identifier), "Invalid operation ID.")
+    return STATE / f"job-{identifier}.json"
+
+
+def jobs():
+    paths = sorted(STATE.glob("job-*.json"), key=lambda path: path.stat().st_mtime_ns, reverse=True)
+    return [read(path) for path in paths[:64]]
+
+
+def stage(job, message):
+    job.update(stage=message, updated_at_ms=timestamp())
+    save(job_path(job["id"]), job)
+    snapshot = read(PUBLIC, {"applications": [], "jobs": []})
+    snapshot["jobs"] = jobs()
+    save(PUBLIC, snapshot, "nexora-certificates")
+
+
+def managed_metadata(config, route, active):
+    result = {"managed": True, "status": "invalid"}
+    try:
+        certificate = live_leaf(config, route, verify_http=active)
+        result["certificate"] = certificate
+        if active:
+            result["url"] = f"https://{config['address']}:{route['port']}/"
+            result["status"] = "expiring" if timestamp() - route["issued_at_ms"] >= 60 * 86_400_000 else "managed"
+        else:
+            result["status"] = "offline"
+    except ssl.SSLCertVerificationError as error:
+        result["status"] = {10: "expired", 62: "hostname_mismatch", 64: "hostname_mismatch",
+                            18: "untrusted", 19: "untrusted", 20: "untrusted"}.get(error.verify_code, "invalid")
+        if result["status"] == "expired":
+            try:
+                local = CONFIG / "leaves" / (route["leaf"] + ".pem")
+                issued = ssl.PEM_cert_to_DER_cert(local.read_text(encoding="ascii"))
+                result["certificate"] = inspect_certificate(issued)
+            except (OSError, ValueError):
+                pass
+    except (OSError, Rejected, ValueError, http.client.HTTPException):
+        if not active:
+            result["status"] = "offline"
+    return result
+
+
+def publish(config, applications=None):
+    routes = read(STATE / "routes.json", {})
+    discovery_error = None
+    if applications is None:
+        try:
+            applications = discover(config)
+        except DiscoveryError:
+            applications = []
+            discovery_error = "Rootless Podman application discovery is unavailable."
+    endpoints = {item["id"]: item for app in applications for item in app["endpoints"]}
+    active = active_routes(routes, applications)
+    by_app = {app["id"]: app for app in applications}
+    entries = list(routes.items())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as checks:
+        metadata = list(checks.map(lambda entry: managed_metadata(config, entry[1], entry[0] in active), entries))
+    for (identifier, route), details in zip(entries, metadata, strict=True):
+        item = endpoints.get(identifier)
+        if item is None:
+            app = by_app.get(route["app_id"])
+            if app is None:
+                app = {"id": route["app_id"], "name": route["name"], "endpoints": [],
+                       "project": route.get("project")}
+                by_app[app["id"]] = app
+                applications.append(app)
+            item = {"id": identifier, "host_port": route["host_port"], "container_port": route["container_port"],
+                    "binding": route["binding"], "scheme": "http"}
+            app["endpoints"].append(item)
+        item.pop("certificate", None)
+        item.pop("url", None)
+        item.update(details)
+    pem = ca_path().read_text(encoding="ascii")
+    ca = inspect_certificate(ssl.PEM_cert_to_DER_cert(pem)) | {"pem": pem}
+    for app in applications:
+        app.setdefault("project", app.get("compose_project"))
+        for item in app["endpoints"]:
+            item.pop("upstream_host", None)
+    save(PUBLIC, {"applications": applications, "ca": ca, "jobs": jobs(),
+                  "checked_at_ms": timestamp(), "error": discovery_error}, "nexora-certificates")
+
+
+def queue(config, identifier, action, endpoint):
+    require(action in ACTIONS and (not endpoint if action == "rotate" else bool(IDENT.fullmatch(endpoint))),
+            "Invalid certificate operation.")
+    path = job_path(identifier)
+    with locked():
+        original = read(path, {})
+        if original:
+            require(original["action"] == action and original["endpoint_id"] == endpoint,
+                    "This ID belongs to a different certificate operation.")
+            return original
+        for existing in jobs():
+            if existing["endpoint_id"] == endpoint and existing["state"] in {"queued", "running"}:
+                return existing
+        job = {"id": identifier, "state": "queued", "action": action, "endpoint_id": endpoint,
+               "updated_at_ms": timestamp()}
+        save(path, job)
+        try:
+            command("/usr/bin/systemctl", "start", "--no-block", f"nexora-certificate-job@{identifier}.service")
+        except (OSError, subprocess.SubprocessError):
+            job.update(state="failed", error="The persistent certificate worker could not be started.")
+            save(path, job)
+        snapshot = read(PUBLIC, {"applications": [], "jobs": []})
+        snapshot["jobs"] = jobs()
+        save(PUBLIC, snapshot, "nexora-certificates")
+        return job
+
+
+def work(config, identifier):
+    path = job_path(identifier)
+    with locked():
+        job = read(path)
+        if job["state"] not in {"queued", "running"}:
+            return
+        job.update(state="running")
+        stage(job, "Verifying application and private address")
+        try:
+            try:
+                applications = discover(config)
+            except DiscoveryError:
+                if job["action"] != "remove":
+                    raise
+                applications = []
+            change(config, job, applications)
+            job.update(state="completed")
+        except (Rejected, DiscoveryError, OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException) as error:
+            reason = str(error) if isinstance(error, Rejected) else "The certificate or proxy operation could not be verified."
+            job.update(state="failed", error=reason)
+        job["updated_at_ms"] = timestamp()
+        save(path, job)
+        publish(config)
+
+
+def refresh(config, renew=False):
+    with locked():
+        recent = jobs()
+        pending = [job for job in recent if job["state"] in {"queued", "running"}]
+        routes = read(STATE / "routes.json", {})
+        try:
+            applications = discover(config)
+        except DiscoveryError:
+            applications = None
+        active = active_routes(routes, applications or [])
+        if read(CONFIG / "proxy.json") != proxy_config(config, active):
+            deploy(config, active, [], safe_rollback=False)
+        publish(config, applications)
+    for job in pending:
+        command("/usr/bin/systemctl", "start", "--no-block", f"nexora-certificate-job@{job['id']}.service")
+    if renew:
+        now = timestamp()
+        for endpoint, route in active.items():
+            recent_failure = any(job["endpoint_id"] == endpoint and job["action"] == "renew"
+                                 and job["state"] == "failed" and now - job["updated_at_ms"] < 43_200_000
+                                 for job in recent)
+            if not recent_failure and now - route["issued_at_ms"] >= 60 * 86_400_000:
+                queue(config, uuid.uuid4().hex, "renew", endpoint)
+
+
+def main(args):
+    os.umask(0o077)
+    try:
+        if len(args) in (1, 2) and args[0] == "status":
+            snapshot = read(PUBLIC, {"applications": [], "jobs": [], "error": "The certificate inventory has not been refreshed."})
+            if len(args) == 2:
+                require(IDENT.fullmatch(args[1]), "Invalid operation ID.")
+                snapshot["jobs"] = [item for item in snapshot["jobs"] if item["id"] == args[1]]
+            print(json.dumps(snapshot))
+            return 0
+        require(os.geteuid() == 0, "Certificate operations require administrator authorization.")
+        try:
+            config = policy()
+        except DiscoveryError:
+            subprocess.run(["/usr/bin/systemctl", "stop", "--no-block", PROXY], env=ENV, check=False)
+            raise Rejected("The enrolled NetBird address is unavailable.") from None
+        if args == ["initialize"]:
+            with locked():
+                initialize(config)
+        elif args == ["boot-config"]:
+            with locked():
+                try:
+                    applications = discover(config)
+                except DiscoveryError:
+                    applications = []
+                routes = active_routes(read(STATE / "routes.json", {}), applications)
+                save(CONFIG / "proxy.json", proxy_config(config, routes), "nexora-cert-proxy")
+        elif len(args) in (3, 4) and args[0] == "submit":
+            require(os.environ.get("SUDO_USER") == config["owner"] and
+                    os.environ.get("SUDO_UID") == str(config["uid"]), "The SSH user is not enrolled for certificates.")
+            print(json.dumps(queue(config, args[1], args[2], args[3] if len(args) == 4 else "")))
+        elif len(args) == 2 and args[0] == "work":
+            work(config, args[1])
+        elif args in (["refresh"], ["renew-due"]):
+            refresh(config, renew=args == ["renew-due"])
+        else:
+            raise Rejected("Invalid certificate operation.")
+        return 0
+    except (Rejected, DiscoveryError, OSError, ValueError, subprocess.SubprocessError) as error:
+        reason = str(error) if isinstance(error, Rejected) else "Certificate management is unavailable. Check the server service."
+        print(reason, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

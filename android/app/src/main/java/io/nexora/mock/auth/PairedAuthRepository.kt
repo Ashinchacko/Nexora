@@ -295,7 +295,6 @@ internal class PairedAuthRepository(
         return protectedRequest(sessionId, "power/$action", JSONObject().put("request_id", id))
     }
 
-    suspend fun processInventory(sessionId: String): JSONObject = protectedRequest(sessionId, "processes")
 
     suspend fun systemBackup(sessionId: String): JSONObject = protectedRequest(sessionId, "backup")
 

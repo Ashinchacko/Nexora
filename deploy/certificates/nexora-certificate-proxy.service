@@ -1,0 +1,35 @@
+[Unit]
+Description=Nexora private application HTTPS proxy
+Requires=nexora-certificate-firewall.service
+After=nexora-certificate-firewall.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=nexora-cert-proxy
+Group=nexora-cert-proxy
+RuntimeDirectory=nexora-certificate-proxy
+RuntimeDirectoryMode=0700
+StateDirectory=nexora-certificate-proxy
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/nexora-certificate-proxy
+ExecStartPre=+/usr/local/libexec/nexora-certificates/nexora-certificates boot-config
+ExecStart=/usr/bin/caddy run --config /etc/nexora-certificates/proxy.json
+ExecReload=/usr/bin/caddy reload --config /etc/nexora-certificates/proxy.json --address unix//run/nexora-certificate-proxy/admin.sock
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh application certificate discovery and renewal
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=45s
+
+[Install]
+WantedBy=timers.target

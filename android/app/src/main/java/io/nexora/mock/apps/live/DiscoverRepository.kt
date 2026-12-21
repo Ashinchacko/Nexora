@@ -173,6 +173,22 @@ internal fun safeDiscoverUrl(value: String): Boolean = value.length <= 2_048 && 
         url.fragment == null && url.rawQuery == null && (url.port == -1 || url.port in 1..65535)
 }.getOrDefault(false)
 
+internal fun managedDiscoverUrl(
+    report: JSONObject, pairedAddress: String, upstreamPort: Int, now: Long = System.currentTimeMillis(),
+): String? {
+    if (now - report.optLong("checked_at_ms") !in 0..150_000) return null
+    return report.optJSONArray("applications").objects(128).asSequence()
+        .filter { it.optString("project") == "nexora-immich" }
+        .flatMap { it.optJSONArray("endpoints").objects(32).asSequence() }
+        .filter { it.optBoolean("managed") && it.optInt("host_port") == upstreamPort &&
+            it.optString("status") in setOf("managed", "expiring") }
+        .map { it.optString("url") }
+        .firstOrNull { value ->
+            safeDiscoverUrl(value) && URI(value).let { it.host == pairedAddress &&
+                it.port in 18443..18542 && it.path in setOf("", "/") }
+        }
+}
+
 private fun absoluteDiscoverPath(path: String): Boolean = path.length in 1..1024 && path.startsWith("/") &&
     (path == "/" || path.substring(1).split('/').all { part ->
         part.isNotEmpty() && part != "." && part != ".." && part.none { it.isISOControl() }

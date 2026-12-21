@@ -18,7 +18,7 @@ internal enum class DashGlyph(val outline: String) {
     Services("M4 6 H6 M9 6 H21 M4 12 H6 M9 12 H21 M4 18 H6 M9 18 H21"),
     Apps("M12 2 L21 7 V17 L12 22 L3 17 V7 Z M3 7 L12 12 L21 7 M12 12 V22"),
     Files("M3 6 H9 L11 8 H21 V19 H3 Z"),
-    Processes("M2 13 H6 L9 5 L13 19 L16 10 L18 13 H22"),
+    Certificates("M5 3 H19 V16 H5 Z M8 7 H16 M8 10 H13 M10 16 L9 22 L12 20 L15 22 L14 16"),
     Logs("M5 3 H19 V21 H5 Z M8 8 H16 M8 12 H16 M8 16 H13"),
     Power("M12 2 V12 M7 5 A8 8 0 1 0 17 5"),
     Storage("M6 5 H18 L22 15 V19 H2 V15 Z M2 15 H22 M16 17 H19"),

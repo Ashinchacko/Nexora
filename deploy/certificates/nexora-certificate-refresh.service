@@ -1,0 +1,9 @@
+[Unit]
+Description=Discover Nexora applications and renew private HTTPS certificates
+After=network-online.target nexora-certificate-proxy.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/nexora-certificates/nexora-certificates renew-due
+TimeoutStartSec=240
+UMask=0077

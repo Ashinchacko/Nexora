@@ -153,7 +153,6 @@ internal class PairedApi(context: Context) : PairedTransport {
                 val buffer = ByteArray(1024)
                 val maxBytes = when {
                     podmanRequest -> 4 * 1024 * 1024
-                    path == "processes" -> 4 * 1024 * 1024
                     updatesRequest -> 2 * 1024 * 1024
                     path == "backup" -> 512 * 1024
                     path.startsWith("metrics/") || path.startsWith("storage/") || filesRequest || path == "services" -> 512 * 1024

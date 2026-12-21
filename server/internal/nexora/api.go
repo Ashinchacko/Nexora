@@ -62,7 +62,6 @@ func (a *api) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/login", a.login)
 	a.powerRoutes(mux)
 	a.serviceRoutes(mux)
-	a.processRoutes(mux)
 	a.updateRoutes(mux)
 	a.backupRoutes(mux)
 	if a.apps != nil {

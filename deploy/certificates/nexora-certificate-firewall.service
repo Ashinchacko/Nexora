@@ -1,0 +1,14 @@
+[Unit]
+Description=Restrict Nexora application HTTPS to the approved NetBird interface
+After=nftables.service firewalld.service
+Before=nexora-certificate-proxy.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/nft -f /etc/nexora-certificates/firewall.nft
+RemainAfterExit=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

@@ -1034,6 +1034,20 @@ configure_system_updates() {
     fi
 }
 
+configure_certificates() {
+    local source_dir owner=
+    local -a owner_arg=()
+    heading 'Optional application Certificate Manager'
+    confirm 'Enable private HTTPS management for the rootless Podman account?' || return 0
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    if [[ -n $pairing_ssh ]]; then
+        owner=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
+        owner_arg=("$owner")
+    fi
+    ensure_arch_packages caddy caddy openssl openssl nft nftables jq jq podman podman python3 python || return 1
+    as_root bash "$source_dir/deploy/certificates/install.sh" "${owner_arg[@]}" <&3
+}
+
 configure_discover() {
     local source_dir owner ip
     heading 'Optional Discover app deployment'
@@ -1122,6 +1136,9 @@ main() {
     fi
     if ! configure_discover; then
         error 'Optional Discover deployment setup did not complete. Existing server services remain available.'
+    fi
+    if ! configure_certificates; then
+        error 'Optional application Certificate Manager setup did not complete.'
     fi
     return "$result"
 }

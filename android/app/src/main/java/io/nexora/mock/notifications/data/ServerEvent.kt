@@ -18,7 +18,7 @@ enum class NotificationSeverity(val label: String) {
 enum class NotificationDestination(val actionLabel: String) {
     HOME("View server"), STORAGE("View storage"), RAID("View RAID"), SERVICES("View services"),
     SERVICE("View service"), PODMAN("View containers"), APPS("View apps"), DEVICES("View devices"),
-    UPDATES("View updates"), APP_UPDATES("View updates"), BACKUP("View backups"),
+    UPDATES("View updates"), APP_UPDATES("View updates"), BACKUP("View backups"), CERTIFICATES("View certificates"),
     NOTIFICATION_HISTORY("View history"), SYSTEM_LOGS("View logs"),
 }
 
@@ -100,6 +100,11 @@ enum class ServerEventType(
     SYSTEM_RESTART_RECOMMENDED(NotificationCategory.MAINTENANCE, NotificationSeverity.INFO, NotificationDestination.UPDATES, "Restart recommended"),
     APP_UPDATES_AVAILABLE(NotificationCategory.MAINTENANCE, NotificationSeverity.INFO, NotificationDestination.APP_UPDATES, "Application updates available"),
     APP_INSTALL_COMPLETED(NotificationCategory.APP, NotificationSeverity.INFO, NotificationDestination.APPS, "Application installation completed"),
+    CERTIFICATE_EXPIRING(NotificationCategory.MAINTENANCE, NotificationSeverity.WARNING, NotificationDestination.CERTIFICATES, "Application certificate expires soon"),
+    CERTIFICATE_EXPIRED(NotificationCategory.MAINTENANCE, NotificationSeverity.HIGH, NotificationDestination.CERTIFICATES, "Application certificate expired"),
+    CERTIFICATE_RENEWAL_FAILED(NotificationCategory.MAINTENANCE, NotificationSeverity.WARNING, NotificationDestination.CERTIFICATES, "Certificate renewal failed"),
+    CERTIFICATE_RENEWED(NotificationCategory.MAINTENANCE, NotificationSeverity.INFO, NotificationDestination.CERTIFICATES, "Application certificate renewed"),
+    CERTIFICATE_CONFIGURATION_FAILED(NotificationCategory.MAINTENANCE, NotificationSeverity.WARNING, NotificationDestination.CERTIFICATES, "Private HTTPS configuration failed"),
     STORAGE_HEALTH_TEST_COMPLETED(NotificationCategory.MAINTENANCE, NotificationSeverity.INFO, NotificationDestination.STORAGE, "Storage health test completed"),
 }
 
