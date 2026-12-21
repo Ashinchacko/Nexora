@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto | Merge Immich installation fix to master (2026-12-21 07:58:30 UTC) | NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md, NexoraApp.kt (Discover only), Android apps/live/ and corresponding tests (Immich only), deploy/apps/ and tests/apps/ descendants (Immich only), docs/immich.md | codex/immich-master-integration | In progress | 2026-12-21 07:58:30 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-21 Codex/rinto merged codex/immich-install-fix into master at b9300d6f72f1634bf708f55f46b21dfaa7f1594b. Preserved live Files and System Backup-only behavior. Android debug and JVM tests, Go tests, Bash syntax and 44 Immich fixtures passed. Live Immich deployment, device and private HTTPS remain unverified. Reservation released.
 - 2026-12-21 Codex/rinto published the System Updates repair on codex/system-updates-repair at c6975d8ede3f80e39311afcec12fc0c1ef8b499a. Android build and JVM tests, Go checks, installer fixtures and simulated deployment operations passed. Arch test-server verification remains pending a trusted SSH host key and administrator approval for an actual upgrade. Implementation reservation released.
 - 2026-12-21 Codex/rinto published one-drive Immich installation on codex/immich-install-fix at 158514457d59ecf66f6724943489023d16125411. Android assembly and 197 JVM tests, 46 Linux fixtures and Go checks passed. Automatic approval review blocked live Arch inspection. Actual deployment and private HTTPS, phone and reboot verification are pending. Reservation released.
 - 2026-12-20 20:45 UTC Codex/ship-files-master verified a5c065cbc1c90103d0a2b474d9977d4d2934cea8 on master after c2cfc08. Integrated Files only from f5cabe3 including native browsing, per-operation sudo, persistent jobs, transfers and optional ACL hooks. Preserved RAID 0, wipe and standalone provisioning imports. Debug assembly, 236 JVM tests, 79 Files fixtures, 35 storage tests, 51 provisioning checks and installer fixtures passed. No Go changes, deployment, device tests or live ACL changes. Live sudo and reconnect behavior remain unverified in this integration. Reservation released.
