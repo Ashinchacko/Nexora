@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | Merge Immich installation fix to master (2026-12-21 07:58:30 UTC) | NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md, NexoraApp.kt (Discover only), Android apps/live/ and corresponding tests (Immich only), deploy/apps/ and tests/apps/ descendants (Immich only), docs/immich.md | codex/immich-master-integration | In progress | 2026-12-21 07:58:30 UTC |
 
 ## Handle conflicts
 
