@@ -36,15 +36,21 @@ type archPackageUpdate struct {
 }
 
 type archVulnerability struct {
-	Name     string   `json:"name"`
-	Severity string   `json:"severity,omitempty"`
-	CVEs     []string `json:"cves,omitempty"`
+	Name             string   `json:"package"`
+	InstalledVersion string   `json:"installed_version,omitempty"`
+	FixedVersion     string   `json:"fixed_version,omitempty"`
+	Severity         string   `json:"severity,omitempty"`
+	CVEs             []string `json:"cves,omitempty"`
+	AdvisoryURL      string   `json:"advisory_url,omitempty"`
 }
 
 type archUpdateSecurity struct {
-	Status   string              `json:"status"`
-	FixCount *int                `json:"fix_count"`
-	Unfixed  []archVulnerability `json:"unfixed"`
+	Status    string              `json:"status"`
+	CheckedAt *time.Time          `json:"checked_at,omitempty"`
+	FixCount  *int                `json:"fix_count"`
+	Fixed     []archVulnerability `json:"fixed"`
+	Unfixed   []archVulnerability `json:"unfixed"`
+	Unknown   []archVulnerability `json:"unknown"`
 }
 
 type archUpdateSnapshot struct {
@@ -63,6 +69,7 @@ type archUpdateMonitor struct {
 	mu        sync.Mutex
 	load      sync.Once
 	run       archCommand
+	tracker   func(context.Context) ([]byte, error)
 	news      func(context.Context, time.Time) archUpdateNews
 	now       func() time.Time
 	stateDir  string
@@ -72,9 +79,10 @@ type archUpdateMonitor struct {
 }
 
 var systemUpdateMonitor = archUpdateMonitor{
-	run:  runArchCommand,
-	news: fetchArchUpdateNews,
-	now:  time.Now,
+	run:     runArchCommand,
+	tracker: fetchArchSecurityTracker,
+	news:    fetchArchUpdateNews,
+	now:     time.Now,
 }
 
 // startUpdateChecks starts the process-owned read-only check loop.
@@ -210,16 +218,14 @@ func (m *archUpdateMonitor) check(ctx context.Context) {
 	result := m.current
 	m.mu.Unlock()
 	result.Status, result.Error = status, reason
-	news := m.news(ctx, m.now())
-	if news.Status == "unavailable" {
-		news.Items = result.Announcements.Items
-	}
-	result.Announcements = news
+	result.Announcements = retainArchNews(m.news(ctx, m.now()), result.Announcements, m.now().UTC())
 	if reason == "" {
 		count, checkedAt := len(packages), m.now().UTC()
 		result.Packages, result.Available, result.CheckedAt = packages, &count, &checkedAt
-		result.Security = m.security(ctx, packages)
+	} else {
+		packages = nil
 	}
+	result.Security = retainArchSecurity(m.security(ctx, packages), result.Security, m.now().UTC())
 	m.persist(result)
 	m.mu.Lock()
 	m.current, m.running = result, false

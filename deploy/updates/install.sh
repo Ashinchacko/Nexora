@@ -27,7 +27,7 @@ IFS=: read -r name _ uid _ _ home _ <<< "$record"
     $account != nexora && $home == /* && -d $home ]] || fail 'Choose a local, non-service Linux account with a home.'
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-for asset in nexora-update-checker.socket nexora-update-checker.service nexora-system-update nexora-system-update.conf 49-nexora-update-inhibitor.rules; do
+for asset in nexora-update-checker.socket nexora-update-checker.service nexora-upgrade@.service background_upgrade.py nexora-system-update nexora-system-update.conf 49-nexora-update-inhibitor.rules; do
     [[ -f "$here/$asset" ]] || fail "Missing installer asset $asset."
 done
 confirm "Enroll $account for interactive System Updates and keep its systemd user manager active after logout?" ||
@@ -83,6 +83,8 @@ for directory in /usr/local/libexec /etc/tmpfiles.d /etc/polkit-1/rules.d; do
     [[ -d $directory ]] || install -d -m 0755 "$directory"
 done
 install -o root -g root -m 0755 "$here/nexora-system-update" /usr/local/libexec/nexora-system-update
+install -d -o root -g root -m 0755 /usr/local/libexec/nexora-update
+install -o root -g root -m 0644 "$here/background_upgrade.py" /usr/local/libexec/nexora-update/background_upgrade.py
 install -o root -g root -m 0644 "$here/nexora-system-update.conf" /etc/tmpfiles.d/nexora-system-update.conf
 install -o root -g root -m 0644 "$here/49-nexora-update-inhibitor.rules" /etc/polkit-1/rules.d/49-nexora-update-inhibitor.rules
 systemd-tmpfiles --create /etc/tmpfiles.d/nexora-system-update.conf
@@ -97,7 +99,7 @@ printf 'If the user manager was already running, verify it sees the updated Linu
 
 # On fresh installs the backend stage creates the nexora user and installs
 # the executable later. Both units are pulled in when nexora.service starts.
-for unit in nexora-update-checker.socket nexora-update-checker.service; do
+for unit in nexora-update-checker.socket nexora-update-checker.service nexora-upgrade@.service; do
     install -o root -g root -m 0644 "$here/$unit" "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload

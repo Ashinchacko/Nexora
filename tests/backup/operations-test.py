@@ -91,6 +91,35 @@ class Operations(unittest.TestCase):
             self.assertEqual(module.update_with_restore_point(), 1)
             pacman.assert_not_called()
 
+    def test_background_upgrade_requires_a_matching_verified_pre_snapshot(self):
+        operation = "a" * 32
+        created = subprocess.CompletedProcess([], 0, stdout="41\n")
+        mismatched = subprocess.CompletedProcess([], 0, stdout=
+            'number,type,pre-number,userdata,read-only\n41,pre,,"nexora=update,operation=other",yes\n')
+        with (mock.patch.object(module, "root_config", return_value="root"),
+              mock.patch.object(module, "run", side_effect=[created, mismatched]),
+              mock.patch.object(module.subprocess, "call") as pacman,
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(module.update_with_required_restore_point(operation), 90)
+            pacman.assert_not_called()
+
+    def test_background_upgrade_verifies_post_snapshot_has_the_same_pre_number(self):
+        operation = "a" * 32
+        header = "number,type,pre-number,userdata,read-only\n"
+        pre = f'41,pre,,"nexora=update,operation={operation}",yes\n'
+        for pre_number, expected in (("41", 0), ("40", 91)):
+            post = f'42,post,{pre_number},"nexora=update,operation={operation}",yes\n'
+            replies = [subprocess.CompletedProcess([], 0, stdout=result)
+                       for result in ("41\n", header + pre, "42\n", header + pre + post)]
+            with (self.subTest(pre_number=pre_number),
+                  mock.patch.object(module, "root_config", return_value="root"),
+                  mock.patch.object(module, "run", side_effect=replies),
+                  mock.patch.object(module.subprocess, "call", return_value=0) as pacman,
+                  mock.patch.object(module.subprocess, "run"),
+                  contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(module.update_with_required_restore_point(operation), expected)
+                pacman.assert_called_once_with(["/usr/bin/pacman", "-Syu"])
+
 
 if __name__ == "__main__":
     unittest.main()
