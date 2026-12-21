@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | Local application Certificate Manager (2026-12-21 08:24:46 UTC) | deploy/certificates/ and tests/certificates/ descendants, Android certificates/ and associated tests, System navigation and legacy Processes files, NexoraApp.kt, AuthenticatedApp.kt, MainActivity.kt, auth and SSH (certificate/process only), Discover and Podman (certificate integration only), server internal nexora process route and main API wiring, install.sh, docs/certificates.md and backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/local-certificate-manager | In progress | 2026-12-21 08:24:46 UTC |
 
 ## Handle conflicts
 
