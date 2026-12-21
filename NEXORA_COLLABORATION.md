@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto | Dashboard, logical storage and temperature (2026-12-21 15:54:41 UTC) | Android home/ monitoring/ raid/ui/ descendants and related tests, NexoraApp.kt (dashboard/monitoring only), sign-in view (UI only), server/internal/cpu/ and server/cmd/nexora-smart/ descendants and related telemetry routes, deploy/hardware/ (SMART stage), install.sh (SMART-only hunks), ServerMetrics.kt and CpuMetrics.kt (temperature only), NEXORA_CONTEXT.md and NEXORA_COLLABORATION.md (task only) | codex/dashboard-storage-temperature | In progress | 2026-12-21 15:54:41 UTC |
 | Codex/pcheck | Podman Updates and Immich | server/internal/podman and nexora/podman*, Android Apps Updates and live models/tests, deploy/podman and tests/podman, docs/podman.md, deploy/apps Immich update helper and worker.py, tests/apps/test_immich_update.py, server/cmd/nexora/main.go Podman checker only; install.sh, NEXORA_CONTEXT.md and NEXORA_COLLABORATION.md Updates only cleared by owner | codex/podman-check-repair | Active. Supplemental work on codex/podman-digest-recovery covers deploy/podman/install.sh, registry_release.go, registry_test.go and NEXORA_CONTEXT.md while the unpublished worktree is recovered. | 2026-12-21 08:34 UTC |
 
 ## Handle conflicts
@@ -53,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-21 Codex/rinto published the dashboard, storage and thermal monitoring work on codex/dashboard-storage-temperature at c909d04c1f347f5d0a87ccac6d9099b10876697c. Android debug build, 238 JVM tests, Go checks, static builds and installer checks passed. Home-server verified the highest core temperature and history using an unprivileged probe. Live SMART, paired Android checks and deployed backend verification remain pending. Reservation released.
 
 - 2026-12-21: Codex/ship fast-forwarded GitHub master from 9bdf2a0 to 6b3529c for the local Certificate Manager and strict TLS issuance fix. Verified the remote head and installer syntax. The staged Home-server worker still requires interactive installation and a live route check.
 
