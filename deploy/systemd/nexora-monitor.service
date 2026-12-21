@@ -1,0 +1,37 @@
+[Unit]
+Description=Nexora resource history collector
+After=local-fs.target
+
+[Service]
+Type=exec
+User=nexora
+Group=nexora
+ExecStart=/usr/local/bin/nexora-server --mode=monitor
+StateDirectory=nexora-data
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+# The collector reads link inventory through rtnetlink without a listening socket.
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+SocketBindDeny=any
+
+[Install]
+WantedBy=multi-user.target

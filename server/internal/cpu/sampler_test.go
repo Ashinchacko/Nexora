@@ -376,3 +376,26 @@ func assertMeasurement(t *testing.T, measured *float64, want float64) {
 		t.Fatalf("measurement = %v, want %v", *measured, want)
 	}
 }
+
+func TestGenericTemperatureKeepsPackageAndCoreReadingsDistinct(t *testing.T) {
+	reading := Reading{Temperatures: map[string]float64{"Core 0": 45, "Core 3": 52, "Tctl": 80}}
+	s := NewSampler(samplerReader(func() (Reading, error) { return reading, nil }))
+	s.sample()
+	current := s.Current()
+	if current.TemperatureSource != "core" || current.PackageTemperatureCelsius != nil {
+		t.Fatalf("core-only temperature was mislabeled: %+v", current)
+	}
+	assertMeasurement(t, current.TemperatureCelsius, 52)
+	history, _ := s.History("1m")
+	if len(history.Samples) != 1 || history.Samples[0].PackageTemperatureCelsius != nil {
+		t.Fatalf("core-only historical temperature was mislabeled: %+v", history)
+	}
+	assertMeasurement(t, history.Samples[0].TemperatureCelsius, 52)
+
+	reading.Temperatures["Package id 0"] = 49
+	selected, source := cpuTemperatureReading(reading.Temperatures)
+	if source != "package" {
+		t.Fatalf("failed to prefer package temperature, got %s", source)
+	}
+	assertMeasurement(t, selected, 49)
+}

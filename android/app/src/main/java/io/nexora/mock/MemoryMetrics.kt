@@ -1,5 +1,7 @@
 package io.nexora.mock
 
+import io.nexora.mock.monitoring.HistoryRequest
+import io.nexora.mock.monitoring.HistoryWindow
 import io.nexora.mock.monitoring.MonitorRange
 import java.time.Instant
 import org.json.JSONObject
@@ -12,7 +14,11 @@ internal data class MemoryReading(
     val usagePercent: Double?,
 )
 
-internal data class MemorySample(val at: Instant, val usedBytes: Long?, val swapUsedBytes: Long?)
+internal data class MemorySample(
+    val at: Instant, val usedBytes: Long?, val swapUsedBytes: Long?, val usagePercent: Double? = null,
+    val swapUsagePercent: Double? = null, val extrema: MetricExtrema = MetricExtrema(),
+    val hasPercentages: Boolean = false,
+)
 
 internal data class MemoryUiState(
     val current: MemoryReading? = null,
@@ -20,6 +26,8 @@ internal data class MemoryUiState(
     val historyEnd: Instant? = null,
     val loading: Boolean = true,
     val error: String? = null,
+    val historyWindow: HistoryWindow? = null,
+    val historyRequest: HistoryRequest? = null,
 )
 
 private fun JSONObject.bytes(key: String): Long? {
@@ -54,5 +62,7 @@ internal fun decodeMemory(data: JSONObject): MemoryReading {
 
 internal fun decodeMemoryHistory(data: JSONObject, range: MonitorRange) =
     recordedHistory(data, range) { at, item ->
-        MemorySample(at, item.bytes("used_bytes"), item.bytes("swap_used_bytes"))
+        fun percent(key: String) = item.measurement(key)?.also { require(it in 0.0..100.0) }
+        MemorySample(at, item.bytes("used_bytes"), item.bytes("swap_used_bytes"), percent("usage_percent"),
+            percent("swap_usage_percent"), item.extrema(), item.has("usage_percent") || item.has("swap_usage_percent"))
     }

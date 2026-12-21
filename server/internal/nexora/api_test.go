@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -148,6 +149,36 @@ func TestAdministratorSessionLifecycle(t *testing.T) {
 		request("GET", "/api/v1/metrics/cpu/history"+query, "", first, 400)
 		request("GET", "/api/v1/metrics/memory/history"+query, "", first, 400)
 	}
+	// Exercise the production history path with its separate durable database.
+	a.durableHistory = true
+	request("GET", "/api/v1/metrics/cpu/history?range=5m", "", first, 503)
+	a.history, err = cpu.OpenHistoryStore(filepath.Join(t.TempDir(), "monitoring.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.history.Close() })
+	end := time.Now().Add(-time.Hour).UnixMilli()
+	start := end - (5 * time.Minute).Milliseconds()
+	explicit := fmt.Sprintf("?range=5m&from=%d&to=%d", start, end)
+	for _, endpoint := range []string{"/api/v1/metrics/cpu/history", "/api/v1/metrics/memory/history"} {
+		request("GET", endpoint+explicit, "", "", 401)
+		response := request("GET", endpoint+explicit, "", first, 200)
+		var window struct {
+			Start    int64             `json:"window_start_ms"`
+			End      int64             `json:"window_end_ms"`
+			Interval int64             `json:"interval_ms"`
+			Samples  []json.RawMessage `json:"samples"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &window); err != nil ||
+			window.Start != start || window.End != end || window.Interval <= 0 || len(window.Samples) != 0 {
+			t.Fatalf("incorrect empty history window: %s", response.Body)
+		}
+		for _, query := range []string{"?range=5m&from=24", "?range=5m&to=24", explicit + "&since=123",
+			explicit + "&to=42", "?range=5m&since=-42", "?range=5m&from=10&to=1000", "?range=invalid"} {
+			request("GET", endpoint+query, "", first, 400)
+		}
+	}
+
 	request("GET", "/api/v1/auth/me", "", first, 200)
 	request("GET", "/api/v1/server", "", first, 200)
 	request("POST", "/api/v1/auth/logout", "", first, 200)

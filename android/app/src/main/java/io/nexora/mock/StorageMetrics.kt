@@ -1,5 +1,7 @@
 package io.nexora.mock
 
+import io.nexora.mock.monitoring.HistoryRequest
+import io.nexora.mock.monitoring.HistoryWindow
 import io.nexora.mock.monitoring.MonitorRange
 import java.time.Instant
 import org.json.JSONObject
@@ -8,6 +10,8 @@ internal data class StorageUiState(
     val devices: List<StorageDevice> = emptyList(), val events: List<StorageEvent> = emptyList(),
     val historyId: String? = null, val history: List<StorageSample> = emptyList(),
     val loading: Boolean = true, val error: String? = null, val at: Instant? = null,
+    val historyWindow: HistoryWindow? = null,
+    val historyRequest: HistoryRequest? = null,
 )
 
 internal data class StorageDevice(
@@ -55,7 +59,10 @@ internal data class StorageHealth(
     val wearPercent: Double? = null, val warning: String = "", val reason: String = "",
 )
 internal data class StorageEvent(val at: Instant, val deviceId: String, val message: String)
-internal data class StorageSample(val at: Instant, val read: Double?, val write: Double?)
+internal data class StorageSample(
+    val at: Instant, val read: Double?, val write: Double?, val utilizationPercent: Double? = null,
+    val temperatureC: Double? = null, val extrema: MetricExtrema = MetricExtrema(),
+)
 
 private fun JSONObject.text(key: String) = opt(key) as? String ?: ""
 private fun JSONObject.quantity(key: String): Long? = when (val n = opt(key)) {
@@ -117,5 +124,9 @@ internal fun StorageUiState.hasPerformance(id: String) = storageId.matches(id) &
 
 internal fun decodeStorageHistory(data: JSONObject, range: MonitorRange, id: String): List<StorageSample> {
     require(data.getString("id") == id)
-    return recordedHistory(data, range) { at, row -> StorageSample(at, row.speed("read"), row.speed("write")) }.second
+    return recordedHistory(data, range) { at, row ->
+        StorageSample(at, row.speed("read"), row.speed("write"),
+            row.measurement("utilization_percent")?.also { require(it in 0.0..100.0) },
+            row.measurement("temperature_celsius"), row.extrema())
+    }.second
 }

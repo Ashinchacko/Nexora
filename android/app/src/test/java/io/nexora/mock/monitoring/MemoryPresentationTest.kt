@@ -43,35 +43,35 @@ class MemoryPresentationTest {
             history = listOf(MemorySample(end, gib, 0)), loading = false)
         assertEquals(percent(0.0), state.usageLabel(MonitorResource.Swap))
         val chart = state.monitorHistory(MonitorResource.Swap, MonitorRange.Minute, Color.White)
-        assertEquals(0.0, chart.maximum)
+        assertEquals(100.0, chart.maximum)
         assertEquals(0.0, chart.lines.single().points.single().value)
         assertEquals("Unavailable", state.copy(current = noSwap.copy(swapUsedBytes = null)).usageLabel(MonitorResource.Swap))
         assertTrue(MemoryUiState().breakdown().all { it.second == "Loading…" })
         assertTrue(MemoryUiState(loading = false).swapAllocation().all { it.second == "Unavailable" })
     }
 
-    @Test fun chartsUseBinaryUnitsActualCapacityAndIndependentGaps() {
+    @Test fun chartsUseSamplePercentagesAndIndependentGaps() {
         val state = MemoryUiState(current = reading, historyEnd = end, history = listOf(
             MemorySample(end.minusSeconds(61), 2 * gib, 3 * gib),
             MemorySample(end.minusSeconds(60), gib, null),
             MemorySample(end.minusSeconds(3), null, 0),
-            MemorySample(end, 4 * gib, 128 * mib),
+            MemorySample(end, 4 * gib, 128 * mib, usagePercent = 60.0, swapUsagePercent = 31.0, hasPercentages = true),
         ), loading = false)
         fun chart(resource: MonitorResource, input: MemoryUiState = state) =
             input.monitorHistory(resource, MonitorRange.Minute, Color.White)
         val ram = chart(MonitorResource.Ram)
-        assertEquals("GiB", ram.unit)
-        assertEquals(8.0, ram.maximum)
+        assertEquals("%", ram.unit)
+        assertEquals(100.0, ram.maximum)
         assertEquals(end.minusSeconds(60)..end, ram.window)
-        assertEquals(listOf(1.0, null, 4.0), ram.lines.single().points.map { it.value })
+        assertEquals(listOf(12.5, null, 60.0), ram.lines.single().points.map { it.value })
         val swap = chart(MonitorResource.Swap)
-        assertEquals("MiB", swap.unit)
-        assertEquals(512.0, swap.maximum)
-        assertEquals(listOf(null, 0.0, 128.0), swap.lines.single().points.map { it.value })
+        assertEquals("%", swap.unit)
+        assertEquals(100.0, swap.maximum)
+        assertEquals(listOf(null, 0.0, 31.0), swap.lines.single().points.map { it.value })
         val large = chart(MonitorResource.Ram, state.copy(current = reading.copy(totalBytes = 2 * tib)))
-        assertEquals("TiB", large.unit)
-        assertEquals(2.0, large.maximum)
-        assertEquals(4.0 / 1024, large.lines.single().points.last().value)
+        assertEquals("%", large.unit)
+        assertEquals(100.0, large.maximum)
+        assertEquals(60.0, large.lines.single().points.last().value)
     }
 
     @Test fun labelsFollowPhoneZoneChangesAndDaylightSavingTransitions() {

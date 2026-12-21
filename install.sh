@@ -856,7 +856,7 @@ deploy_backend() {
         error 'Go compilation failed. Existing service files have been preserved.'
         return 1
     fi
-    cp "$source_dir/deploy/systemd/"nexora{,-firewall}.service "$bundle/" || return 1
+    cp "$source_dir/deploy/systemd/"nexora{,-firewall,-monitor}.service "$bundle/" || return 1
 
     if confirm 'Allow paired administrators to request graceful restart and shutdown?'; then
         ensure_arch_packages pkcheck polkit busctl systemd || return 1

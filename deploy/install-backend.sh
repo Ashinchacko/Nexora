@@ -32,6 +32,9 @@ changed=no
 enabled_by_us=no
 netbird_enabled_by_us=no
 previously_active=no
+monitor_changed=no
+monitor_enabled_by_us=no
+monitor_previously_active=no
 existing_firewall=no
 firewall_applied=no
 
@@ -42,6 +45,8 @@ finish() {
     if ((result != 0)) && [[ $changed == yes ]]; then
         printf 'Deployment failed. Restoring the previous service and files.\n' >&2
         systemctl stop nexora.service nexora-firewall.service
+        if [[ $monitor_changed == yes ]]; then systemctl stop nexora-monitor.service; fi
+        if [[ $monitor_enabled_by_us == yes ]]; then systemctl disable nexora-monitor.service; fi
         if [[ $enabled_by_us == yes ]]; then systemctl disable nexora.service; fi
         if [[ $netbird_enabled_by_us == yes ]]; then systemctl disable "$netbird_unit"; fi
         for ((index = ${#targets[@]} - 1; index >= 0; index--)); do
@@ -59,6 +64,9 @@ finish() {
         fi
         systemctl daemon-reload
         if [[ $previously_active == yes ]]; then systemctl start nexora.service; fi
+        if [[ $monitor_changed == yes && $monitor_previously_active == yes ]]; then
+            systemctl start nexora-monitor.service
+        fi
     fi
     rm -rf -- "$stage"
     exit "$result"
@@ -151,6 +159,8 @@ nft -c -f "$stage/firewall.nft" || fail 'Could not validate the Nexora firewall 
 
 cp "$bundle/nexora.service" "$stage/nexora.service"
 cp "$bundle/nexora-firewall.service" "$stage/nexora-firewall.service"
+sed "s|^ExecStart=/usr/local/bin/nexora-server |ExecStart=$stage/candidate |" \
+    "$bundle/nexora-monitor.service" > "$stage/nexora-monitor.service"
 printf '[Unit]\nWants=%s\nAfter=%s\n\n[Service]\nRestrictNetworkInterfaces=lo %s\n' \
     "$netbird_unit" "$netbird_unit" "$interface" > "$stage/netbird.conf"
 stage_exec=$(sed "s|^ExecStart=/usr/local/bin/nexora-server |ExecStart=$stage/candidate |" "$stage/nexora.service")
@@ -158,7 +168,7 @@ printf '%s\n' "$stage_exec" > "$stage/nexora.service"
 # Preflight systemd syntax with the actual executable and the NetBird unit.
 mkdir "$stage/nexora.service.d"
 cp "$stage/netbird.conf" "$stage/nexora.service.d/"
-systemd-analyze verify "$stage/nexora.service" "$stage/nexora-firewall.service" "$netbird_unit"
+systemd-analyze verify "$stage/nexora.service" "$stage/nexora-firewall.service" "$stage/nexora-monitor.service" "$netbird_unit"
 
 publish() {
     local source=$1 target=$2 mode=$3 relative replacement backup
@@ -194,6 +204,19 @@ verify_https() {
         sleep 1
     done
     fail 'HTTPS service health or certificate verification failed.'
+}
+
+verify_monitoring() {
+    local since_ms=$1 attempt observed
+    for ((attempt=0; attempt<12; attempt++)); do
+        if systemctl is-active --quiet nexora-monitor.service &&
+            observed=$(runuser -u nexora -- "$bin" --mode=monitor-status 2>/dev/null) &&
+            [[ $observed =~ ^[0-9]{13}$ ]] && ((observed >= since_ms)); then
+            return 0
+        fi
+        sleep 1
+    done
+    fail 'The monitoring collector did not record a fresh CPU sample.'
 }
 
 systemctl is-active --quiet nexora.service && previously_active=yes
@@ -245,4 +268,18 @@ case "$netbird_startup" in
     enabled|static|indirect|linked) ;;
     *) fail "Could not verify NetBird boot startup ($netbird_startup)." ;;
 esac
-printf 'Nexora service: active and enabled\nHTTPS certificate: verified\nAdministrator: %s\n' "$admin_state"
+# A running collector can continue sampling throughout HTTPS candidate validation.
+# Its database and journal files stay in StateDirectory across upgrades and rollbacks.
+systemctl is-active --quiet nexora-monitor.service && monitor_previously_active=yes
+publish "$bundle/nexora-monitor.service" "$units/nexora-monitor.service" 0644
+monitor_changed=yes
+systemctl daemon-reload
+monitor_restart_at=$(date +%s%3N)
+systemctl restart nexora-monitor.service
+verify_monitoring "$monitor_restart_at"
+if ! systemctl is-enabled --quiet nexora-monitor.service; then
+    monitor_enabled_by_us=yes
+    systemctl enable nexora-monitor.service
+fi
+systemctl is-enabled --quiet nexora-monitor.service
+printf 'Nexora service: active and enabled\nMonitoring collector: active and enabled\nHTTPS certificate: verified\nAdministrator: %s\n' "$admin_state"

@@ -1,6 +1,7 @@
 package nexora
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -24,18 +25,20 @@ import (
 const Version = "0.1.0"
 
 type api struct {
-	cpu      *cpu.Sampler
-	files    http.Handler
-	apps     http.Handler
-	store    *Store
-	ca       []byte
-	name     string
-	now      func() time.Time
-	mu       sync.Mutex
-	window   time.Time
-	attempts int
-	peers    map[string]int
-	hashing  chan struct{}
+	cpu            *cpu.Sampler
+	history        *cpu.HistoryStore
+	durableHistory bool
+	files          http.Handler
+	apps           http.Handler
+	store          *Store
+	ca             []byte
+	name           string
+	now            func() time.Time
+	mu             sync.Mutex
+	window         time.Time
+	attempts       int
+	peers          map[string]int
+	hashing        chan struct{}
 }
 
 func Handler(store *Store, ca []byte, name string, sampler *cpu.Sampler, fileService ...http.Handler) http.Handler {
@@ -43,7 +46,15 @@ func Handler(store *Store, ca []byte, name string, sampler *cpu.Sampler, fileSer
 }
 
 func HandlerWithApps(store *Store, ca []byte, name string, sampler *cpu.Sampler, apps http.Handler, fileService ...http.Handler) http.Handler {
-	a := &api{cpu: sampler, apps: apps, store: store, ca: ca, name: name, now: time.Now, hashing: make(chan struct{}, 2)}
+	return newHandler(store, ca, name, sampler, nil, false, apps, fileService...)
+}
+
+func HandlerWithMonitoring(store *Store, ca []byte, name string, sampler *cpu.Sampler, history *cpu.HistoryStore, apps http.Handler, fileService ...http.Handler) http.Handler {
+	return newHandler(store, ca, name, sampler, history, true, apps, fileService...)
+}
+
+func newHandler(store *Store, ca []byte, name string, sampler *cpu.Sampler, history *cpu.HistoryStore, durable bool, apps http.Handler, fileService ...http.Handler) http.Handler {
+	a := &api{cpu: sampler, history: history, durableHistory: durable, apps: apps, store: store, ca: ca, name: name, now: time.Now, hashing: make(chan struct{}, 2)}
 	if len(fileService) != 0 {
 		a.files = fileService[0]
 	}
@@ -108,13 +119,19 @@ func (a *api) routes() http.Handler {
 		reply(w, http.StatusOK, snapshot)
 	}))
 	mux.HandleFunc("GET /api/v1/metrics/network/history", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
-		q, err := url.ParseQuery(r.URL.RawQuery)
+		q, window, err := parseHistoryQuery(r, "interface")
 		index, parseErr := strconv.Atoi(q.Get("interface"))
-		if err != nil || len(q) != 2 || len(q["interface"]) != 1 || len(q["range"]) != 1 || parseErr != nil || index <= 0 || strconv.Itoa(index) != q.Get("interface") {
+		if err != nil || parseErr != nil || index <= 0 || strconv.Itoa(index) != q.Get("interface") {
 			apiError(w, http.StatusBadRequest, "invalid_query")
 			return
 		}
-		history, ok := a.cpu.NetworkHistory(index, q.Get("range"))
+		if a.durableHistory {
+			serveRecordedHistory(w, a, func() (cpu.NetworkHistory, error) {
+				return a.history.NetworkHistory(r.Context(), index, window.period, window.from, window.to)
+			})
+			return
+		}
+		history, ok := a.cpu.NetworkHistory(index, window.period)
 		if !ok {
 			apiError(w, http.StatusBadRequest, "invalid_interface_or_range")
 			return
@@ -134,9 +151,9 @@ func (a *api) routes() http.Handler {
 		reply(w, http.StatusOK, snapshot)
 	}))
 	mux.HandleFunc("GET /api/v1/storage/devices/history", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
-		q, err := url.ParseQuery(r.URL.RawQuery)
+		q, window, err := parseHistoryQuery(r, "id")
 		id := q.Get("id")
-		if err != nil || len(q) != 2 || len(q["range"]) != 1 || len(q["id"]) != 1 || len(id) != 32 || id != strings.ToLower(id) {
+		if err != nil || len(id) != 32 || id != strings.ToLower(id) {
 			apiError(w, http.StatusBadRequest, "invalid_query")
 			return
 		}
@@ -144,15 +161,21 @@ func (a *api) routes() http.Handler {
 			apiError(w, http.StatusBadRequest, "invalid_query")
 			return
 		}
-		history, ok := a.cpu.StorageHistory(id, q.Get("range"))
+		if a.durableHistory {
+			serveRecordedHistory(w, a, func() (cpu.StorageHistory, error) {
+				return a.history.StorageHistory(r.Context(), id, window.period, window.from, window.to)
+			})
+			return
+		}
+		history, ok := a.cpu.StorageHistory(id, window.period)
 		if !ok {
 			apiError(w, http.StatusBadRequest, "invalid_device_or_range")
 			return
 		}
 		reply(w, http.StatusOK, history)
 	}))
-	mux.HandleFunc("GET /api/v1/metrics/cpu/history", historyHandler(a, a.cpu.History))
-	mux.HandleFunc("GET /api/v1/metrics/memory/history", historyHandler(a, a.cpu.MemoryHistory))
+	mux.HandleFunc("GET /api/v1/metrics/cpu/history", historyHandler(a, a.cpu.History, (*cpu.HistoryStore).CPUHistory))
+	mux.HandleFunc("GET /api/v1/metrics/memory/history", historyHandler(a, a.cpu.MemoryHistory, (*cpu.HistoryStore).MemoryHistory))
 	mux.HandleFunc("GET /api/v1/auth/me", a.authenticated(func(w http.ResponseWriter, _ *http.Request, account administrator, _ []byte) {
 		reply(w, http.StatusOK, account)
 	}))
@@ -309,20 +332,81 @@ func (a *api) authenticated(next func(http.ResponseWriter, *http.Request, admini
 	}
 }
 
-func historyHandler[T any](a *api, read func(string) (T, bool)) http.HandlerFunc {
+type historyWindow struct {
+	period string
+	from   int64
+	to     int64
+}
+
+func parseHistoryQuery(r *http.Request, resourceKey string) (url.Values, historyWindow, error) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	invalid := errors.New("invalid monitoring window")
+	if err != nil || len(q["range"]) != 1 || (resourceKey != "" && len(q[resourceKey]) != 1) {
+		return q, historyWindow{}, invalid
+	}
+	window := historyWindow{period: q.Get("range")}
+	for name, values := range q {
+		if name == "" || len(values) != 1 {
+			return q, historyWindow{}, invalid
+		}
+		switch name {
+		case "range", resourceKey:
+		case "from", "to", "since":
+			ms, err := strconv.ParseInt(values[0], 10, 64)
+			if err != nil || ms <= 0 || strconv.FormatInt(ms, 10) != values[0] {
+				return q, historyWindow{}, invalid
+			}
+			if name == "to" {
+				window.to = ms
+			} else {
+				window.from = ms
+			}
+		default:
+			return q, historyWindow{}, invalid
+		}
+	}
+	if (q.Has("from") != q.Has("to")) || (q.Has("since") && q.Has("from")) {
+		return q, historyWindow{}, invalid
+	}
+	return q, window, nil
+}
+
+func historyHandler[T any](a *api, legacy func(string) (T, bool), read func(*cpu.HistoryStore, context.Context, string, int64, int64) (T, error)) http.HandlerFunc {
 	return a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
-		query := r.URL.Query()
-		if len(query) != 1 || len(query["range"]) != 1 {
+		_, window, err := parseHistoryQuery(r, "")
+		if err != nil {
 			apiError(w, http.StatusBadRequest, "invalid_range")
 			return
 		}
-		history, ok := read(query.Get("range"))
+		if a.durableHistory {
+			serveRecordedHistory(w, a, func() (T, error) {
+				return read(a.history, r.Context(), window.period, window.from, window.to)
+			})
+			return
+		}
+		history, ok := legacy(window.period)
 		if !ok {
 			apiError(w, http.StatusBadRequest, "invalid_range")
 			return
 		}
 		reply(w, http.StatusOK, history)
 	})
+}
+
+func serveRecordedHistory[T any](w http.ResponseWriter, a *api, read func() (T, error)) {
+	if a.history == nil {
+		apiError(w, http.StatusServiceUnavailable, "history_unavailable")
+		return
+	}
+	history, err := read()
+	switch {
+	case errors.Is(err, cpu.ErrInvalidHistoryWindow):
+		apiError(w, http.StatusBadRequest, "invalid_range")
+	case err != nil:
+		apiError(w, http.StatusServiceUnavailable, "history_unavailable")
+	default:
+		reply(w, http.StatusOK, history)
+	}
 }
 
 func systemUptime(data string) *int64 {

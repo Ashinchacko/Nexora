@@ -550,7 +550,7 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
     onWipe: ((ProvisionDrive) -> Unit)?,
     onRemoveStorage: (() -> Unit)?,
 ) {
-    ObservePerformance(d.id.takeUnless { advanced || d.isBtrfsPool }, onPerformance)
+    ObservePerformance(d.id.takeUnless { advanced }, onPerformance)
     if (advanced) {
         AdvancedStoragePage(d, storage, { onAdvanced(false) }, inspect, null)
         return
@@ -559,7 +559,7 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
         item { Text(d.presentationName(storage.devices), style = MaterialTheme.typography.titleLarge) }
         item { Overview(d, d.health?.temperatureC) }
         item { StorageCard { SectionTitle("Capacity"); Capacity(d) } }
-        item { IoHistory(storage, d.takeUnless { it.isBtrfsPool }) }
+        item { IoHistory(storage, d) }
         item { DriveInformation(d, storage.devices) }
         if (onRemoveStorage != null) item {
             MotionTextButton(onClick = onRemoveStorage) { Text("Remove standalone storage") }

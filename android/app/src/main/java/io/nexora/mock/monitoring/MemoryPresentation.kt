@@ -3,7 +3,6 @@ package io.nexora.mock.monitoring
 import androidx.compose.ui.graphics.Color
 import io.nexora.mock.MemoryUiState
 import io.nexora.mock.design.TelemetryLine
-import io.nexora.mock.design.TelemetryPoint
 import io.nexora.mock.design.formatBytes
 
 internal val MemoryUiState.missingLabel: String
@@ -42,21 +41,23 @@ internal fun MemoryUiState.swapAllocation() = listOf(
 internal fun MemoryUiState.monitorHistory(resource: MonitorResource, range: MonitorRange, color: Color): MonitorHistory {
     require(resource.usesMemory)
     val ram = resource == MonitorResource.Ram
-    val window = historyEnd?.let { it.minusSeconds(range.seconds)..it }
+    val window = historyWindow?.bounds ?: historyEnd?.let { it.minusSeconds(range.seconds)..it }
     val samples = history.filter { window != null && it.at in window }
     val capacity = capacity(resource)
-    // A capacity change must not clip an older, larger observation.
-    val peak = samples.maxOfOrNull { (if (ram) it.usedBytes else it.swapUsedBytes) ?: 0L } ?: 0L
-    val upper = maxOf(capacity ?: 0L, peak)
-    val (unit, divisor) = when {
-        upper >= (1L shl 40) -> "TiB" to (1L shl 40)
-        upper >= (1L shl 30) -> "GiB" to (1L shl 30)
-        else -> "MiB" to (1L shl 20)
-    }
-    val points = samples.map {
-        val bytes = if (ram) it.usedBytes else it.swapUsedBytes
-        TelemetryPoint(it.at, bytes?.div(divisor.toDouble()))
+    val points = samples.map { sample ->
+        val value = if (sample.hasPercentages) {
+            if (ram) sample.usagePercent else sample.swapUsagePercent
+        } else {
+            val used = if (ram) sample.usedBytes else sample.swapUsedBytes
+            when {
+                used == null || capacity == null -> null
+                capacity == 0L && used == 0L -> 0.0
+                used > capacity -> null
+                else -> percentOf(used, capacity)
+            }
+        }
+        sample.extrema.point(sample.at, value, if (ram) 2 else 3)
     }
     val line = TelemetryLine(if (ram) "Used RAM" else "Used swap", color, points)
-    return MonitorHistory(listOf(line), unit, upper / divisor.toDouble(), window)
+    return MonitorHistory(listOf(line), "%", 100.0, window, historyWindow)
 }

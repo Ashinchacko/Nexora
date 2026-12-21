@@ -25,15 +25,15 @@ import java.time.Instant
 @Composable
 internal fun ResourceScreen(storage: StorageUiState, resource: MonitorResource, range: MonitorRange, network: NetworkUiState,
                            onRange: (MonitorRange) -> Unit, onNic: (String) -> Unit, modifier: Modifier = Modifier,
-                           cpu: CpuUiState, memory: MemoryUiState, onTemperatureRetry: () -> Unit = {}) {
+                           cpu: CpuUiState, memory: MemoryUiState, paging: HistoryPaging, onTemperatureRetry: () -> Unit = {}) {
     val nic = network.selected
     val tint = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.tertiary
-    val history = rememberMonitorHistory(cpu, memory, network, resource, range)
+    val history = rememberMonitorHistory(cpu, memory, network, resource, range, paging.request)
     val lines = history.lines
-    val packageTemp = cpu.current?.temperatureC
+    val cpuTemperature = cpu.current?.temperatureC
     val thermalPage = resource == MonitorResource.Temperature
-    val peak = if (thermalPage) lines.first().points.mapNotNull { it.value }.maxOrNull() else null
+    val peak = if (thermalPage) lines.first().points.mapNotNull { it.maximum ?: it.value }.maxOrNull() else null
     val sensors = if (thermalPage) buildList {
         for ((label, reading) in cpu.current?.thermalSensors.orEmpty()) add(label to temperature(reading))
         for (drive in storage.devices) {
@@ -61,13 +61,7 @@ internal fun ResourceScreen(storage: StorageUiState, resource: MonitorResource, 
                 }
             }
         }
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            MonitorRange.entries.forEach { period ->
-                val interaction = remember { MutableInteractionSource() }
-                FilterChip(selected = range == period, onClick = { onRange(period) }, label = { Text(period.label) },
-                    modifier = Modifier.motionPress(interaction), interactionSource = interaction)
-            }
-        }
+        HistoryRangePicker(range, onRange)
         val (updated, error, emptyMessage) = when {
             resource.usesCpu -> Triple(cpu.current?.at, cpu.error, cpu.missingLabel)
             resource.usesMemory -> Triple(memory.current?.at, memory.error, memory.missingLabel)
@@ -77,18 +71,18 @@ internal fun ResourceScreen(storage: StorageUiState, resource: MonitorResource, 
         if (!thermalPage) error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         val values = when (resource) {
             MonitorResource.Cpu -> listOfNotNull("CPU utilization" to (cpu.current?.usagePercent?.let(::percent) ?: cpu.missingLabel),
-                packageTemp?.let { cpu.temperatureLabel() to temperature(it) })
+                cpuTemperature?.let { cpu.temperatureLabel() to temperature(it) })
             MonitorResource.Ram -> listOf("Used memory" to memory.byteLabel(memory.current?.usedBytes),
                 "Capacity" to memory.byteLabel(memory.current?.totalBytes))
             MonitorResource.Swap -> listOf("Used swap" to memory.byteLabel(memory.current?.swapUsedBytes),
                 "Capacity" to memory.byteLabel(memory.current?.swapTotalBytes))
-            MonitorResource.Temperature -> listOfNotNull(packageTemp?.let { cpu.temperatureLabel() to temperature(it) },
+            MonitorResource.Temperature -> listOfNotNull(cpuTemperature?.let { cpu.temperatureLabel() to temperature(it) },
                 peak?.let { "Window peak" to temperature(it) })
             MonitorResource.Network -> listOf("↓ Download" to network.downloadLabel, "↑ Upload" to network.uploadLabel)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             values.forEachIndexed { i, (title, value) -> MonitorPanel(Modifier.weight(1f)) {
-                val critical = isCriticalTemperature(packageTemp) &&
+                val critical = isCriticalTemperature(cpuTemperature) &&
                     ((resource == MonitorResource.Temperature && i == 0) || (resource == MonitorResource.Cpu && i == 1))
                 MetricLabel(if (critical) "Critical temperature" else title)
                 MotionValue(value, animate = !critical && value != "Unavailable", enter = true) { reading ->
@@ -100,13 +94,8 @@ internal fun ResourceScreen(storage: StorageUiState, resource: MonitorResource, 
                 }
             } }
         }
-        val max = history.maximum ?: niceCeiling(lines.maxOfOrNull { line ->
-            line.points.maxOfOrNull { it.value ?: 0.0 } ?: 0.0
-        } ?: 0.0)
-        if (!thermalPage || peak != null) {
-            InspectHistory(lines, range, history.unit, max, Triple(resource, range, network.selectionKey.takeIf { resource == MonitorResource.Network }),
-                timeWindow = history.window, emptyMessage = emptyMessage)
-        }
+        InspectHistory(history, paging, Triple(resource, paging.request, network.selectionKey.takeIf { resource == MonitorResource.Network }),
+            emptyMessage = emptyMessage, isOffline = error != null)
         when (resource) {
             MonitorResource.Cpu -> CpuDetails(cpu)
             MonitorResource.Network -> InfoList("Interface details", network.interfaceDetails())
@@ -114,7 +103,7 @@ internal fun ResourceScreen(storage: StorageUiState, resource: MonitorResource, 
             MonitorResource.Swap -> InfoList("Swap allocation", memory.swapAllocation())
             MonitorResource.Temperature -> {
                 if (sensors.isNotEmpty()) InfoList("Thermal sensors", sensors)
-                if (packageTemp == null && peak == null && sensors.isEmpty() || error != null || storage.error != null) {
+                if (cpuTemperature == null && peak == null && sensors.isEmpty() || error != null || storage.error != null) {
                     MonitorPanel {
                         MetricLabel(when {
                             cpu.loading && storage.loading -> "Checking temperature sensors…"
@@ -130,59 +119,86 @@ internal fun ResourceScreen(storage: StorageUiState, resource: MonitorResource, 
 }
 
 @Composable
-private fun InspectHistory(lines: List<TelemetryLine>, range: MonitorRange, unit: String, max: Double, windowKey: Any,
-                           timeWindow: ClosedRange<Instant>?, emptyMessage: String) {
-    val points = lines.firstOrNull()?.points.orEmpty()
-    if (points.isEmpty()) {
-        MonitorPanel { SectionTitle("History"); MetricLabel(emptyMessage) }
-        return
+internal fun HistoryRangePicker(range: MonitorRange, onRange: (MonitorRange) -> Unit) {
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+        MonitorRange.entries.forEach { period ->
+            val interaction = remember { MutableInteractionSource() }
+            FilterChip(selected = range == period, onClick = { onRange(period) }, label = { Text(period.label) },
+                modifier = Modifier.motionPress(interaction), interactionSource = interaction)
+        }
+    }
+}
+
+@Composable
+internal fun HistoryPageButtons(window: HistoryWindow?, paging: HistoryPaging) {
+    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        MotionTextButton(enabled = canPageBack(window), onClick = { window?.let(paging.previous) }) { Text("Previous") }
+        MotionTextButton(enabled = paging.request.end != null, onClick = paging.next) { Text("Next") }
+    }
+}
+
+@Composable
+private fun InspectHistory(
+    history: MonitorHistory, paging: HistoryPaging, windowKey: Any, emptyMessage: String, isOffline: Boolean,
+) {
+    val range = paging.request.range
+    val lines = history.lines
+    val points = remember(lines) {
+        lines.flatMap { line -> line.points.filter { it.value != null } }.distinctBy { it.at }.sortedBy { it.at }
     }
     var timestamp by rememberSaveable(windowKey) { mutableStateOf<Long?>(null) }
-    val inspecting = timestamp?.takeIf { it in points.first().at.toEpochMilli()..points.last().at.toEpochMilli() }
-    val index = inspecting?.let { nearestAtMillis(points, it) } ?: points.lastIndex
-    val at = points[index].at
-    fun summary(i: Int) = lines.joinToString(" · ") { line ->
-        val value = line.points[i].value
-        val reading = when {
-            value == null -> "Unavailable"
-            unit.endsWith("/s") -> formatRate(value, unit)
-            else -> "${formatNumber(value)} $unit"
-        }
-        "${line.name}: $reading"
-    }
+    val at = timestamp?.let(Instant::ofEpochMilli)?.takeIf { instant -> points.any { it.at == instant } }
+    val (min, max) = remember(history) { history.bounds() }
+    val window = history.window ?: paging.request.end?.let { it.minusSeconds(range.seconds)..it }
     MonitorPanel {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("History", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f)); MetricLabel("${range.label} · $unit")
+            Text("History", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f))
+            MetricLabel("${range.label} · ${history.unit}")
         }
         Row(Modifier.fillMaxWidth().height(150.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Column(Modifier.fillMaxHeight(), verticalArrangement = if (max == 0.0) Arrangement.Bottom else Arrangement.SpaceBetween, horizontalAlignment = Alignment.End) {
-                val ticks = if (max == 0.0) listOf(0.0) else listOf(max, max / 2, 0.0)
-                ticks.forEach { tick ->
-                    MotionValue(formatNumber(tick)) { MetricLabel(it) }
-                }
+            Column(Modifier.fillMaxHeight(), verticalArrangement = Arrangement.SpaceBetween, horizontalAlignment = Alignment.End) {
+                listOf(max, (min + max) / 2, min).forEach { tick -> MetricLabel(formatNumber(tick)) }
             }
-            TelemetryChart(lines, 0.0, max, "${range.label} history. Latest: ${summary(points.lastIndex)}. Use previous and next sample buttons to inspect.",
-                Modifier.fillMaxHeight().weight(1f), grid = true, selected = if (inspecting != null) at else null,
-                onInspect = { timestamp = it.toEpochMilli() }, windowKey = windowKey, timeWindow = timeWindow,
-                animateSamples = false)
+            TelemetryChart(lines, min, max, "${range.label} history",
+                Modifier.fillMaxHeight().weight(1f), grid = true, selected = at,
+                onInspect = { timestamp = it.toEpochMilli() }, windowKey = windowKey, timeWindow = window,
+                animateSamples = false, maximumGapMs = history.maximumGapMs)
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            MetricLabel(clockLabel.format(timeWindow?.start ?: points.first().at))
-            MetricLabel(clockLabel.format(timeWindow?.endInclusive ?: points.last().at))
+        if (window != null) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                MetricLabel(historyLabel(window.start, range))
+                MetricLabel(historyLabel(window.endInclusive, range))
+            }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            lines.forEach { line -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                Box(Modifier.size(8.dp).background(line.color, CircleShape)); MetricLabel(line.name)
-            } }
+        val notice = when {
+            isOffline -> if (points.isEmpty()) emptyMessage else null
+            history.metadata != null -> historyNotice(history, range)
+            points.isEmpty() -> "Loading history…"
+            else -> null
         }
-        HorizontalDivider()
-        Text(if (inspecting == null) "Latest · ${stampLabel.format(at)}" else "Sample · ${stampLabel.format(at)}", style = MaterialTheme.typography.labelLarge)
-        MetricLabel(summary(index))
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            MotionTextButton(onClick = { timestamp = points[index - 1].at.toEpochMilli() }, enabled = index > 0) { Text("Previous") }
-            MotionTextButton(onClick = { timestamp = points[index + 1].at.toEpochMilli() }, enabled = index < points.lastIndex) { Text("Next") }
-            if (inspecting != null) MotionTextButton(onClick = { timestamp = null }) { Text("Latest") }
+        notice?.let { MetricLabel(it) }
+        if (lines.size > 1) {
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                lines.forEach { line -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Box(Modifier.size(8.dp).background(line.color, CircleShape))
+                    MetricLabel(line.name)
+                } }
+            }
         }
+        if (at != null) {
+            MetricLabel(stampLabel.format(at))
+            MetricLabel(lines.joinToString(" · ") { line ->
+                val value = line.points.firstOrNull { it.at == at }?.value
+                val reading = when {
+                    value == null -> "Unavailable"
+                    history.unit.endsWith("/s") -> formatRate(value, history.unit)
+                    else -> "${formatNumber(value)} ${history.unit}"
+                }
+                "${line.name}: $reading"
+            })
+        }
+        HistoryPageButtons(history.metadata, paging)
     }
 }
 
