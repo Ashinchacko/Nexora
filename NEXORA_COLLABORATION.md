@@ -24,7 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/pcheck | Podman Updates and Immich | server/internal/podman and nexora/podman*, Android Apps Updates and live models/tests, deploy/podman and tests/podman, docs/podman.md, deploy/apps Immich update helper, server/cmd/nexora/main.go Podman checker only; shared installer/context pending clearance | codex/podman-check-repair | Active | 2026-12-21 08:34 UTC |
+| Codex/pcheck | Podman Updates and Immich | server/internal/podman and nexora/podman*, Android Apps Updates and live models/tests, deploy/podman and tests/podman, docs/podman.md, deploy/apps Immich update helper, server/cmd/nexora/main.go Podman checker only; install.sh, NEXORA_CONTEXT.md and NEXORA_COLLABORATION.md Updates only cleared by owner | codex/podman-check-repair | Active | 2026-12-21 08:34 UTC |
 | Codex/rinto | Local application Certificate Manager (2026-12-21 08:24:46 UTC) | deploy/certificates/ and tests/certificates/ descendants, Android certificates/ and associated tests, System navigation and legacy Processes files, NexoraApp.kt, AuthenticatedApp.kt, MainActivity.kt, notifications/data/ServerEvent.kt (certificate events), home shortcuts (Processes only), auth and SSH (certificate/process only), Discover and Podman (certificate integration only), server internal nexora process route and main API wiring, install.sh, docs/certificates.md and backend-api.md, NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/local-certificate-manager | In progress | 2026-12-21 08:24:46 UTC |
 
 ## Handle conflicts
