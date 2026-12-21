@@ -379,6 +379,8 @@ internal class StorageProvisioning(
         scope.launch { read() }
     }
 
+    suspend fun refreshNow() { read() }
+
     suspend fun observe() {
         while (true) {
             read()

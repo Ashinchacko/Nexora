@@ -17,6 +17,9 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.material3.ripple
 import androidx.compose.ui.graphics.graphicsLayer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.delay
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
@@ -93,6 +96,7 @@ import io.nexora.mock.updates.SystemUpdatesState
 import io.nexora.mock.updates.UpdateJobStatus
 import io.nexora.mock.raid.ui.RaidStorageScreen
 import io.nexora.mock.raid.ui.StorageDemoScreen
+import io.nexora.mock.raid.ui.StorageLogsScreen
 import io.nexora.mock.raid.provision.StorageProvisioning
 import io.nexora.mock.widgets.WidgetRefresh
 import kotlinx.coroutines.Dispatchers
@@ -176,7 +180,7 @@ private suspend fun readAppUpdatesSummary(repository: LiveAppsRepository, sessio
 }
 
 private fun rootFor(route: String) = when {
-    route in sections || route == "Logs" || route == FAILED || route.startsWith("unit:") ||
+    route in sections || route == "Logs" || route == "Storage logs" || route == FAILED || route.startsWith("unit:") ||
         route.startsWith("drive:") || route.startsWith("array:") -> Destination.System
     route == "Apps" -> Destination.Apps
     route == "Terminal" -> Destination.Terminal
@@ -309,7 +313,7 @@ internal fun NexoraApp(
         }
     }
     val provisionState by provisioning.state.collectAsStateWithLifecycle()
-    val provisionVisible = route == "Storage" || route.startsWith("drive:") || route.startsWith("array:")
+    val provisionVisible = route == "Storage" || route == "Storage logs" || route.startsWith("drive:") || route.startsWith("array:")
     LaunchedEffect(provisioning, lifecycle, provisionVisible) {
         if (provisionVisible) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             try {
@@ -401,6 +405,26 @@ internal fun NexoraApp(
         }
     }
     var storageInventoryRefresh by remember(auth.session.id) { mutableIntStateOf(0) }
+    var storagePull by remember(auth.session.id) { mutableStateOf<CompletableDeferred<Unit>?>(null) }
+    fun refreshStorage() {
+        if (storagePull != null) return
+        val request = CompletableDeferred<Unit>()
+        storagePull = request
+        metrics.expireStorageInventory()
+        storageInventoryRefresh++
+        scope.launch {
+            try {
+                withTimeoutOrNull(15_000) {
+                    coroutineScope {
+                        if (connection.pairing.ssh != null) launch { provisioning.refreshNow() }
+                        request.await()
+                    }
+                }
+            } finally {
+                if (storagePull === request) storagePull = null
+            }
+        }
+    }
     var presentedStorageResult by rememberSaveable(auth.session.id) { mutableStateOf<String?>(null) }
     val storageResult = provisionState.jobs.firstOrNull {
         it.id == provisionState.trackedJobId && it.status in setOf("succeeded", "failed", "partial", "interrupted")
@@ -464,8 +488,9 @@ internal fun NexoraApp(
         route == "Files") {
         val selection by rememberUpdatedState(performance.value)
         LaunchedEffect(metrics, lifecycle, auth.session.id, thermalRefresh, storageInventoryRefresh) {
+            val request = storagePull
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                metrics.observeStorage(snapshotFlow { selection })
+                metrics.observeStorage(snapshotFlow { selection }) { request?.complete(Unit) }
             }
         }
     }
@@ -836,7 +861,8 @@ internal fun NexoraApp(
                         raid, content, inspected.takeIf { route != "Storage" }, ::inspectStorage,
                         onPerformance = { performance.value = it },
                         provision = provisionState, provisionAccount = provisionState.account,
-                        refreshProvision = { provisioning.refresh(); metrics.expireStorageInventory(); storageInventoryRefresh++ },
+                        refreshProvision = provisioning::refresh,
+                        refreshing = storagePull != null, onRefresh = ::refreshStorage,
                         submitProvision = { plan ->
                             provisioning.submit(plan).also { if (!it) provisioning.refresh() }
                         },
@@ -884,7 +910,8 @@ internal fun NexoraApp(
                         CertificateManagerScreen(content, target)
                     }
                     route == "Hardware" -> DemoHardwareScreen(model.demo, content, cpu.current, memory.current, raid)
-                    route == "Logs" -> DemoJournalScreen(model.demo, content)
+                    route == "Logs" -> DemoJournalScreen(model.demo, content) { open("Storage logs") }
+                    route == "Storage logs" -> StorageLogsScreen(provisionState, content)
                     route == "Files" -> {
                         val pairing = connection.pairing
                         val unlocked by sftp.isUnlocked.collectAsStateWithLifecycle()

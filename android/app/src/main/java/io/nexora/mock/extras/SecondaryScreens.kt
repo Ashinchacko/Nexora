@@ -93,7 +93,7 @@ private fun number(value: Double?): String = value?.let { String.format(Locale.R
     }
 }
 
-@Composable fun DemoJournalScreen(repository: DemoRepository, modifier: Modifier = Modifier) {
+@Composable fun DemoJournalScreen(repository: DemoRepository, modifier: Modifier = Modifier, onStorageLogs: (() -> Unit)? = null) {
     val state by repository.state.collectAsStateWithLifecycle()
     var query by rememberSaveable { mutableStateOf("") }
     var unit by rememberSaveable { mutableStateOf("All services") }
@@ -116,6 +116,7 @@ private fun number(value: Double?): String = value?.let { String.format(Locale.R
     LaunchedEffect(entries.firstOrNull()?.id, live) { if (live && entries.isNotEmpty()) scroll.animateScrollToItem(0) }
     Column(modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Header("Journal", "${entries.size} matching · timestamps in UTC")
+        if (onStorageLogs != null) MotionTextButton(onClick = onStorageLogs) { Text("Storage operations") }
         NexoraSearchBar(query, { query = it }, prompt = "Search shared journal")
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Box { MotionTextButton(onClick = { menu = true }) { Text(unit) }; DropdownMenu(menu, { menu = false }, Modifier.heightIn(max = 280.dp)) { (listOf("All services", "Host") + state.services.map { it.id }).forEach { name -> DropdownMenuItem(text = { Text(name) }, onClick = { unit = name; menu = false }) } } }

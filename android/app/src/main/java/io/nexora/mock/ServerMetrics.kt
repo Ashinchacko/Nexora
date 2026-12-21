@@ -177,29 +177,35 @@ internal class MetricSession(
         if (historyKey == null) currentDue else minOf(currentDue, networkSeries.remaining(historyKey, HISTORY_INTERVAL))
     }
 
-    suspend fun observeStorage(selections: Flow<String?>) = poll(selections, "Storage") { selection, error ->
-        fun publish(issue: String?): Boolean {
-            val current = storageNow[Unit]
-            val canGraph = selection != null && current?.hasPerformance(selection) == true
-            val history = selection?.takeIf { canGraph }?.let { storageSeries[it] }
-            storageState.value = current?.copy(historyId = selection.takeIf { history != null },
-                history = history?.points.orEmpty(), error = issue) ?: StorageUiState(loading = issue == null, error = issue)
-            return canGraph
-        }
-        publish(error ?: storageState.value.error ?: storageNow.stale(Unit, STORAGE_INTERVAL, "Storage"))
-        if (error != null) return@poll STORAGE_INTERVAL
-        storageNow.refresh(Unit, STORAGE_INTERVAL) { decodeStorage(fetch(MetricEndpoint.Storage, null, null, null)) }
-        if (publish(null) && selection != null) {
-            history(storageSeries, selection, MonitorRange.FifteenMinutes, STORAGE_HISTORY_INTERVAL, StorageSample::at) {
-                val response = fetch(MetricEndpoint.Storage, it, null, selection)
-                MetricHistory(response.timestamp(), decodeStorageHistory(response, it, selection))
+    suspend fun observeStorage(selections: Flow<String?>, onInventoryResult: () -> Unit = {}) =
+        poll(selections, "Storage") { selection, error ->
+            fun publish(issue: String?): Boolean {
+                val current = storageNow[Unit]
+                val canGraph = selection != null && current?.hasPerformance(selection) == true
+                val history = selection?.takeIf { canGraph }?.let { storageSeries[it] }
+                storageState.value = current?.copy(historyId = selection.takeIf { history != null },
+                    history = history?.points.orEmpty(), error = issue) ?: StorageUiState(loading = issue == null, error = issue)
+                return canGraph
             }
+            publish(error ?: storageState.value.error ?: storageNow.stale(Unit, STORAGE_INTERVAL, "Storage"))
+            if (error != null) {
+                onInventoryResult()
+                return@poll STORAGE_INTERVAL
+            }
+            storageNow.refresh(Unit, STORAGE_INTERVAL) { decodeStorage(fetch(MetricEndpoint.Storage, null, null, null)) }
+            val canGraph = publish(null)
+            onInventoryResult()
+            if (canGraph && selection != null) {
+                history(storageSeries, selection, MonitorRange.FifteenMinutes, STORAGE_HISTORY_INTERVAL, StorageSample::at) {
+                    val response = fetch(MetricEndpoint.Storage, it, null, selection)
+                    MetricHistory(response.timestamp(), decodeStorageHistory(response, it, selection))
+                }
+            }
+            publish(null)
+            val inventoryDue = storageNow.remaining(Unit, STORAGE_INTERVAL)
+            if (selection == null || storageNow[Unit]?.hasPerformance(selection) != true) inventoryDue
+            else minOf(inventoryDue, storageSeries.remaining(selection, STORAGE_HISTORY_INTERVAL))
         }
-        publish(null)
-        val inventoryDue = storageNow.remaining(Unit, STORAGE_INTERVAL)
-        if (selection == null || storageNow[Unit]?.hasPerformance(selection) != true) inventoryDue
-        else minOf(inventoryDue, storageSeries.remaining(selection, STORAGE_HISTORY_INTERVAL))
-    }
 
     private suspend fun <K, T> history(
         cache: MetricCache<K, MetricHistory<T>>, key: K, range: MonitorRange, interval: Long,

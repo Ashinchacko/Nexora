@@ -1,15 +1,21 @@
 package io.nexora.mock.raid.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.nexora.mock.design.*
@@ -73,15 +79,11 @@ import io.nexora.mock.R
     }
 }
 
-@Composable private fun Capacity(device: StorageDevice, summary: Boolean = false) {
+@Composable private fun Capacity(device: StorageDevice) {
     val total = device.fsTotal
     val used = device.fsUsed
     if (total != null && total > 0 && used != null) {
         UsageBar((used.toDouble() / total).toFloat().coerceIn(0f, 1f))
-    }
-    if (summary) {
-        if (used != null && total != null) MetricLabel("${formatBytes(used)} used of ${formatBytes(total)}")
-        return
     }
     Field("Used", formatBytes(used))
     Field("Total usable", formatBytes(total ?: device.capacityBytes.takeIf { device.raid != null }))
@@ -242,12 +244,15 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun RaidStorageScreen(
     storage: StorageUiState, modifier: Modifier, selectedId: String?,
     onInspect: (String) -> Unit, onPerformance: (String?) -> Unit,
     provision: ProvisionState = ProvisionState(),
     provisionAccount: String? = null,
     refreshProvision: () -> Unit = {},
+    refreshing: Boolean = false,
+    onRefresh: () -> Unit = {},
     submitProvision: (ProvisionPlan) -> Boolean = { false },
     requestScrub: (ProvisionArrayHealth, Boolean) -> Unit = { _, _ -> },
     requestDeletion: (RaidDeletionReview, String, Boolean) -> Boolean = { _, _, _ -> false },
@@ -257,7 +262,6 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
     var wizard by rememberSaveable { mutableStateOf<String?>(null) }
     var wipingDrive by rememberSaveable { mutableStateOf<String?>(null) }
     var inspectingJob by rememberSaveable { mutableStateOf<String?>(null) }
-    var showingLogs by rememberSaveable { mutableStateOf(false) }
     var deletingArray by rememberSaveable { mutableStateOf<String?>(null) }
     var removingStandalone by rememberSaveable { mutableStateOf<String?>(null) }
     val selected = storage.devices.find { it.id == selectedId }
@@ -331,24 +335,6 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
         }
         return
     }
-    if (showingLogs) {
-        androidx.activity.compose.BackHandler { showingLogs = false }
-        val history = provision.finishedJobs()
-        LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Storage logs", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                    MotionTextButton(onClick = { showingLogs = false }) { Text("Back") }
-                }
-            }
-            if (history.isEmpty()) item { MetricLabel("No completed storage operations") }
-            items(history, key = { it.id }) { job ->
-                ProvisionJobCard(job, provision.fresh, onOpen = { inspectingJob = job.id })
-            }
-        }
-        return
-    }
     if (driveSelection != null && account != null) {
         key(driveSelection) {
             LiveStorageProvision(
@@ -373,8 +359,8 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
                 Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
         }
         when {
-            storage.loading && storage.devices.isEmpty() -> LinearProgressIndicator(Modifier.fillMaxWidth())
-            storage.error != null && storage.devices.isEmpty() -> Text(storage.error, Modifier.padding(16.dp))
+            selectedId != null && storage.loading && storage.devices.isEmpty() -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            selectedId != null && storage.error != null && storage.devices.isEmpty() -> Text(storage.error, Modifier.padding(16.dp))
             selected != null && array != null -> ArrayDetail(
                 storage, selected, onInspect, onPerformance, advanced, { advanced = it },
                 health = provision.arrays.singleOrNull { it.uuid.equals(array.uuid, ignoreCase = true) },
@@ -393,78 +379,68 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
                 )
                 val arrays = storage.devices.detectedArrays()
                 val drives = storage.devices.physicalDisks()
-                MotionDestination(tab, direction = if (tab == 0) -1 else 1, modifier = Modifier.weight(1f)) {
-                    LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        item {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    if (provision.loading) MetricLabel("Refreshing drive eligibility…")
-                                    else provision.error?.let { MetricLabel(it) }
-                                }
-                                if (account != null) MotionTextButton(onClick = refreshProvision, enabled = !provision.loading) {
-                                    Text("Refresh")
-                                }
-                                MotionTextButton(onClick = { showingLogs = true }) { Text("Logs") }
-                            }
-                        }
-                        provision.progressJob()?.let { job ->
-                            item(key = "provision-${job.id}") {
-                                ProvisionJobCard(job, provision.fresh, onOpen = { inspectingJob = job.id })
-                            }
-                        }
-                        if (tab == 0) {
-                            items(drives, key = { "drive-${it.id}" }) { d ->
-                                DriveCard(d, driveMembership(d, storage.devices), { onInspect(d.id) },
-                                    Modifier.animateItem(placementSpec = NexoraMotion.placement), removeAction(d))
-                                provision.matchingDrive(d)?.let { drive ->
-                                    ProvisionDriveAction(drive, if (canProvision) ({ wizard = drive.id }) else null,
-                                        onWipe?.let { callback -> { callback(drive) } })
-                                }
-                            }
-                            val waiting = provision.drives.filter { drive ->
-                                drive.eligible && drives.none { provision.matchingDrive(it)?.id == drive.id }
-                            }
-                            items(waiting, key = { "provision-drive-${it.id}" }) { drive ->
-                                StorageCard {
-                                    Text(drive.model.ifBlank { drive.device }, style = MaterialTheme.typography.titleMedium)
-                                    MetricLabel(formatBytes(drive.bytes))
-                                    ProvisionDriveAction(drive, if (canProvision) ({ wizard = drive.id }) else null,
-                                        onWipe?.let { callback -> { callback(drive) } })
-                                }
-                            }
-                            if (drives.isEmpty()) item { MetricLabel("No storage devices") }
-                        } else {
+                PullToRefreshBox(isRefreshing = refreshing, onRefresh = onRefresh, modifier = Modifier.weight(1f)) {
+                    MotionDestination(tab, direction = if (tab == 0) -1 else 1, modifier = Modifier.fillMaxSize()) {
+                        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             item {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                    PrimaryButton(onClick = { wizard = "raid" }, enabled = canProvision && eligible.isNotEmpty()) {
-                                        Text("Create RAID")
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                    Column(Modifier.weight(1f)) {
+                                        val count = if (tab == 0) drives.size else arrays.size
+                                        SectionTitle(if (tab == 0) "Drives" else "Arrays")
+                                        MetricLabel(if (tab == 0) "$count ${if (count == 1) "drive" else "drives"}"
+                                            else "$count ${if (count == 1) "array" else "arrays"}")
                                     }
-                                }
-                                if (provision.fresh && eligible.isEmpty()) MetricLabel("No eligible drives are available.")
-                            }
-                            items(arrays, key = { "array-${it.id}" }) { a ->
-                                val arrayInfo = requireNotNull(a.raid)
-                                StorageCard(onClick = { onInspect(a.id) }, modifier = Modifier.animateItem(placementSpec = NexoraMotion.placement)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        StorageIcon()
-                                        Spacer(Modifier.width(10.dp))
-                                        Column(Modifier.weight(1f)) {
-                                            Text(a.presentationName(storage.devices), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                            val count = arrayInfo.configured ?: arrayInfo.members.size.takeIf { it > 0 }
-                                            MetricLabel(listOfNotNull(arrayInfo.level.storageLabel(), count?.let {
-                                                if (it == 1) "1 drive" else "$it drives"
-                                            }).joinToString(" · "))
+                                    if (tab == 1 && account != null) {
+                                        PrimaryButton(onClick = { wizard = "raid" }, enabled = canProvision && eligible.isNotEmpty()) {
+                                            Text("Create RAID")
                                         }
-                                        a.arrayWarning()?.let { Badge(it, statusTint(it)) }
-                                        val deletion = if (arrayInfo.level.lowercase() in setOf("btrfs raid 0", "btrfs raid 1", "btrfs raid 10")) {
-                                            { deletingArray = arrayInfo.uuid; refreshProvision() }
-                                        } else null
-                                        StorageMenu(a, delete = deletion) { onInspect(a.id) }
                                     }
-                                    Capacity(a, summary = true)
                                 }
                             }
-                            if (arrays.isEmpty()) item { MetricLabel("No RAID arrays") }
+                            if (!refreshing && storage.loading && storage.devices.isEmpty()) item {
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
+                            }
+                            if (storage.error != null && storage.devices.isEmpty()) item { MetricLabel(storage.error) }
+                            provision.error?.let { issue -> item { MetricLabel(issue) } }
+                            provision.progressJob()?.let { job ->
+                                item(key = "provision-${job.id}") {
+                                    ProvisionJobCard(job, provision.fresh, onOpen = { inspectingJob = job.id })
+                                }
+                            }
+                            if (tab == 0) {
+                                items(drives, key = { "drive-${it.id}" }) { d ->
+                                    DriveCard(d, d.cardPresentation(storage.devices), { onInspect(d.id) },
+                                        Modifier.animateItem(placementSpec = NexoraMotion.placement), removeAction(d))
+                                    provision.matchingDrive(d)?.let { drive ->
+                                        ProvisionDriveAction(drive, if (canProvision) ({ wizard = drive.id }) else null,
+                                            onWipe?.let { callback -> { callback(drive) } })
+                                    }
+                                }
+                                val waiting = provision.drives.filter { drive ->
+                                    drive.eligible && drives.none { provision.matchingDrive(it)?.id == drive.id }
+                                }
+                                items(waiting, key = { "provision-drive-${it.id}" }) { drive ->
+                                    StorageCard {
+                                        Text(drive.model.ifBlank { drive.device }, style = MaterialTheme.typography.titleMedium)
+                                        MetricLabel(formatBytes(drive.bytes))
+                                        ProvisionDriveAction(drive, if (canProvision) ({ wizard = drive.id }) else null,
+                                            onWipe?.let { callback -> { callback(drive) } })
+                                    }
+                                }
+                                if (drives.isEmpty() && !storage.loading && storage.error == null) item { MetricLabel("No storage devices") }
+                            } else {
+                                items(arrays, key = { "array-${it.id}" }) { array ->
+                                    val info = requireNotNull(array.raid)
+                                    val deletion: (() -> Unit)? =
+                                        if (info.level.lowercase() in setOf("btrfs raid 0", "btrfs raid 1", "btrfs raid 10")) {
+                                            { deletingArray = info.uuid; refreshProvision() }
+                                        } else null
+                                    ArrayCard(array, array.presentationName(storage.devices), { onInspect(array.id) },
+                                        Modifier.animateItem(placementSpec = NexoraMotion.placement), deletion)
+                                }
+                                if (arrays.isEmpty() && !storage.loading && storage.error == null) item { MetricLabel("No RAID arrays") }
+                            }
                         }
                     }
                 }
@@ -474,25 +450,98 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
 }
 
 @Composable private fun DriveCard(
-    device: StorageDevice, role: String, click: () -> Unit, modifier: Modifier = Modifier, remove: (() -> Unit)? = null,
-) =
-    StorageCard(click, modifier) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            StorageIcon()
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                Text(device.displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                MetricLabel("${device.kind.storageLabel()} · ${formatBytes(device.capacityBytes)}")
-            }
-            StorageMenu(device, remove = remove, details = click)
+    device: StorageDevice, presentation: DriveCardPresentation, click: () -> Unit,
+    modifier: Modifier = Modifier, remove: (() -> Unit)? = null,
+) = StorageCard(click, modifier) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        StorageIcon()
+        Column(Modifier.weight(1f)) {
+            Text(presentation.model, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            val description = listOfNotNull(device.kind.takeIf(String::isNotBlank), presentation.location)
+            if (description.isNotEmpty()) MetricLabel(description.joinToString(" · "))
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            Badge(device.statusLabel, statusTint(device.statusLabel))
-            Spacer(Modifier.weight(1f))
-            device.health?.temperatureC?.let { MetricLabel("${formatNumber(it)} °C") }
-        }
-        MetricLabel(role)
+        StorageMenu(device, remove = remove, details = click)
     }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            MetricLabel("Capacity")
+            Text(formatBytes(device.capacityBytes), style = MaterialTheme.typography.titleLarge)
+        }
+        device.health?.temperatureC?.let { value ->
+            ThermometerIcon()
+            Text("${formatNumber(value)} °C", style = MaterialTheme.typography.titleLarge)
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Badge(device.statusLabel, statusTint(device.statusLabel))
+        presentation.memberships.takeIf { it.isNotEmpty() }?.let { MetricLabel(it.joinToString("\n")) }
+    }
+    presentation.independentUsage?.let { usage ->
+        UsageBar(usage.fraction)
+        MetricLabel("${formatBytes(usage.used)} used of ${formatBytes(usage.total)}")
+    }
+}
+
+@Composable private fun ThermometerIcon() {
+    val tint = MaterialTheme.colorScheme.onSurfaceVariant
+    val shape = remember {
+        PathParser().parsePathString("M9 14V5a3 3 0 0 1 6 0v9a5 5 0 1 1-6 0Z M12 8v9").toPath()
+    }
+    Canvas(Modifier.size(20.dp)) {
+        withTransform({ scale(size.width / 24f, size.height / 24f, pivot = androidx.compose.ui.geometry.Offset.Zero) }) {
+            drawPath(shape, tint, style = Stroke(1.6f, cap = StrokeCap.Round))
+        }
+    }
+}
+
+@Composable private fun ArrayCard(
+    device: StorageDevice, name: String, click: () -> Unit, modifier: Modifier,
+    delete: (() -> Unit)?,
+) = StorageCard(click, modifier) {
+    val array = requireNotNull(device.raid)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        StorageIcon()
+        Column(Modifier.weight(1f)) {
+            Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            val count = array.configured ?: array.members.size.takeIf { it > 0 }
+            MetricLabel(listOfNotNull(array.level.takeIf(String::isNotBlank)?.storageLabel(),
+                count?.let { "$it ${if (it == 1) "drive" else "drives"}" }).joinToString(" · "))
+        }
+        StorageMenu(device, delete = delete, details = click)
+    }
+    device.arrayWarning()?.let { Badge(it, statusTint(it)) }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    val usage = device.cardUsage()
+    if (usage != null) {
+        Text("${formatBytes(usage.used)} / ${formatBytes(usage.total)}", style = MaterialTheme.typography.titleLarge)
+        MetricLabel("Used / total usable")
+        UsageBar(usage.fraction)
+        usage.available?.let { MetricLabel("${formatBytes(it)} available") }
+    } else {
+        (device.fsTotal ?: device.capacityBytes)?.let { Field("Total usable", formatBytes(it)) }
+        MetricLabel("Usage unavailable")
+    }
+}
+
+@Composable internal fun StorageLogsScreen(provision: ProvisionState, modifier: Modifier) {
+    var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
+    androidx.activity.compose.BackHandler(enabled = selectedId != null) { selectedId = null }
+    val history = provision.finishedJobs()
+    val selected = history.firstOrNull { it.id == selectedId }
+    LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (selected != null) {
+            item { StorageNavigationRow("All storage operations") { selectedId = null } }
+            item { ProvisionJobCard(selected, provision.fresh, details = true) }
+        } else {
+            if (provision.loading && history.isEmpty()) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            else if (history.isEmpty()) item { MetricLabel(provision.error ?: "No completed storage operations") }
+            items(history, key = { it.id }) { job ->
+                ProvisionJobCard(job, provision.fresh, onOpen = { selectedId = job.id })
+            }
+        }
+    }
+}
 
 @Composable private fun DriveDetail(
     storage: StorageUiState, d: StorageDevice, inspect: (String) -> Unit, onPerformance: (String?) -> Unit,
@@ -621,5 +670,13 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
         }
         StorageUiState(devices = drives + arrays, loading = false)
     }
-    RaidStorageScreen(demo, modifier, selected, { selected = it }, {})
+    var refreshing by remember { mutableStateOf(false) }
+    LaunchedEffect(refreshing) {
+        if (refreshing) {
+            kotlinx.coroutines.delay(250)
+            refreshing = false
+        }
+    }
+    RaidStorageScreen(demo, modifier, selected, { selected = it }, {},
+        refreshing = refreshing, onRefresh = { refreshing = true })
 }
