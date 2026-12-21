@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | Simplify Immich installation (2026-12-21 07:15:50 UTC) | deploy/apps/ and tests/apps/ descendants, Android apps/discover and apps/immich feature files and Immich tests, NexoraApp.kt (Immich-only), docs/discover-immich.md, NEXORA_CONTEXT.md (Immich section), NEXORA_COLLABORATION.md | codex/immich-install-fix | In progress | 2026-12-21 07:15:50 UTC |
 
 ## Handle conflicts
 
