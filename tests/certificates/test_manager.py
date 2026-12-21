@@ -80,6 +80,8 @@ class CertificateManagerTests(unittest.TestCase):
             cert = Path(scratch) / "leaves" / (leaf + ".pem")
             metadata = manager.inspect_certificate(ssl.PEM_cert_to_DER_cert(cert.read_text()))
             self.assertEqual(metadata["sans"], ["IP Address:100.64.12.8"])
+            manager.command("/usr/bin/openssl", "verify", "-x509_strict", "-purpose", "sslserver",
+                            "-CAfile", str(manager.ca_path()), "-verify_ip", POLICY["address"], str(cert))
             with self.assertRaises(manager.subprocess.CalledProcessError):
                 manager.command("/usr/bin/openssl", "verify", "-CAfile", str(manager.ca_path()),
                                 "-verify_ip", "100.64.12.9", str(cert))

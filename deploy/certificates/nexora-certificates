@@ -130,6 +130,7 @@ def ensure_ca(destination):
                     "-subj", "/CN=Nexora Local Application CA",
                     "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
                     "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                    "-addext", "subjectKeyIdentifier=hash",
                     "-out", str(folder / "ca.pem"), "-keyout", str(folder / "ca.key"))
             folder.rename(destination)
     safe_root(destination, 0o700)
@@ -193,13 +194,15 @@ def make_leaf(config, endpoint, job_id):
         cert, key, csr, extensions = (folder / name for name in ("leaf.pem", "leaf.key", "leaf.csr", "ext.cnf"))
         address = str(ipaddress.IPv4Address(config["address"]))
         extensions.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                              "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n"
                               f"extendedKeyUsage=serverAuth\nsubjectAltName=IP:{address}\n", encoding="ascii")
         command("/usr/bin/openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
                 "-noenc", "-subj", "/CN=Nexora Application", "-keyout", str(key), "-out", str(csr))
         command("/usr/bin/openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca_path()),
                 "-CAkey", str(ca_path().with_name("ca.key")), "-days", "90", "-sha256",
                 "-extfile", str(extensions), "-out", str(cert))
-        command("/usr/bin/openssl", "verify", "-CAfile", str(ca_path()), "-verify_ip", address, str(cert))
+        command("/usr/bin/openssl", "verify", "-x509_strict", "-purpose", "sslserver",
+                "-CAfile", str(ca_path()), "-verify_ip", address, str(cert))
         atomic(destination.with_suffix(".key"), key.read_bytes(), "nexora-cert-proxy")
         atomic(destination.with_suffix(".pem"), cert.read_bytes(), "nexora-cert-proxy")
     return leaf
