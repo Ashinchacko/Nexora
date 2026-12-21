@@ -7,6 +7,8 @@ import io.nexora.mock.StorageMember
 import io.nexora.mock.StorageRaid
 import io.nexora.mock.StorageSample
 import io.nexora.mock.StorageUiState
+import io.nexora.mock.raid.provision.ProvisionJob
+import io.nexora.mock.raid.provision.ProvisionState
 import io.nexora.mock.home.liveSelection
 import io.nexora.mock.home.liveSpaces
 import java.time.Instant
@@ -81,5 +83,41 @@ class LiveStoragePresentationTest {
         assertEquals("General_Storage", mirror.displayName)
         assertEquals(data, mirror.members(listOf(data)).single())
         assertTrue(liveSpaces(listOf(mirror)).single().detail.contains("Btrfs RAID 1"))
+    }
+
+    @Test fun terminalJobsStayInLogsEvenWhenTrackedOrReloaded() {
+        fun job(id: String, status: String) = ProvisionJob(id, id, "/mnt/$id", "validation",
+            status, null, null, null, null, null)
+
+        val previous = job("previous", "succeeded")
+        val failure = job("failed", "failed")
+        val queued = job("queued", "queued")
+        val running = job("running", "running")
+        val reports = ProvisionState(jobs = listOf(previous, queued, running, failure),
+            trackedJobId = previous.id)
+        assertEquals(queued, reports.progressJob())
+        assertEquals(running, reports.copy(trackedJobId = running.id).progressJob())
+        assertEquals(listOf(previous, failure), reports.finishedJobs())
+        val after = reports.copy(jobs = listOf(previous, failure, running.copy(status = "succeeded")))
+        assertNull(after.progressJob())
+        assertNull(ProvisionState(jobs = after.jobs, fresh = true).progressJob())
+        assertEquals(3, after.finishedJobs().size)
+    }
+
+    @Test fun actualRaidProfilesRemainVisibleEvenWhenRaidZeroHasOneDrive() {
+        val plainBtrfs = data.copy(filesystems = listOf(StorageFilesystem(type = "btrfs",
+            profile = "data single, metadata dup", label = "Plain disk")))
+        val logical = StorageDevice(id = "logical", name = "dm-0", kind = "Logical")
+        val stripe = array.copy(id = "stripe", raid = StorageRaid(level = "Btrfs RAID 0", health = "all present",
+            members = listOf(StorageMember(deviceId = data.id, state = "present"))))
+        val arrays = listOf(stripe, array.copy(raid = array.raid?.copy(level = "Btrfs RAID 1")),
+            array.copy(id = "md10", raid = StorageRaid(level = "raid10")),
+            array.copy(id = "md6", raid = StorageRaid(level = "raid6")))
+        val inventory = listOf(plainBtrfs, logical) + arrays
+        assertEquals(listOf(plainBtrfs), inventory.physicalDisks())
+        assertEquals(arrays, inventory.detectedArrays())
+        assertNull(stripe.arrayWarning())
+        assertNull(arrays.last().arrayWarning())
+        assertEquals("Degraded", arrays[1].arrayWarning())
     }
 }

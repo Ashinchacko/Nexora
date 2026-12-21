@@ -400,6 +400,19 @@ internal fun NexoraApp(
             }
         }
     }
+    var storageInventoryRefresh by remember(auth.session.id) { mutableIntStateOf(0) }
+    var presentedStorageResult by rememberSaveable(auth.session.id) { mutableStateOf<String?>(null) }
+    val storageResult = provisionState.jobs.firstOrNull {
+        it.id == provisionState.trackedJobId && it.status in setOf("succeeded", "failed", "partial", "interrupted")
+    }
+    LaunchedEffect(provisionState.fresh, storageResult?.id, metrics) {
+        if (provisionState.fresh && storageResult != null && presentedStorageResult != storageResult.id) {
+            presentedStorageResult = storageResult.id
+            metrics.expireStorageInventory()
+            storageInventoryRefresh++
+            if (storageResult.status == "succeeded") appMessage = "${storageResult.name} · Storage operation completed"
+        }
+    }
     val completedRaidDeletions = provisionState.jobs.filter { it.isDeletion && it.status == "succeeded" }.map { it.id }
     LaunchedEffect(provisionState.fresh, completedRaidDeletions) {
         if (provisionState.fresh && completedRaidDeletions.isNotEmpty() && storageAccess()) backupModel.refresh()
@@ -450,7 +463,7 @@ internal fun NexoraApp(
     if (storageRoute || route == "Home" || route == "Hardware" || route == "metric:Temperature" ||
         route == "Files") {
         val selection by rememberUpdatedState(performance.value)
-        LaunchedEffect(metrics, lifecycle, auth.session.id, thermalRefresh) {
+        LaunchedEffect(metrics, lifecycle, auth.session.id, thermalRefresh, storageInventoryRefresh) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 metrics.observeStorage(snapshotFlow { selection })
             }
@@ -823,7 +836,7 @@ internal fun NexoraApp(
                         raid, content, inspected.takeIf { route != "Storage" }, ::inspectStorage,
                         onPerformance = { performance.value = it },
                         provision = provisionState, provisionAccount = provisionState.account,
-                        refreshProvision = provisioning::refresh,
+                        refreshProvision = { provisioning.refresh(); metrics.expireStorageInventory(); storageInventoryRefresh++ },
                         submitProvision = { plan ->
                             provisioning.submit(plan).also { if (!it) provisioning.refresh() }
                         },

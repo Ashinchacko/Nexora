@@ -138,10 +138,11 @@ internal fun ProvisionJobCard(
         SectionTitle(job.name)
         MetricLabel(listOfNotNull(status, (!fresh).takeIf { it }?.let { "Last known status" }).joinToString(" · "))
         if (!details) {
-            if (job.status in setOf("queued", "running")) {
+            if (job.inProgress) {
                 val stage = if (job.isDeletion || job.isStorageRemoval || job.isWipe) deletionStageLabel(job.stage)
                     else stageLabel(job.stage)
                 stage?.let { MetricLabel(it) }
+                if (fresh) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             if (onOpen != null) MetricLabel("View result")
             return@StorageCard

@@ -116,6 +116,8 @@ internal class MetricSession(
         if (range == null) currentDue else minOf(currentDue, cpuSeries.remaining(range, maxOf(interval, HISTORY_INTERVAL)))
     }
 
+    fun expireStorageInventory() = storageNow.expire(Unit)
+
     fun refreshTemperature(range: MonitorRange) {
         cpuNow.expire(Unit)
         cpuSeries.expire(range)
