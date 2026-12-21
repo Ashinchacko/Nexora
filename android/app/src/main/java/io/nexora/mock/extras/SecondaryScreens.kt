@@ -1,6 +1,8 @@
 @file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class, androidx.compose.material3.ExperimentalMaterial3Api::class)
 package io.nexora.mock.extras
 
+import io.nexora.mock.raid.ui.presentationName
+import io.nexora.mock.raid.ui.statusLabel
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -82,9 +84,9 @@ private fun number(value: Double?): String = value?.let { String.format(Locale.R
             }
         }
         items(storage.devices, key = { it.id }) { drive ->
-            InfoCard("${drive.name} · ${drive.kind}") {
-                Text(drive.model.ifBlank { drive.name })
-                Text("${formatBytes(drive.capacityBytes)} · ${drive.raid?.health ?: drive.health?.status ?: "Unavailable"}",
+            InfoCard(drive.presentationName(storage.devices)) {
+                val capacity = (drive.fsTotal ?: drive.capacityBytes)?.let { formatBytes(it) }
+                Text(listOfNotNull(capacity, drive.statusLabel).joinToString(" · "),
                     style = MaterialTheme.typography.bodySmall)
             }
         }

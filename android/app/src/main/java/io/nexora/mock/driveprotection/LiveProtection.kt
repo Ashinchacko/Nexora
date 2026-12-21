@@ -130,6 +130,7 @@ private fun ProtectionIncident.toEvent(profile: String, server: String, fingerpr
     val whenDue = shutdownAt?.takeIf { it in 1..253402300799L }?.let { "Shutdown scheduled for ${Instant.ofEpochSecond(it)}." }
     val message = listOfNotNull(drive, storage.takeIf { it.isNotEmpty() }?.joinToString()?.take(240),
         protectionRisk(risk), detail.takeIf { it.isNotBlank() }, recommendation, whenDue).joinToString(" · ")
-    return ServerEvent("drive-protection:$fingerprint:$id:$risk", profile, server, type, message,
+    val scheduled = if (whenDue != null) ":scheduled" else ""
+    return ServerEvent("drive-protection:$fingerprint:$id:$revision:$risk$scheduled", profile, server, type, message,
         firstSeen.coerceIn(0L, 253402300799L) * 1000, id, source = ServerEventSource.INDEPENDENT_MONITOR)
 }

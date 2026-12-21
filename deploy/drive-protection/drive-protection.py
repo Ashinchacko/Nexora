@@ -109,7 +109,7 @@ def records(value):
 
 def publish(state, gid):
     public_device = ("id", "name", "drive", "storage", "temperature_celsius", "risk",
-                     "present", "reason", "condition", "detail")
+                     "present", "reason", "condition", "detail", "inventory_serial")
     public_incident = ("id", "device_id", "drive", "storage", "risk", "condition", "detail", "first_seen",
                        "acknowledged", "shutdown_at", "shutdown_state", "active", "shutdown_reason", "revision",
                        "shutdown_history")
@@ -187,8 +187,8 @@ def storage_metadata():
         else:
             label = None
         if mount.get("fstype") == "btrfs" and UUID.fullmatch(fsid):
-            if label is not None:
-                groups.setdefault(fsid, {})[target] = label
+            if target.startswith("/") and target not in groups.get(fsid, {}):
+                groups.setdefault(fsid, {})[target] = label or text(mount.get("label") or "")
         elif label is not None:
             number = mount.get("maj:min") or ""
             if re.fullmatch(r"[0-9]+:[0-9]+", number):
@@ -209,8 +209,8 @@ def storage_metadata():
             continue
         for node in expected:
             for disk in related_devices(node):
-                roles.setdefault(disk, set()).update(targets.values())
-        target = sorted(targets)[0]
+                roles.setdefault(disk, set()).update(filter(None, targets.values()))
+        target = min(targets, key=lambda value: (value.count("/"), len(value), value))
         try:
             rows = btrfs_counters(json.loads(command("/usr/bin/btrfs", "--format", "json", "device",
                                                       "stats", "--", target, timeout=2)), expected)
@@ -363,6 +363,22 @@ def dispatch(state, gid, now, boot, uptime):
             raise
 
 
+def publish_alerts(state, gid):
+    alerts = []
+    for incident in state["incidents"].values():
+        if not incident.get("active") or incident.get("acknowledged"):
+            continue
+        key = str(incident.get("revision", 1)) + (":scheduled" if incident.get("shutdown_at") else "")
+        if incident.get("logged_alert") != key:
+            incident["logged_alert"] = key
+            alerts.append(incident)
+    save(state, gid)
+    for incident in alerts:
+        schedule = f" | shutdown scheduled at {incident['shutdown_at']}" if incident.get("shutdown_at") else ""
+        print(f"drive protection | {text(incident['risk'])} | {text(incident['drive'])} | "
+              f"{text(incident['detail'])}{schedule}", flush=True)
+
+
 def main(args):
     if os.geteuid() != 0:
         raise ValueError("Local administrator authorization is required.")
@@ -373,9 +389,11 @@ def main(args):
             if args == ["shutdown"] and not state["enabled"]:
                 return
             inspect(state, now, boot, uptime)
+            # Publish and log the warning before any eligible shutdown request.
+            publish_alerts(state, gid)
             if args == ["shutdown"]:
                 dispatch(state, gid, now, boot, uptime)
-            save(state, gid)
+                save(state, gid)
             return
         if not args or args[0] != "control" or len(args) not in (2, 3):
             raise ValueError("Unsupported Drive Protection operation.")

@@ -51,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- Codex/rinto implemented independent Drive Protection and the RAID card updates on codex/drive-protection. The [handoff](NEXORA_CONTEXT.md#independent-drive-protection) records the privilege boundary and verification.
 - Codex/rinto integrated Terminal clipboard selection, compact Services and the two-step storage deletion flow on `codex/terminal-services-storage`. The [handoff](NEXORA_CONTEXT.md#terminal-services-and-storage-interface) records verification and pending live checks.
 - Codex/rinto integrated the dashboard cleanup, logical storage selector, storage details and hardware temperature collection on `codex/dashboard-storage-temperature`. The [handoff](NEXORA_CONTEXT.md#dashboard-storage-and-thermal-monitoring) records checks on Home-server and the remaining device and SMART verification.
 - Codex/rinto replaced Processes with the local Certificate Manager on `codex/local-certificate-manager`. The [handoff](NEXORA_CONTEXT.md#local-application-certificate-manager) records verification and remaining deployment checks.

@@ -1,5 +1,8 @@
 package io.nexora.mock.driveprotection
 
+import io.nexora.mock.StorageDevice
+import java.security.MessageDigest
+import java.util.Locale
 import org.json.JSONObject
 
 internal const val DRIVE_PROTECTION = "Drive Protection"
@@ -27,11 +30,13 @@ internal data class ProtectionIncident(
     val shutdownState: String,
     val active: Boolean,
     val shutdownReason: String = "",
+    val revision: Int = 1,
 )
 
 internal data class ProtectionDrive(
     val id: String, val model: String, val storage: List<String>, val risk: String, val temperature: Double?,
     val present: Boolean = true, val reason: String = "", val detail: String = "",
+    val name: String = "", val inventorySerial: String = "",
 )
 
 internal data class ProtectionReport(
@@ -69,12 +74,22 @@ internal fun decodeProtection(value: JSONObject): ProtectionReport {
             ProtectionIncident(id, row.optString("device_id"), row.optString("drive", "Physical drive").take(128),
                 row.storageNames(), reading(row), row.optString("detail").take(400), row.optLong("first_seen"),
                 row.optBoolean("acknowledged"), row.optLong("shutdown_at").takeIf { time -> time > 0 },
-                row.optString("shutdown_state"), row.optBoolean("active", true), row.optString("shutdown_reason").take(160))
+                row.optString("shutdown_state"), row.optBoolean("active", true), row.optString("shutdown_reason").take(160),
+                row.optInt("revision", 1).coerceAtLeast(1))
         }, (0 until devices.length()).map {
             val row = devices.getJSONObject(it)
             ProtectionDrive(row.optString("device_id", row.optString("id")), row.optString("model",
                 row.optString("drive", "Physical drive")).take(128), row.storageNames(), reading(row),
                 row.optDouble("temperature_celsius").takeIf { degrees -> degrees in -50.0..150.0 },
-                row.optBoolean("present", true), row.optString("reason").take(80), row.optString("detail").take(320))
+                row.optBoolean("present", true), row.optString("reason").take(80), row.optString("detail").take(320),
+                row.optString("name").take(48), row.optString("inventory_serial").take(64))
         })
+}
+
+internal fun ProtectionReport.driveFor(device: StorageDevice): ProtectionDrive? {
+    val serial = device.serial.trim().lowercase(Locale.ROOT)
+    if (serial.isBlank()) return null
+    val fingerprint = MessageDigest.getInstance("SHA-256").digest(serial.toByteArray(Charsets.UTF_8))
+        .joinToString("") { byte -> "%02x".format(byte.toInt() and 255) }
+    return devices.singleOrNull { it.present && it.name == device.name && it.inventorySerial == fingerprint }
 }

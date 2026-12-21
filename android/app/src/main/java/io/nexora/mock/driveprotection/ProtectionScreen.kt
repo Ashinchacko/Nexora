@@ -75,7 +75,7 @@ internal fun ProtectionScreen(
                     if (incident.acknowledged) MetricLabel("Warning ignored")
                     if (!incident.active) MetricLabel("Recorded incident")
                     when (incident.shutdownState) {
-                        "requested" -> MetricLabel("Orderly shutdown requested")
+                        "requested" -> MetricLabel(if (demo) "Simulated shutdown request" else "Orderly shutdown requested")
                         "dispatch_unconfirmed" -> MetricLabel("Shutdown request unconfirmed")
                         "deferred" -> MetricLabel("Shutdown deferred")
                         "pending" -> if (!incident.acknowledged && incident.active && incident.shutdownAt != null) {
@@ -125,7 +125,7 @@ internal fun ProtectionScreen(
                                 "sleeping" -> "Drive is in standby"
                                 "unsupported" -> "SMART is unsupported for this drive"
                                 "permission_denied" -> "The collector could not access this drive"
-                                "identity_unavailable" -> "The physical drive identity could not be verified"
+                                "identity_unavailable", "identity_unverified" -> "The physical drive identity could not be verified"
                                 else -> "A recent drive reading could not be verified"
                             })
                         }
@@ -140,7 +140,7 @@ internal fun ProtectionScreen(
                 ProtectionAction.Enable -> "A confirmed high-risk drive failure can shut down this server after the countdown."
                 ProtectionAction.Disable -> "Drive monitoring stays active. Automatic protective shutdowns will be disabled."
                 ProtectionAction.Acknowledge -> "Continuing to use this drive may result in data loss. Ignoring this incident cancels its pending shutdown when possible."
-                ProtectionAction.Restore -> "This incident can qualify for automatic protection again when the server verifies the failure."
+                ProtectionAction.Restore -> "This clears the acknowledgement. Previously attempted shutdowns stay recorded."
             }) },
             dismissButton = { MotionTextButton(onClick = { review = null }) { Text("Cancel") } },
             confirmButton = {
@@ -157,19 +157,36 @@ internal fun ProtectionDemoScreen(modifier: Modifier = Modifier) {
     var enabled by rememberSaveable { mutableStateOf(false) }
     var ignored by rememberSaveable { mutableStateOf(false) }
     val firstSeen = rememberSaveable { System.currentTimeMillis() / 1000 }
+    var observedAt by rememberSaveable { mutableLongStateOf(firstSeen) }
+    var shutdownAt by rememberSaveable { mutableStateOf<Long?>(null) }
+    var requested by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(shutdownAt) {
+        val deadline = shutdownAt ?: return@LaunchedEffect
+        delay((deadline * 1000 - System.currentTimeMillis()).coerceAtLeast(0))
+        requested = true
+        shutdownAt = null
+    }
+    val phase = when {
+        ignored -> "acknowledged"
+        requested -> "requested"
+        shutdownAt != null -> "pending"
+        else -> ""
+    }
     val example = ProtectionIncident("0123456789abcdef", "example", "Example RAID member", listOf("Example storage"),
-        "high", "The simulated SMART test reports a drive failure. Inspect and replace the affected drive.",
-        firstSeen, ignored, null, "", true)
-    ProtectionScreen(ProtectionReport(enabled, firstSeen, 120, listOf(example), listOf(
+        "high", "Simulated SMART failure. Inspect and replace the affected drive.", firstSeen, ignored,
+        shutdownAt, phase, true)
+    ProtectionScreen(ProtectionReport(enabled, observedAt, 120, listOf(example), listOf(
         ProtectionDrive("example", "Example RAID member", listOf("Example storage"), "high", 34.0),
         ProtectionDrive("example-two", "Example OS SSD", listOf("OS Drive"), "healthy", 29.0))),
         issue = null, busy = false, canAuthorize = true, selectedId = null, refresh = {},
         control = { action, _ ->
+            observedAt = System.currentTimeMillis() / 1000
             when (action) {
                 ProtectionAction.Enable -> enabled = true
                 ProtectionAction.Disable -> enabled = false
                 ProtectionAction.Acknowledge -> ignored = true
                 ProtectionAction.Restore -> ignored = false
             }
+            shutdownAt = (observedAt + 120).takeIf { enabled && !ignored && !requested }
         }, modifier = modifier, demo = true)
 }

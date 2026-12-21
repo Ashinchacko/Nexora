@@ -14,6 +14,22 @@ spec.loader.exec_module(host)
 
 
 class HostBoundary(unittest.TestCase):
+    def test_monitor_persists_a_countdown_without_a_phone_or_dispatching(self):
+        state = host.initial_state()
+        state["enabled"] = True
+        sample = {"identity": "a" * 32, "name": "sda", "model": "Fixture", "status": "Failing", "sampled_at": 900}
+        with (patch.object(host.os, "geteuid", return_value=0),
+              patch.object(host, "locked_state", return_value=contextlib.nullcontext((state, 2))),
+              patch.object(host, "timebase", return_value=(900, "boot", 800)),
+              patch.object(host, "observations", return_value=([sample], {"sda"}, [])),
+              patch.object(host, "save") as save, patch.object(host, "dispatch") as dispatch):
+            host.main(["monitor"])
+        incident = next(iter(state["incidents"].values()))
+        self.assertEqual(incident["shutdown_at"], 1020)
+        self.assertEqual(incident["shutdown_state"], "pending")
+        save.assert_called_once_with(state, 2)
+        dispatch.assert_not_called()
+
     def test_flag_is_explicit_and_attempt_is_recorded_before_dispatch(self):
         state = host.initial_state()
         state["enabled"] = True

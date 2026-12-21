@@ -138,21 +138,21 @@ def _eligible_evidence(state, incident, now, boot):
 
 def _schedule(state, now, boot, uptime):
     for entry in state["incidents"].values():
-        if not _eligible_evidence(state, entry, now, boot):
+        if uptime < BOOT_GRACE or not _eligible_evidence(state, entry, now, boot):
             if entry["shutdown_state"] in {"pending", "deferred"}:
                 _clear_pending(entry, "acknowledged" if entry["acknowledged"] else "none")
             continue
         if entry.get("scheduled_boot") != boot or entry["shutdown_state"] not in {"pending", "deferred"}:
-            delay = max(COUNTDOWN, BOOT_GRACE - uptime)
-            entry.update(shutdown_state="pending", shutdown_at=now + delay,
-                         due_uptime=uptime + delay, scheduled_boot=boot)
+            entry.update(shutdown_state="pending", shutdown_at=now + COUNTDOWN,
+                         due_uptime=uptime + COUNTDOWN, scheduled_boot=boot)
 
 
 def _evaluate_drive(state, sample, now, boot):
     identity = sample["identity"]
     device = state["devices"].setdefault(identity, {"id": identity, "counters": {}})
     device.update(name=sample.get("name", ""), drive=sample.get("model") or sample.get("name", "Drive"),
-                  storage=sample.get("storage") or [], present=True, missing_since=None)
+                  storage=sample.get("storage") or [], present=True, missing_since=None,
+                  inventory_serial=sample.get("inventory_serial", ""))
     at = sample.get("sampled_at")
     reason = sample.get("reason")
     fresh = type(at) is int and 0 <= now - at <= MAX_SAMPLE_AGE

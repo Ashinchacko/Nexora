@@ -37,23 +37,17 @@ internal fun ProvisionState.matchingDrive(device: StorageDevice): ProvisionDrive
 internal fun ProvisionDriveSummary(drive: ProvisionDrive, telemetry: StorageDevice? = null) {
     SectionTitle(drive.model.ifBlank { drive.device })
     Field("Device", drive.device)
-    Field("Serial", drive.serial.ifBlank { "Unavailable" })
-    Field("Identifier", drive.id)
-    Field("Raw capacity", formatBytes(drive.bytes))
-    Field("Signatures", drive.signatures.joinToString("\n").ifBlank { "None detected" })
-    Field("Mount status", drive.mounts.joinToString("\n").ifBlank { "Unmounted" })
-    if (telemetry != null) {
-        Field("Manufacturer", telemetry.vendor.ifBlank { "Unavailable" })
-        Field("Drive type", telemetry.kind.ifBlank { "Unavailable" })
-        Field("Connection", telemetry.transport.ifBlank { "Unavailable" })
-        Field("SMART health", telemetry.health?.status.orEmpty().ifBlank { "Unavailable" })
-    }
+    drive.serial.takeIf(String::isNotBlank)?.let { Field("Serial", it) }
+    Field("Capacity", formatBytes(drive.bytes))
+    Field("Status", if (drive.eligible) "Ready to use" else "In use")
+    if (drive.signatures.isNotEmpty()) MetricLabel("Existing data was detected.")
+    telemetry?.let { Field("Drive health", it.statusLabel) }
 }
 
 @Composable
 internal fun ProvisionDriveAction(drive: ProvisionDrive, onInitialize: (() -> Unit)?, onWipe: (() -> Unit)?) {
     if (!drive.eligible) {
-        MetricLabel(drive.reasons.joinToString(" · ").ifBlank { "This drive is in use." })
+        return
     } else {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MotionTextButton(onClick = { onInitialize?.invoke() }, enabled = onInitialize != null) {
@@ -142,42 +136,30 @@ internal fun ProvisionJobCard(
     }
     StorageCard(onClick = onOpen) {
         SectionTitle(job.name)
-        Field("Status", status)
-        if (job.isDeletion || job.isStorageRemoval || job.isWipe) {
-            Field("Operation", when {
-                job.isWipe -> "Wipe drive"
-                job.isStorageRemoval -> "Remove standalone storage"
-                else -> "Delete RAID array"
-            })
-            Field("Stage", deletionStageLabel(job.stage))
-            Field("Released drives", job.released.joinToString("\n").ifBlank { "None confirmed" })
-        } else if (job.isScrub) {
-            Field("Operation", "RAID scrub request")
-        } else stageLabel(job.stage)?.let { Field("Stage", it) }
-        Field(if (job.isWipe) "Device" else "Mount path", job.target)
-        job.fsid?.let { Field("Filesystem UUID", it) }
-        job.total?.let { Field("Total capacity", formatBytes(it)) }
-        job.available?.let { Field("Available", formatBytes(it)) }
-        job.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-        if (details) {
-            job.dataPath?.let { Field("File access path", it) }
-            val completed = when {
-                job.isDeletion || job.isStorageRemoval || job.isWipe ->
-                    job.completed.map(::deletionStageLabel).distinct()
-                job.isScrub -> emptyList()
-                else -> job.completed.mapNotNull(::stageLabel).distinct()
+        MetricLabel(listOfNotNull(status, (!fresh).takeIf { it }?.let { "Last known status" }).joinToString(" · "))
+        if (!details) {
+            if (job.status in setOf("queued", "running")) {
+                val stage = if (job.isDeletion || job.isStorageRemoval || job.isWipe) deletionStageLabel(job.stage)
+                    else stageLabel(job.stage)
+                stage?.let { MetricLabel(it) }
             }
-            if (completed.isNotEmpty()) Field("Completed stages", completed.joinToString("\n"))
-            if ((job.isDeletion || job.isStorageRemoval || job.isWipe) &&
-                job.status in setOf("partial", "failed", "interrupted")) {
-                Text("Review the server job before attempting recovery. Reconnecting only checks the recorded result.",
-                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-            } else if (job.formatStarted && job.status in setOf("partial", "failed", "interrupted")) {
-                Text("Formatting started. Review the server state before taking further action.",
-                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-            }
+            if (onOpen != null) MetricLabel("View result")
+            return@StorageCard
         }
-        if (!fresh) MetricLabel("Last known status")
+        if (job.isDeletion || job.isStorageRemoval || job.isWipe) {
+            Field("Stage", deletionStageLabel(job.stage))
+            if (job.released.isNotEmpty()) Field("Released drives", job.released.joinToString())
+        } else stageLabel(job.stage)?.let { Field("Stage", it) }
+        job.target.takeIf(String::isNotBlank)?.let { Field(if (job.isWipe) "Device" else "Mount location", it) }
+        job.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+        if ((job.isDeletion || job.isStorageRemoval || job.isWipe) &&
+            job.status in setOf("partial", "failed", "interrupted")) {
+            Text("Review the server job before attempting recovery. Reconnecting only checks the recorded result.",
+                color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        } else if (job.formatStarted && job.status in setOf("partial", "failed", "interrupted")) {
+            Text("Formatting started. Review the server state before taking further action.",
+                color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
     }
 }
 

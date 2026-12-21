@@ -3,9 +3,16 @@
 ## Before making changes
 
 - Read [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) completely, then read any more specific instructions for the affected area. Inspect only the relevant project structure and source. Reuse the documented architecture, feature status, mocks, and pending integrations; preserve working behavior and compatibility.
-- Nexora is an offline Android demo. Keep simulated telemetry and operations separate from real host activity. Do not add server connections, collect credentials, execute host commands, touch real disks or server files, or deploy workloads as part of demo work. See the handoff for feature-specific contracts and backend boundaries.
+- Keep the offline Android demo separate from paired server telemetry and operations. Do not add server connections, collect credentials, execute host commands, touch real disks or server files, or deploy workloads as part of demo work. See the handoff for feature-specific contracts and backend boundaries.
 - Maintain [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) for every change to Nexora, including follow-up fixes. Update it in the same change with the implementation and architecture, dependencies and permissions, data models and mock boundaries, pending integrations, known limitations, and actual build, test and device verification results. Replace superseded guidance and record anything still unverified before delivery.
 - For visual changes, verify the current design reference and shared tokens described in the handoff before styling feature screens. Preserve saved appearance values, native launcher/widget routes, and accessibility behavior.
+
+## Consumer interface policy
+
+- Nexora is a consumer-friendly home server manager. Put essential information and actions first. Use plain language, compact related sections, and consistent spacing and alignment.
+- Map backend records to deliberate UI models. Avoid repeated values and raw backend text. Put selected technical diagnostics on a separate page and reveal long identifiers on request with a copy action.
+- Use verified server values in live screens. Never hardcode screenshot names, device models, specifications or storage paths. Omit unsupported optional measurements and explicitly label important unknown states.
+- Preserve Nexora’s monochrome visual identity and keep demo data separate from live data.
 
 ## Model and agent selection
 

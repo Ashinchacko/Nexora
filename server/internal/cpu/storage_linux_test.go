@@ -38,6 +38,13 @@ func TestStorageInventoryAndSubvolumes(t *testing.T) {
 	if len(d.Filesystems) != 2 || len(d.Filesystems[0].Mounts) != 3 || !slices.Contains(d.Filesystems[0].Mounts, "/home path") || d.Filesystems[0].Profile != "data single" || len(d.Filesystems[1].Mounts) != 2 {
 		t.Fatal(d.Filesystems)
 	}
+	if len(d.PartitionDetails) != 2 || d.PartitionDetails[0].Name != "sdd1" ||
+		d.PartitionDetails[0].Type != "vfat" || *d.PartitionDetails[0].CapacityBytes != 512000 ||
+		!slices.Equal(d.PartitionDetails[1].Mounts, []string{"/", "/home path", "/var/log"}) ||
+		d.Filesystems[0].UUID != "testfs" {
+		t.Fatalf("partition and filesystem metadata: %+v, %+v", d.PartitionDetails, d.Filesystems)
+	}
+
 	for _, fs := range d.Filesystems {
 		if fs.TotalBytes == nil || *fs.TotalBytes <= 0 || *fs.UsedBytes+*fs.AvailableBytes > *fs.TotalBytes {
 			t.Fatal(fs)

@@ -26,6 +26,7 @@ type driveEvidence struct {
 	Name            string            `json:"name"`
 	DiskSeq         string            `json:"diskseq"`
 	Identity        string            `json:"identity,omitempty"`
+	InventorySerial string            `json:"inventory_serial,omitempty"`
 	Model           string            `json:"model,omitempty"`
 	Status          string            `json:"status"`
 	Reason          string            `json:"reason,omitempty"`
@@ -115,6 +116,10 @@ func makeEvidence(name, seq string, h *cpu.StorageHealth, data []byte, props map
 	// Keep identity consistent when SMART is unavailable or a drive is in standby.
 	e.Model = strings.ReplaceAll(props["ID_MODEL"], "_", " ")
 	e.Identity = stableIdentity(props["ID_MODEL"], props["ID_WWN"], props["ID_SERIAL_SHORT"])
+	if serial := strings.ToLower(strings.TrimSpace(props["ID_SERIAL_SHORT"])); serial != "" && e.Identity != "" {
+		sum := sha256.Sum256([]byte(serial))
+		e.InventorySerial = hex.EncodeToString(sum[:])
+	}
 	if json.Unmarshal(data, &raw) != nil || h.Reason != "" {
 		return e
 	}

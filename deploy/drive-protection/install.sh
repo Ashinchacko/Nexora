@@ -33,20 +33,31 @@ publish() {
         return 1
     fi
 }
-# Stop only the two oneshot monitors while replacing their fixed entry points.
-# A running shutdown dispatch is allowed to finish before any upgrade.
+# Stop the old timers and verify both workers are idle before replacing assets.
+# Restore previously running timers if an upgrade step fails.
+restore_timers=()
+restore_on_failure() {
+    local result=$?
+    if ((result != 0)) && (("${#restore_timers[@]}" != 0)); then
+        systemctl start "${restore_timers[@]}" || true
+    fi
+}
+trap restore_on_failure EXIT
 for timer in nexora-drive-protection.timer nexora-drive-protection-shutdown.timer; do
     if [[ -f /etc/systemd/system/$timer ]]; then
+        if systemctl is-active --quiet "$timer"; then
+            restore_timers+=("$timer")
+        fi
         systemctl stop "$timer"
     fi
 done
 for worker in nexora-drive-protection.service nexora-drive-protection-shutdown.service; do
-    if systemctl is-active --quiet "$worker"; then
-        printf 'Wait for %s to finish before updating.\n' "$worker" >&2
-        for timer in nexora-drive-protection.timer nexora-drive-protection-shutdown.timer; do
-            [[ ! -f /etc/systemd/system/$timer ]] || systemctl start "$timer"
-        done
-        exit 1
+    if [[ -f /etc/systemd/system/$worker ]]; then
+        active=$(systemctl show --property=ActiveState --value "$worker")
+        if [[ "$active" != inactive && "$active" != failed ]]; then
+            printf 'Wait for %s to finish before updating.\n' "$worker" >&2
+            exit 1
+        fi
     fi
 done
 for file in policy.py drive-protection.py; do
@@ -58,4 +69,5 @@ done
 systemctl daemon-reload
 systemctl enable --now nexora-drive-protection.timer nexora-drive-protection-shutdown.timer
 systemctl --no-block start nexora-drive-protection.service
+trap - EXIT
 printf '%s\n' 'Drive Protection monitoring is enabled. Automatic shutdown is off on new installations.'

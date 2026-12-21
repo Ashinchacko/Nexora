@@ -17,7 +17,7 @@ internal data class StorageDevice(
     val capacityBytes: Long? = null, val unallocatedBytes: Long? = null,
     val filesystems: List<StorageFilesystem> = emptyList(), val raid: StorageRaid? = null,
     val health: StorageHealth? = null, val read: Double? = null, val write: Double? = null,
-    val childIds: List<String> = emptyList(),
+    val childIds: List<String> = emptyList(), val partitions: List<StoragePartition> = emptyList(),
 ) {
     // The server deduplicates mounts by filesystem. Never infer used space from raw sectors.
     private fun sumMounted(field: (StorageFilesystem) -> Long?): Long? {
@@ -38,8 +38,9 @@ internal data class StorageDevice(
 
 internal data class StorageFilesystem(
     val type: String = "", val mounts: List<String> = emptyList(), val totalBytes: Long? = null,
-    val usedBytes: Long? = null, val availableBytes: Long? = null, val profile: String = "", val label: String = "",
+    val usedBytes: Long? = null, val availableBytes: Long? = null, val profile: String = "", val label: String = "", val uuid: String = "",
 )
+internal data class StoragePartition(val name: String, val type: String, val capacityBytes: Long?, val mounts: List<String>)
 internal data class StorageRaid(
     val uuid: String = "", val level: String = "", val state: String = "", val health: String = "",
     val syncAction: String = "", val configured: Int? = null, val active: Int? = null, val failed: Int? = null,
@@ -84,8 +85,9 @@ private fun JSONObject.device() = StorageDevice(
         val used = quantity("used_bytes")
         val available = quantity("available_bytes")
         require(total == null || (used ?: 0) <= total && (available ?: 0) <= total)
-        StorageFilesystem(text("type"), strings("mounts"), total, used, available, text("profile"), text("label"))
+        StorageFilesystem(text("type"), strings("mounts"), total, used, available, text("profile"), text("label"), text("uuid"))
     },
+    partitions = rows("partitions") { StoragePartition(getString("name"), text("type"), quantity("capacity_bytes"), strings("mounts")) },
     health = optJSONObject("health")?.run {
         StorageHealth(text("status"), measurement("temperature_c"), quantity("power_on_hours"),
             measurement("wear_percent"), text("warning"), text("reason"))

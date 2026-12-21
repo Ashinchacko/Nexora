@@ -22,8 +22,7 @@ internal fun dashboardSelection(host: DemoState, s: RaidState, spaces: List<Spac
 /** Never infer filesystem usage from raw disk size, partition tables or another member. */
 internal fun liveSpaces(devices: List<StorageDevice>): List<Space> = devices.map { device ->
     val status = device.statusLabel
-    val detail = listOfNotNull(device.filesystems.singleOrNull()?.mounts?.firstOrNull()?.takeIf { device.isBtrfsPool } ?: device.identifier, device.raid?.level?.ifBlank { null } ?: device.kind.ifBlank { null },
-        "System".takeIf { device.system }, status).joinToString(" · ")
+    val detail = listOfNotNull(device.raid?.level?.ifBlank { null } ?: device.kind.ifBlank { null }, status).joinToString(" · ")
     val total = device.fsTotal
     val used = device.fsUsed?.takeIf { total != null && it in 0L..total }
     val available = device.fsAvailable?.takeIf { total != null && used != null && it in 0L..(total - used) }
@@ -42,20 +41,7 @@ internal fun dashboardLogicalSpaces(devices: List<StorageDevice>): List<Space> {
     return liveSpaces(devices).mapNotNull { space ->
         val device = space.device ?: return@mapNotNull null
         if (device.raid == null && device.id in memberIds) return@mapNotNull null
-        val mounted = device.filesystems.filter { it.mounts.isNotEmpty() }
-        if (mounted.isEmpty() && device.raid == null) return@mapNotNull null
-        val primary = mounted.firstOrNull { "/" in it.mounts }
-            ?: mounted.firstOrNull { fs -> fs.mounts.any { it.startsWith("/Storage/") } }
-            ?: mounted.firstOrNull()
-        val mountName = primary?.mounts?.firstOrNull { it.startsWith("/Storage/") }
-            ?.removePrefix("/Storage/")?.substringBefore('/')?.takeIf(String::isNotBlank)
-        val name = when {
-            primary?.mounts?.contains("/") == true -> "OS Drive"
-            !primary?.label.isNullOrBlank() -> primary?.label
-            mountName != null -> mountName
-            device.raid != null -> "RAID storage"
-            else -> device.model.takeUnless { it.isBlank() || it == device.name } ?: "Mounted storage"
-        }.orEmpty().replace('_', ' ').trim()
-        space.copy(name = name, detail = "")
-    }.sortedByDescending { it.name == "OS Drive" }
+        if (device.filesystems.none { it.mounts.isNotEmpty() } && device.raid == null) return@mapNotNull null
+        space.copy(name = device.presentationName(devices), detail = "")
+    }.sortedByDescending { space -> space.device?.primaryFilesystem?.mounts?.contains("/") == true }
 }

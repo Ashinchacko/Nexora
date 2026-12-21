@@ -98,6 +98,7 @@ import io.nexora.mock.driveprotection.DriveProtectionConnection
 import io.nexora.mock.driveprotection.ProtectionDemoScreen
 import io.nexora.mock.driveprotection.ProtectionScreen
 import io.nexora.mock.driveprotection.protectionId
+import io.nexora.mock.raid.ui.StorageDemoScreen
 import io.nexora.mock.raid.provision.StorageProvisioning
 import io.nexora.mock.widgets.WidgetRefresh
 import kotlinx.coroutines.Dispatchers
@@ -643,8 +644,7 @@ internal fun NexoraApp(
     val inspected = route.substringAfter(':')
     val title = when {
         protectionVisible -> DRIVE_PROTECTION
-        route.startsWith("drive:") -> raid.devices.find { it.id == inspected }?.let { it.model.ifBlank { it.name } } ?: "Drive"
-        route.startsWith("array:") -> raid.devices.find { it.id == inspected }?.name ?: "RAID array"
+        route.startsWith("drive:") || route.startsWith("array:") -> "Storage"
         route.startsWith("unit:") -> inspected
         route.startsWith("metric:") -> MonitorResource.valueOf(inspected).title
         else -> route
@@ -705,7 +705,8 @@ internal fun NexoraApp(
                             val tools = listOf("Settings" to "Appearance & settings", "Account" to "Server connection",
                                 "Backup" to "Backup", "Updates" to "Updates", "Reference snapshot" to "Bundled snapshot") +
                                 if (development) listOf("Certificates demo" to "Certificates demo",
-                                    DRIVE_PROTECTION_DEMO to DRIVE_PROTECTION_DEMO) else emptyList()
+                                    "Storage demo" to "Storage demo", DRIVE_PROTECTION_DEMO to DRIVE_PROTECTION_DEMO)
+                                else emptyList()
                             tools.forEach { (next, label) ->
                                 DropdownMenuItem(text = { Text(label) }, onClick = { toolsMenu = false; open(next) })
                             }
@@ -859,6 +860,8 @@ internal fun NexoraApp(
                         RaidStorageScreen(
                             raid, Modifier.weight(1f), inspected.takeIf { route != "Storage" }, ::inspectStorage,
                             onPerformance = { performance.value = it },
+                            protection = protection.report.takeIf { protection.issue == null },
+                            onProtectionIncident = { id -> open("$DRIVE_PROTECTION:$id") },
                             provision = provisionState, provisionAccount = provisionState.account,
                             refreshProvision = provisioning::refresh,
                             submitProvision = { plan ->
@@ -958,6 +961,7 @@ internal fun NexoraApp(
                         onPassword = updatesModel::providePassword)
                     route == "Reference snapshot" -> ReferenceSnapshotScreen(state.snapshot, model::reload, content)
                     route == "Certificates demo" && development -> CertificateManagerScreen(content, demo = true)
+                    route == "Storage demo" && development -> StorageDemoScreen(content)
                 }
             }
         }
