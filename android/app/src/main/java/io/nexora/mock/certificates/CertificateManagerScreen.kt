@@ -1,20 +1,26 @@
 package io.nexora.mock.certificates
 
-import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -25,26 +31,22 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
-import io.nexora.mock.R
+import io.nexora.mock.design.MotionIconButton
+import io.nexora.mock.apps.store.storeLineVector
 import io.nexora.mock.backup.BackupAdministratorDialog
 import io.nexora.mock.design.MetricLabel
-import io.nexora.mock.design.MotionOutlinedButton
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.SectionTitle
-import io.nexora.mock.monitoring.MonitorPanel
-import io.nexora.mock.monitoring.stampLabel
-import java.time.Duration
-import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -69,8 +71,16 @@ internal fun CertificateManagerScreen(
     var pendingId by remember(identity) { mutableStateOf(identity?.let { receipts.getString(it, null) }?.takeIf(receiptId::matches)) }
     var absentReads by remember(identity) { mutableIntStateOf(0) }
     var error by remember(identity) { mutableStateOf<String?>(null) }
-    var selected by remember(identity) { mutableStateOf<String?>(null) }
-    var showCa by remember(identity) { mutableStateOf(false) }
+    var selected by rememberSaveable(identity) { mutableStateOf<String?>(null) }
+    var showCa by rememberSaveable(identity) { mutableStateOf(false) }
+    var showTrust by remember(identity) { mutableStateOf(false) }
+    val snackbar = remember(identity) { SnackbarHostState() }
+    fun feedback(message: String) {
+        scope.launch {
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showSnackbar(message)
+        }
+    }
     var confirmation by remember(identity) { mutableStateOf<Pair<String, CertificateEndpoint?>?>(null) }
     var prompt by remember(identity) { mutableStateOf<CompletableDeferred<CharArray?>?>(null) }
     var loading by remember(identity) { mutableStateOf(false) }
@@ -91,7 +101,7 @@ internal fun CertificateManagerScreen(
                     }
                 }
             }
-            if (result.isFailure) error = "Could not export the public certificate."
+            if (result.isFailure) feedback("Could not save the public CA certificate.")
         }
     }
     fun savePublic(certificate: PublicCertificate, name: String) {
@@ -106,6 +116,7 @@ internal fun CertificateManagerScreen(
         if (id != null && (matching?.active == false || absentReads >= 2)) {
             pendingId = null
             identity?.let { receipts.edit().remove(it).apply() }
+            feedback(matching?.let(::certificateResultMessage) ?: "The operation could not be found on the server.")
         }
     }
     LaunchedEffect(target, demo, refresh) {
@@ -135,6 +146,7 @@ internal fun CertificateManagerScreen(
         if (submitting) return
         if (demo) {
             snapshot = simulateCertificate(snapshot ?: demoCertificates(), action, endpoint?.id)
+            feedback(certificateResultMessage(CertificateJob("", action, "succeeded", endpoint?.id, "", 0)))
             return
         }
         val connection = target ?: return
@@ -174,117 +186,111 @@ internal fun CertificateManagerScreen(
     }
     val apps = snapshot?.apps.orEmpty()
     val app = apps.firstOrNull { it.id == selected }
-    val secured = apps.count { it.endpoints.any(CertificateEndpoint::secured) }
-    val job = snapshot?.jobs?.maxByOrNull(CertificateJob::updatedAt)
-    val busy = submitting || pendingId != null || job?.active == true
+    val job = snapshot?.jobs.orEmpty().filter(CertificateJob::active).maxByOrNull(CertificateJob::updatedAt)
+    val busy = submitting || pendingId != null || job != null
     val online = demo || target != null && snapshot != null && error == null
-    BackHandler(enabled = showCa || selected != null) { showCa = false; selected = null }
-    LazyColumn(modifier, contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                SectionTitle(if (showCa) "Certificate authority" else app?.name ?: "Certificates")
-                if (showCa || selected != null) MotionTextButton(onClick = { showCa = false; selected = null }) { Text("Back") }
-                else MotionTextButton(onClick = { refresh++ }, enabled = target != null && !loading && !submitting) {
-                    Text(if (loading) "Refreshing" else "Refresh")
-                }
-            }
-        }
-        error?.let { message -> item { MetricLabel(message) } }
-        job?.let { receipt -> item {
-            MetricLabel(when {
-                receipt.active -> receipt.stage.ifBlank { "Certificate operation in progress" }
-                receipt.state in setOf("completed", "succeeded") -> "Certificate operation completed"
-                else -> receipt.error.ifBlank { "Certificate operation failed" }
-            })
-        } }
-        if (target == null && !demo) item { MetricLabel("Pair a server with native SSH to manage certificates.") }
-        if (showCa) item {
-            MonitorPanel {
-                val ca = snapshot?.ca
-                if (ca == null) MetricLabel("The server has no application CA report.")
-                else {
-                    CertificateFields(ca)
-                    MetricLabel("Verify the SHA-256 fingerprint before installing the exported CA on a trusted device. Android apps may use different trust settings.")
-                    MotionOutlinedButton(onClick = { savePublic(ca, "nexora-application-ca.crt") }, enabled = ca.pem != null) {
-                        Text("Export public CA")
-                    }
-                    ca.pem?.let { pem ->
-                        MotionTextButton(onClick = {
-                            val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, pem)
-                            context.startActivity(Intent.createChooser(share, null))
-                        }) { Text("Share public CA") }
-                    }
-                    val hasRoutes = apps.any { application -> application.endpoints.any(CertificateEndpoint::managed) }
-                    MotionTextButton(onClick = { confirmation = "rotate" to null }, enabled = online && !busy && !hasRoutes) {
-                        Text("Rotate CA")
-                    }
-                    if (hasRoutes) MetricLabel("Remove managed HTTPS routes before rotating the CA.")
-                }
-            }
-        } else if (app != null) {
-            items(app.endpoints, key = CertificateEndpoint::id) { endpoint ->
-                MonitorPanel {
-                    SectionTitle("Host port " + endpoint.hostPort)
-                    MetricLabel(endpoint.label)
-                    if (endpoint.binding.isNotBlank()) MetricLabel("Host binding " + endpoint.binding)
-                    if (endpoint.containerPort > 0) MetricLabel("Container port " + endpoint.containerPort)
-                    if (endpoint.exposed) MetricLabel("The upstream accepts direct connections. Review a loopback-only binding in the application’s deployment settings.")
-                    endpoint.certificate?.let { CertificateFields(it) }
-                    if (endpoint.managed) MetricLabel(if (endpoint.autoRenew) "Automatic renewal enabled" else "Manual renewal only")
-                    endpoint.url?.let { url ->
-                        MetricLabel(url)
-                        if (endpoint.managed) MetricLabel("The client device must trust this server’s application CA to open the URL.")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            MotionOutlinedButton(onClick = { runCatching { uriHandler.openUri(url) } },
-                                enabled = !demo && endpoint.secured) { Text("Open") }
-                            MotionTextButton(onClick = { clipboard.setText(AnnotatedString(url)) }) { Text("Copy URL") }
-                        }
-                    }
-                    endpoint.certificate?.takeIf { it.pem != null }?.let { leaf ->
-                        MotionTextButton(onClick = { savePublic(leaf, "nexora-application.crt") }) { Text("Export public certificate") }
-                    }
-                    EndpointActions(endpoint, online && !busy) { action -> confirmation = action to endpoint }
-                    if (endpoint.managed) MotionTextButton(onClick = { confirmation = "remove" to endpoint },
-                        enabled = online && !busy) { Text("Remove HTTPS") }
-                }
-            }
-        } else {
+    fun back() { showCa = false; selected = null }
+    BackHandler(enabled = showCa || selected != null, onBack = ::back)
+    Box(modifier) {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp,
+            top = 6.dp, bottom = 72.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             item {
-                MonitorPanel {
-                    if (snapshot != null) MetricLabel("%d detected · %d secured · %d unsecured".format(apps.size, secured, apps.size - secured))
-                    MotionOutlinedButton(onClick = { showCa = true }) { Text("Certificate authority") }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        SectionTitle(if (showCa) "Certificate authority" else app?.name ?: "Certificates")
+                    }
+                    if (showCa || selected != null) MotionTextButton(onClick = ::back) { Text("Back") }
+                    else MotionIconButton(onClick = { refresh++ }, enabled = (target != null || demo) && !loading && !submitting) {
+                        if (loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        else Icon(certificateRefresh, contentDescription = "Refresh certificates")
+                    }
                 }
             }
-            if (snapshot != null && apps.isEmpty()) item { MetricLabel("No web applications detected.") }
-            items(apps, key = CertificateApp::id) { application ->
-                val endpoint = application.endpoints.singleOrNull()
-                MonitorPanel {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(painterResource(R.drawable.ic_apps_container), null, Modifier.size(26.dp))
-                        Column {
-                            SectionTitle(application.name)
-                            MetricLabel(endpoint?.let { "Port %d · %s".format(it.hostPort, it.label) }
-                                ?: "%d web endpoints".format(application.endpoints.size))
+            error?.let { item { MetricLabel(it) } }
+            if (busy) item {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    MetricLabel(when (job?.action) {
+                        "renew" -> "Renewing certificate…"
+                        "remove" -> "Deleting certificate…"
+                        "enable" -> "Enabling HTTPS…"
+                        "rotate" -> "Updating certificate authority…"
+                        else -> if (submitting) "Authorizing operation…" else "Checking operation status…"
+                    })
+                }
+            }
+            if (target == null && !demo) item { MetricLabel("Pair a server with native SSH to manage certificates.") }
+            when {
+                showCa -> item {
+                    val ca = snapshot?.ca
+                    if (ca == null) MetricLabel("The server has no application CA report.")
+                    else {
+                        val managed = apps.sumOf { application -> application.endpoints.count(CertificateEndpoint::managed) }
+                        AuthorityCard(ca, managed, demo, online && !busy, { showTrust = true },
+                            { confirmation = "rotate" to null })
+                    }
+                }
+                app != null -> {
+                    items(app.endpoints, key = CertificateEndpoint::id) { endpoint ->
+                        EndpointDetails(app, endpoint, demo, open = { url ->
+                            runCatching { uriHandler.openUri(url) }.onFailure { feedback("Could not open the application URL.") }
+                        }, copy = { url ->
+                            clipboard.setText(AnnotatedString(url))
+                            feedback("URL copied")
+                        })
+                    }
+                    if (app.endpoints.isEmpty()) item { MetricLabel("No web endpoints detected.") }
+                }
+                else -> {
+                    if (snapshot != null && apps.isEmpty()) item { MetricLabel("No web applications detected.") }
+                    items(apps, key = CertificateApp::id) { application ->
+                        ApplicationCertificateCard(application, online && !busy,
+                            onOpen = { selected = application.id },
+                            onAction = { action, endpoint -> confirmation = action to endpoint })
+                    }
+                    item {
+                        MotionTextButton(onClick = { showCa = true }, enabled = snapshot != null) {
+                            Text("Certificate authority")
                         }
                     }
-                    if (endpoint != null) EndpointActions(endpoint, online && !busy) { action -> confirmation = action to endpoint }
-                    MotionTextButton(onClick = { selected = application.id }) { Text("View details") }
                 }
             }
         }
+        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
     }
     confirmation?.let { (action, endpoint) ->
-        val (title, body) = when (action) {
-            "enable" -> "Enable private HTTPS?" to ("Create a private HTTPS URL for host port " + endpoint?.hostPort + ".")
-            "renew" -> "Renew certificate?" to "Replace this application’s certificate and keep its private URL."
-            "remove" -> "Remove private HTTPS?" to "This application’s managed private HTTPS URL will stop working."
-            else -> "Rotate application CA?" to "Clients will need to install the new public application CA."
+        val name = apps.firstOrNull { application -> application.endpoints.any { it.id == endpoint?.id } }?.name
+            ?: "the application"
+        val (title, body, button) = when (action) {
+            "enable" -> Triple("Enable HTTPS for $name?", "Create a private HTTPS URL for $name on application port ${endpoint?.hostPort}.", "Enable HTTPS")
+            "renew" -> Triple("Renew $name certificate?", "Renew the certificate and verify the existing private HTTPS URL.", "Renew")
+            "remove" -> Triple("Delete $name certificate?",
+                "This will remove HTTPS access for $name. Your application, photos, videos and database will not be deleted.",
+                "Delete certificate")
+            else -> Triple("Rotate application CA?", "Clients will need to install the new public application CA.", "Rotate CA")
         }
         NexoraDialog(
             onDismissRequest = { confirmation = null }, title = { Text(title) }, text = { Text(body) },
-            confirmButton = { MotionTextButton(onClick = { submit(action, endpoint) }) { Text("Confirm") } },
+            confirmButton = { MotionTextButton(onClick = { submit(action, endpoint) }, enabled = online && !busy) {
+                Text(button, color = if (action == "remove") MaterialTheme.colorScheme.error else Color.Unspecified)
+            } },
             dismissButton = { MotionTextButton(onClick = { confirmation = null }) { Text("Cancel") } },
         )
+    }
+    if (showTrust) snapshot?.ca?.let { ca ->
+        NexoraDialog(onDismissRequest = { showTrust = false }, title = { Text("Trust this server") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Save the public CA certificate and compare its fingerprint with the one on your server.")
+                    MetricLabel(ca.fingerprint)
+                    Text("In Android Settings, search for Install a certificate, choose CA certificate, then select the saved file. On another device, use its certificate trust settings.")
+                    if (demo) MetricLabel("Preview data. No certificate will be installed.")
+                }
+            },
+            confirmButton = { MotionTextButton(onClick = { savePublic(ca, "nexora-application-ca.crt") },
+                enabled = !demo && ca.pem != null) { Text("Save public CA") } },
+            dismissButton = { MotionTextButton(onClick = { showTrust = false }) { Text("Close") } })
     }
     prompt?.let { request ->
         BackupAdministratorDialog(target?.account, { answer ->
@@ -293,23 +299,13 @@ internal fun CertificateManagerScreen(
     }
 }
 
-@Composable
-private fun EndpointActions(endpoint: CertificateEndpoint, enabled: Boolean, request: (String) -> Unit) {
-    if (endpoint.managed || endpoint.canEnable) MotionOutlinedButton(
-        onClick = { request(if (endpoint.managed) "renew" else "enable") }, enabled = enabled,
-    ) { Text(if (endpoint.managed) "Renew" else "Enable HTTPS") }
-}
-
-@Composable
-private fun CertificateFields(certificate: PublicCertificate) {
-    if (certificate.subject.isNotBlank()) MetricLabel("Subject " + certificate.subject)
-    if (certificate.issuer.isNotBlank()) MetricLabel("Issuer " + certificate.issuer)
-    if (certificate.names.isNotEmpty()) MetricLabel("Subject alternative names " + certificate.names.joinToString())
-    certificate.notBefore?.let { MetricLabel("Valid from " + stampLabel.format(it)) }
-    certificate.notAfter?.let {
-        MetricLabel("Expires " + stampLabel.format(it))
-        val days = Duration.between(Instant.now(), it).toDays()
-        if (days >= 0) MetricLabel("$days days remaining")
-    }
-    if (certificate.fingerprint.isNotBlank()) MetricLabel("SHA-256 " + certificate.fingerprint)
+private val certificateRefresh = storeLineVector("Refresh") {
+    moveTo(20f, 11f)
+    curveTo(19.5f, 6.7f, 16.1f, 4f, 12f, 4f)
+    curveTo(7.6f, 4f, 4f, 7.6f, 4f, 12f)
+    curveTo(4f, 16.4f, 7.6f, 20f, 12f, 20f)
+    curveTo(15.4f, 20f, 18.2f, 17.9f, 19.5f, 15f)
+    moveTo(20f, 5f)
+    lineTo(20f, 11f)
+    lineTo(14f, 11f)
 }
