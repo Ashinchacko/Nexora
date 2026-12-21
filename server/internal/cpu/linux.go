@@ -201,7 +201,7 @@ func (r *Reader) readCPUTemperatures() map[string]float64 {
 		dir := filepath.Join(hwmon, entry.Name())
 		switch readText(filepath.Join(dir, "name")) {
 		case "coretemp":
-			sensors = append(sensors, intelPackageTemperatures(dir)...)
+			sensors = append(sensors, intelTemperatures(dir)...)
 		case "k10temp":
 			// The k10temp ABI assigns Tdie to temp2 and Tctl to temp1.
 			// Tctl may include a fan-control offset.
@@ -214,7 +214,7 @@ func (r *Reader) readCPUTemperatures() map[string]float64 {
 	}
 	hasPackage := false
 	for _, sensor := range sensors {
-		if sensor.label != "Tctl" {
+		if cpuTemperatureSource(sensor.label) == "package" {
 			hasPackage = true
 			break
 		}
@@ -253,8 +253,8 @@ func (r *Reader) readCPUTemperatures() map[string]float64 {
 	return temperatures
 }
 
-func intelPackageTemperatures(dir string) []cpuTemperature {
-	var packages []cpuTemperature
+func intelTemperatures(dir string) []cpuTemperature {
+	var sensors []cpuTemperature
 	entries, _ := os.ReadDir(dir)
 	for _, entry := range entries {
 		base, hasSuffix := strings.CutSuffix(entry.Name(), "_label")
@@ -262,14 +262,16 @@ func intelPackageTemperatures(dir string) []cpuTemperature {
 			continue
 		}
 		label := readText(filepath.Join(dir, entry.Name()))
-		if _, ok := numberedCPUName(label, "Package id "); !ok {
+		_, packageLabel := numberedCPUName(label, "Package id ")
+		_, coreLabel := numberedCPUName(label, "Core ")
+		if !packageLabel && !coreLabel {
 			continue
 		}
 		if value, ok := readCelsius(filepath.Join(dir, base+"_input")); ok {
-			packages = append(packages, cpuTemperature{label, filepath.Base(dir), value})
+			sensors = append(sensors, cpuTemperature{label, filepath.Base(dir), value})
 		}
 	}
-	return packages
+	return sensors
 }
 
 func numberedCPUName(name, prefix string) (int, bool) {

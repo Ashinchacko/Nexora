@@ -148,7 +148,7 @@ func TestReaderLinuxPackageTemperatureSelection(t *testing.T) {
 		"sys/class/thermal/thermal_zone0/temp": "76000\n",
 	})
 	got := NewReader(root).readCPUTemperatures()
-	want := map[string]float64{"Package id 0": 50.375, "Package id 1": 61, "Tdie": 58, "Tctl": 52}
+	want := map[string]float64{"Package id 0": 50.375, "Core 0": 99, "Package id 1": 61, "Tdie": 58, "Tctl": 52}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got temperatures %v, want %v", got, want)
 	}

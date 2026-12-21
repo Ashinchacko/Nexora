@@ -1,0 +1,22 @@
+[Unit]
+Description=Collect sanitized temperatures and health for physical drives
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Group=nexora
+ExecStart=/usr/local/bin/nexora-smart
+TimeoutStartSec=4min
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RuntimeDirectory=nexora-smart
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_SYS_RAWIO CAP_SYS_ADMIN

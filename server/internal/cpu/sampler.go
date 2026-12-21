@@ -2,6 +2,7 @@ package cpu
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -18,12 +19,15 @@ const (
 )
 
 type Snapshot struct {
-	TimestampMS               int64       `json:"timestamp_ms"`
-	UtilizationPercent        *float64    `json:"utilization_percent"`
-	PackageTemperatureCelsius *float64    `json:"package_temperature_celsius"`
-	Processor                 Processor   `json:"processor"`
-	LoadAverage               LoadAverage `json:"load_average"`
-	Threads                   []Thread    `json:"threads"`
+	TimestampMS               int64              `json:"timestamp_ms"`
+	UtilizationPercent        *float64           `json:"utilization_percent"`
+	PackageTemperatureCelsius *float64           `json:"package_temperature_celsius"`
+	TemperatureCelsius        *float64           `json:"temperature_celsius"`
+	TemperatureSource         string             `json:"temperature_source,omitempty"`
+	ThermalSensors            map[string]float64 `json:"thermal_sensors,omitempty"`
+	Processor                 Processor          `json:"processor"`
+	LoadAverage               LoadAverage        `json:"load_average"`
+	Threads                   []Thread           `json:"threads"`
 }
 
 type Processor struct {
@@ -54,6 +58,7 @@ type Sample struct {
 	TimestampMS               int64    `json:"timestamp_ms"`
 	UtilizationPercent        *float64 `json:"utilization_percent"`
 	PackageTemperatureCelsius *float64 `json:"package_temperature_celsius"`
+	TemperatureCelsius        *float64 `json:"temperature_celsius"`
 }
 
 type MemoryHistory struct {
@@ -70,6 +75,7 @@ type MemorySample struct {
 type observation struct {
 	timestampMS              int64
 	utilization, temperature *float64
+	packageTemperature       *float64
 	used, swapUsed           *int64
 	network                  []networkObservation
 	disks                    []diskPoint
@@ -196,9 +202,13 @@ func (s *Sampler) sample() {
 		return
 	}
 
+	temperature, source := cpuTemperatureReading(reading.Temperatures)
 	snapshot := Snapshot{
 		TimestampMS:               nowMS,
 		PackageTemperatureCelsius: hottestPackage(reading.Temperatures),
+		TemperatureCelsius:        temperature,
+		TemperatureSource:         source,
+		ThermalSensors:            maps.Clone(reading.Temperatures),
 		Processor: Processor{
 			PhysicalCores:       copyValue(reading.PhysicalCores),
 			LogicalThreads:      len(reading.CPUs),
@@ -234,7 +244,8 @@ func (s *Sampler) sample() {
 	s.previous = Reading{Total: reading.Total, CPUs: reading.CPUs, Temperatures: reading.Temperatures}
 	s.current = snapshot
 	point.utilization = snapshot.UtilizationPercent
-	point.temperature = snapshot.PackageTemperatureCelsius
+	point.temperature = snapshot.TemperatureCelsius
+	point.packageTemperature = snapshot.PackageTemperatureCelsius
 	s.append(point)
 }
 
@@ -259,9 +270,38 @@ func utilization(previous, current [8]uint64) *float64 {
 }
 
 func hottestPackage(temperatures map[string]float64) *float64 {
+	return hottestTemperature(temperatures, "package")
+}
+
+func cpuTemperatureSource(label string) string {
+	if prefix, _, ok := strings.Cut(label, " ("); ok {
+		label = prefix
+	}
+	switch {
+	case strings.HasPrefix(label, "Package id "), label == "Tdie",
+		strings.ReplaceAll(strings.ToLower(label), "_", "-") == "x86-pkg-temp":
+		return "package"
+	case strings.HasPrefix(label, "Core "):
+		return "core"
+	case cpuThermalType.MatchString(strings.ReplaceAll(strings.ToLower(label), "_", "-")):
+		return "thermal_zone"
+	}
+	return ""
+}
+
+func cpuTemperatureReading(temperatures map[string]float64) (*float64, string) {
+	for _, source := range []string{"package", "core", "thermal_zone"} {
+		if value := hottestTemperature(temperatures, source); value != nil {
+			return value, source
+		}
+	}
+	return nil, ""
+}
+
+func hottestTemperature(temperatures map[string]float64, source string) *float64 {
 	var hottest *float64
 	for label, temperature := range temperatures {
-		if label == "Tctl" || strings.HasPrefix(label, "Tctl (") {
+		if cpuTemperatureSource(label) != source {
 			continue
 		}
 		if hottest == nil || temperature > *hottest {
@@ -285,6 +325,8 @@ func (s *Sampler) Current() Snapshot {
 	s.mu.RUnlock()
 	current.UtilizationPercent = copyValue(current.UtilizationPercent)
 	current.PackageTemperatureCelsius = copyValue(current.PackageTemperatureCelsius)
+	current.TemperatureCelsius = copyValue(current.TemperatureCelsius)
+	current.ThermalSensors = maps.Clone(current.ThermalSensors)
 	current.Processor.Model = copyValue(current.Processor.Model)
 	current.Processor.PhysicalCores = copyValue(current.Processor.PhysicalCores)
 	current.Processor.BaseFrequencyMHz = copyValue(current.Processor.BaseFrequencyMHz)
@@ -329,15 +371,30 @@ func (s *Sampler) append(point observation) {
 }
 
 func (s *Sampler) History(rangeName string) (History, bool) {
-	endMS, points, ok := historyPoints(s, rangeName, func(point observation) (*float64, *float64) {
-		return point.utilization, point.temperature
-	})
-	if !ok {
+	window := rangeDuration(rangeName)
+	if window == 0 {
 		return History{}, false
 	}
+	packageTemperatures := make(map[int64]*float64)
+	s.mu.RLock()
+	endMS, points := historyWindow(s, window, 0, func(point observation) (*float64, *float64) {
+		if point.packageTemperature != nil {
+			packageTemperatures[point.timestampMS] = point.packageTemperature
+		}
+		return point.utilization, point.temperature
+	})
+	s.mu.RUnlock()
+	points = downsample(points)
 	samples := make([]Sample, len(points))
 	for i, point := range points {
-		samples[i] = Sample{point.timestampMS, copyValue(point.first), copyValue(point.second)}
+		samples[i] = Sample{
+			TimestampMS:        point.timestampMS,
+			UtilizationPercent: copyValue(point.first),
+			TemperatureCelsius: copyValue(point.second),
+		}
+		if point.second != nil {
+			samples[i].PackageTemperatureCelsius = copyValue(packageTemperatures[point.timestampMS])
+		}
 	}
 	return History{TimestampMS: endMS, Samples: samples}, true
 }

@@ -82,12 +82,10 @@ private data class StorageFractions(val used: Float, val available: Float, val u
                 Text("$name ▾", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
             }
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            spaces.forEach { item -> DropdownMenuItem(text = { Column {
-                Text(item.name)
-                MetricLabel(item.detail)
-                item.device?.let { MetricLabel("${it.id} · ${formatBytes(it.capacityBytes)}") }
-            } }, onClick = { menu = false; onSelection(item.id) }) }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, modifier = Modifier.heightIn(max = 320.dp)) {
+            spaces.forEach { item ->
+                DropdownMenuItem(text = { Text(item.name) }, onClick = { menu = false; onSelection(item.id) })
+            }
         }
     }
 }

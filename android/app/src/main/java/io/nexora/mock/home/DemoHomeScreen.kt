@@ -1,7 +1,6 @@
 package io.nexora.mock.home
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -20,29 +19,24 @@ import io.nexora.mock.MemoryUiState
 import io.nexora.mock.NetworkUiState
 import io.nexora.mock.StorageUiState
 import io.nexora.mock.R
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import io.nexora.mock.demo.*
 import io.nexora.mock.design.*
 import io.nexora.mock.monitoring.*
 import io.nexora.mock.auth.PairedConnection
 import kotlinx.coroutines.delay
-import io.nexora.mock.raid.ui.displayName
-import io.nexora.mock.raid.ui.statusLabel
-import io.nexora.mock.raid.ui.identifier
+import io.nexora.mock.updates.UpdateConnection
 import io.nexora.mock.updates.SystemUpdatesState
-import io.nexora.mock.updates.homeNotice
 
-internal enum class HomeAction { Services, Certificates, Apps, Logs, Terminal, Files, Power, Storage, Backup, Updates, FailedServices, Host }
+internal enum class HomeAction { Services, Certificates, Apps, Logs, Terminal, Files, Power, Storage, Backup, Updates, AppUpdates, FailedServices, Host }
 
 @Composable
-internal fun HomeScreen(state: DemoState, connection: PairedConnection, network: NetworkUiState, storageId: String,
+internal fun HomeScreen(connection: PairedConnection, network: NetworkUiState, storageId: String,
                        onStorageId: (String) -> Unit, onResource: (MonitorResource) -> Unit,
                        onAction: (HomeAction) -> Unit, modifier: Modifier = Modifier, raid: StorageUiState, inspectStorage: (String) -> Unit,
                        cpu: CpuUiState, memory: MemoryUiState, systemUpdates: SystemUpdatesState = SystemUpdatesState(),
-                       backupAlert: String? = null) {
-    val spaces = remember(raid.devices) { liveSpaces(raid.devices) }
+                       applicationUpdates: Int? = null, applicationUpdatesComplete: Boolean = false) {
+    val spaces = remember(raid.devices) { dashboardLogicalSpaces(raid.devices) }
     val space = liveSelection(spaces, storageId)
     BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
         val single = maxWidth < 300.dp || LocalDensity.current.fontScale > 1.6f
@@ -56,7 +50,6 @@ internal fun HomeScreen(state: DemoState, connection: PairedConnection, network:
                 (raid.at != null && raid.error != null)) {
                 MetricLabel("Some readings are stale")
             }
-            // Storage is a physical allocation, not a time-series estimate.
             listOf(MonitorResource.Cpu, MonitorResource.Ram, MonitorResource.Network, null, MonitorResource.Swap, MonitorResource.Temperature)
                 .chunked(if (single) 1 else 2).forEach { pair ->
                     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -76,27 +69,7 @@ internal fun HomeScreen(state: DemoState, connection: PairedConnection, network:
                     HomeAction.Apps to DashGlyph.Apps, HomeAction.Files to DashGlyph.Files),
                 columns, onAction,
             )
-            SectionTitle("Needs attention")
-            val storageAlerts = raid.devices.filter {
-                it.statusLabel.lowercase() in setOf("degraded", "failed", "failing", "rebuilding", "critical", "inactive", "warning") ||
-                    !it.health?.warning.isNullOrBlank()
-            }
-            storageAlerts.forEach { device ->
-                val reason = device.health?.warning?.takeIf { it.isNotBlank() }
-                    ?: device.raid?.progressPercent?.let { "${device.raid.syncAction} · ${percent(it)}" }
-                    ?: device.identifier
-                AlertRow("${device.displayName} · ${device.statusLabel}", reason, DashGlyph.Storage,
-                    attentionColor(device.statusLabel in setOf("Failed", "Failing", "Critical"))) { inspectStorage(device.id) }
-            }
-            val failed = state.services.count { it.status == ServiceStatus.Failed }
-            if (failed > 0) AlertRow(if (failed == 1) state.services.first { it.status == ServiceStatus.Failed }.id + " failed" else "$failed failed services", "Inspect services and logs", DashGlyph.Alert, attentionColor(true)) { onAction(HomeAction.FailedServices) }
-            if (backupAlert != null) AlertRow("System Backup", backupAlert, DashGlyph.Storage, attentionColor()) { onAction(HomeAction.Backup) }
-            val updateNotice = systemUpdates.homeNotice()
-            updateNotice?.let { (title, detail) ->
-                AlertRow(title, detail, DashGlyph.Shield, MaterialTheme.colorScheme.primary) { onAction(HomeAction.Updates) }
-            }
-            if (state.powerState == "Off") AlertRow("Host offline", "Open simulated power controls", DashGlyph.Power, attentionColor()) { onAction(HomeAction.Power) }
-            if (storageAlerts.isEmpty() && failed == 0 && backupAlert == null && updateNotice == null && state.powerState != "Off") MetricLabel("No active alerts")
+            HomeUpdates(systemUpdates, applicationUpdates, applicationUpdatesComplete, onAction)
             SectionTitle("Server tools")
             ActionGrid(
                 listOf(HomeAction.Certificates to DashGlyph.Certificates, HomeAction.Logs to DashGlyph.Logs,
@@ -104,6 +77,40 @@ internal fun HomeScreen(state: DemoState, connection: PairedConnection, network:
                 columns, onAction,
             )
         }
+    }
+}
+
+@Composable
+private fun HomeUpdates(
+    updates: SystemUpdatesState,
+    appCount: Int?,
+    appsComplete: Boolean,
+    onAction: (HomeAction) -> Unit,
+) {
+    SectionTitle("Updates")
+    val snapshot = updates.snapshot
+    val systemComplete = !updates.checking && updates.checkError == null &&
+        updates.connection == UpdateConnection.Online && snapshot?.checkedAt != null
+    val packageCount = snapshot?.packages?.size?.takeIf { systemComplete }
+    val securityCount = snapshot?.securityCount?.takeIf { systemComplete && snapshot.securityStale == false }
+    val systemSummary = when {
+        updates.checking -> "Checking for updates…"
+        packageCount == null -> "System update check unavailable"
+        else -> listOfNotNull(
+            "$packageCount packages",
+            securityCount?.let { "$it security updates" },
+        ).joinToString(" · ")
+    }
+    val appSummary = when {
+        appsComplete && appCount != null -> "$appCount available"
+        appCount != null && appCount > 0 -> "$appCount found · check incomplete"
+        else -> "Application update check unavailable"
+    }
+    val tint = MaterialTheme.colorScheme.primary
+    AlertRow("System updates", systemSummary, DashGlyph.Shield, tint) { onAction(HomeAction.Updates) }
+    AlertRow("Application updates", appSummary, DashGlyph.Apps, tint) { onAction(HomeAction.AppUpdates) }
+    if (packageCount == 0 && securityCount == 0 && appsComplete && appCount == 0) {
+        MetricLabel("You're up to date.")
     }
 }
 
@@ -185,14 +192,9 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
         (lo - pad).coerceAtLeast(0.0) to (hi + pad)
     }
     val reading = cpu.current
-    val updated = when {
-        resource.usesCpu -> reading?.at
-        resource.usesMemory -> memory.current?.at
-        else -> network.at.takeIf { network.selected != null }
-    }
     val (value, label) = when (resource) {
         MonitorResource.Cpu -> (reading?.usagePercent?.let(::percent) ?: cpu.missingLabel) to
-            if (reading == null) "CPU utilization" else "${cpu.topology(compact = true)} · ${temperature(reading.temperatureC)}"
+            if (reading?.cores != null || reading?.threads != null) cpu.topology(compact = true) else ""
         MonitorResource.Ram, MonitorResource.Swap -> {
             val used = if (resource == MonitorResource.Ram) memory.current?.usedBytes else memory.current?.swapUsedBytes
             memory.usageLabel(resource) to if (memory.current == null) "Used / capacity"
@@ -201,10 +203,10 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
         MonitorResource.Network -> "↓ ${network.downloadLabel}" to
             ("↑ ${network.uploadLabel}" + (network.selected?.let { " · ${it.name}" } ?: ""))
         MonitorResource.Temperature -> (reading?.temperatureC?.let(::temperature) ?: cpu.missingLabel) to
-            if (isCriticalTemperature(reading?.temperatureC)) "Critical temperature" else "CPU package"
+            if (isCriticalTemperature(reading?.temperatureC)) "Critical temperature" else "CPU temperature"
     }
     Tile(modifier, onClick) {
-        MetricLabel(if (updated != null) "${resource.title} · ${clockLabel.format(updated)}" else resource.title)
+        MetricLabel(resource.title)
         val critical = resource == MonitorResource.Temperature && isCriticalTemperature(reading?.temperatureC)
         MotionValue(value, animate = !critical && !value.contains("Unavailable"), enter = true) { reading ->
             Text(
@@ -225,11 +227,10 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
             }
         } else if (resource == MonitorResource.Network) {
             MotionValue(label, animate = !label.contains("Unavailable")) { MetricLabel(it) }
-        } else MetricLabel(label)
+        } else if (label.isNotBlank()) MetricLabel(label)
     }
 }
 @Composable private fun StorageTile(space: Space, spaces: List<Space>, modifier: Modifier, onSelection: (String) -> Unit, onOpen: () -> Unit) {
-    val interaction = remember { MutableInteractionSource() }
     val haptic = rememberNexoraHaptics()
     val select: (String) -> Unit = { id ->
         if (id != space.id) {
@@ -239,18 +240,9 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
     }
     ShadedCard(modifier = modifier, shape = NexoraShape.Small) {
         Column(Modifier.padding(horizontal = 11.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            MotionValue(if (space.device?.raid != null) "Storage · RAID" else "Storage", duration = NexoraMotion.Smooth) { MetricLabel(it) }
+            MetricLabel("Storage")
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(
-                    Modifier.size(44.dp).motionPress(interaction, enabled = spaces.size > 1)
-                        .clickable(interactionSource = interaction, indication = ripple(), enabled = spaces.size > 1,
-                            role = Role.Button, onClickLabel = "Next storage item") {
-                        val index = spaces.indexOfFirst { it.id == space.id }
-                        select(spaces[(index + 1) % spaces.size].id)
-                    }, contentAlignment = Alignment.Center,
-                ) {
-                    SpaceDonut(space, Modifier.size(32.dp))
-                }
+                if (space.usedComplete) SpaceDonut(space, Modifier.size(32.dp))
                 MotionValue(if (space.usedComplete) percent(percentOf(space.used, space.total)) else "Unavailable", duration = NexoraMotion.Smooth) {
                     Text(it, style = if (space.usedComplete) MaterialTheme.typography.titleLarge else MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                 }
@@ -261,12 +253,9 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
                     Icon(painterResource(R.drawable.ic_storage_details), "Storage details", Modifier.size(20.dp))
                 }
             }
-            val capacity = if (space.usedComplete) "${formatBytes(space.used)} / ${formatBytes(space.total)}"
-                else space.device?.capacityBytes?.let { "${formatBytes(it)} capacity" }
-            MotionValue(space.detail to capacity, duration = NexoraMotion.Smooth) { (detail, reading) ->
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    MetricLabel(detail)
-                    if (reading != null) MetricLabel(reading)
+            if (space.usedComplete) {
+                MotionValue("${formatBytes(space.used)} / ${formatBytes(space.total)}", duration = NexoraMotion.Smooth) {
+                    MetricLabel(it)
                 }
             }
         }

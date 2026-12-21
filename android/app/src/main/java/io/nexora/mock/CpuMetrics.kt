@@ -9,6 +9,8 @@ internal data class CpuReading(
     val model: String?, val cores: Int?, val threads: Int?,
     val inventoryMhz: Double?, val frequencyMhz: Double?,
     val loadAverage: List<Double>?, val perCpu: Map<Int, Double?>,
+    val temperatureSource: String? = null,
+    val thermalSensors: Map<String, Double> = emptyMap(),
 )
 
 internal data class CpuSample(val at: Instant, val usagePercent: Double?, val temperatureC: Double? = null)
@@ -27,7 +29,8 @@ internal fun JSONObject.measurement(key: String): Double? {
 }
 
 private fun JSONObject.usage() = measurement("utilization_percent")?.also { require(it in 0.0..100.0) }
-private fun JSONObject.temperature() = measurement("package_temperature_celsius")?.takeUnless { it == 0.0 }
+private fun JSONObject.temperature() =
+    (measurement("temperature_celsius") ?: measurement("package_temperature_celsius"))?.takeUnless { it == 0.0 }
 internal fun JSONObject.timestamp() = Instant.ofEpochMilli(getLong("timestamp_ms").also { require(it > 0) })
 private fun JSONObject.count(key: String) = if (isNull(key)) null else getInt(key).also { require(it > 0) }
 
@@ -44,7 +47,13 @@ internal fun decodeCpu(data: JSONObject): CpuReading {
         utilization[id] = cpu.usage()
     }
     val logical = processor.count("logical_threads")
-    require(logical == null || logical == utilization.size)
+    val sensors = data.optJSONObject("thermal_sensors")
+    val readings = sensors?.let { source ->
+        source.keys().asSequence().take(64).mapNotNull { label ->
+            source.optDouble(label).takeIf { it.isFinite() && it in -50.0..150.0 && it != 0.0 }
+                ?.let { label.take(96) to it }
+        }.toMap()
+    }.orEmpty()
     return CpuReading(
         data.timestamp(), data.usage(), data.temperature(),
         (processor.opt("model") as? String)?.takeIf { it.isNotBlank() },
@@ -52,6 +61,8 @@ internal fun decodeCpu(data: JSONObject): CpuReading {
         processor.measurement("base_frequency_mhz")?.takeIf { it > 0 },
         processor.measurement("current_frequency_mhz")?.takeIf { it > 0 },
         values.takeIf { it.size == 3 && it.all { n -> n >= 0 } }, utilization,
+        data.optString("temperature_source").takeIf { it in setOf("package", "core", "thermal_zone") },
+        readings,
     )
 }
 

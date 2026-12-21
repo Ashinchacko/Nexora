@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestSummary(t *testing.T) {
 	for _, tc := range []struct{ raw, want string }{
@@ -15,5 +18,22 @@ func TestSummary(t *testing.T) {
 	}
 	if summary([]byte("{}")) != nil || summary([]byte("bad")) != nil {
 		t.Fatal("invented reading")
+	}
+}
+
+func TestClassifyUnavailableSMART(t *testing.T) {
+	for _, test := range []struct {
+		exit int
+		data string
+		want string
+	}{
+		{standbyExitCode, `{}`, "sleeping"},
+		{unsupportedPowerCheckExitCode, `{}`, "unsupported"},
+		{2, `{"smartctl":{"messages":[{"string":"open device: Permission denied"}]}}`, "permission_denied"},
+		{-1, "", "collection_failed"},
+	} {
+		if got := classifyHealth([]byte(test.data), test.exit, errors.New("fixture exit")); got.Reason != test.want || got.TemperatureC != nil {
+			t.Fatalf("exit %d: %+v", test.exit, got)
+		}
 	}
 }

@@ -18,6 +18,7 @@ import androidx.compose.material3.ripple
 import androidx.compose.ui.graphics.graphicsLayer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.delay
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -60,6 +61,9 @@ import io.nexora.mock.auth.admin.AccountScreen
 import io.nexora.mock.auth.admin.AdministrationScreen
 import io.nexora.mock.apps.live.DiscoverRepository
 import io.nexora.mock.apps.live.LiveAppsScreen
+import io.nexora.mock.apps.live.LiveAppsRepository
+import io.nexora.mock.apps.live.PodmanRequest
+import io.nexora.mock.apps.live.PodmanStatus
 import io.nexora.mock.apps.live.launcherServerId
 import io.nexora.mock.apps.live.managedDiscoverUrl
 import io.nexora.mock.apps.live.updateEvents
@@ -134,6 +138,42 @@ private const val NOTIFICATION_PERMISSION = "Notification permission"
 private const val TEST_NOTIFICATION = "Test Notification"
 private const val BACKUP_SESSION = "Snapshot operation"
 private val notificationRoutes = setOf(NOTIFICATIONS, NOTIFICATION_SETTINGS, NOTIFICATION_PERMISSION, TEST_NOTIFICATION)
+private data class AppUpdatesSummary(val count: Int? = null, val complete: Boolean = false)
+
+private suspend fun readAppUpdatesSummary(repository: LiveAppsRepository, session: String): AppUpdatesSummary {
+    val status = try {
+        PodmanStatus.decode(repository.load(session, PodmanRequest.status(), 30_000))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        return AppUpdatesSummary()
+    }
+    val contexts = status.contexts.filter { it.rootless }
+    var complete = status.installed && contexts.isNotEmpty()
+    var observedCount: Int? = null
+    for (owner in contexts) {
+        try {
+            val report = repository.load(session, PodmanRequest.updates(owner.id), 15_000)
+            val recent = (System.currentTimeMillis() - report.optLong("checked_at_ms")) in 0..21_600_000
+            val verified = report.optBoolean("all_checked") && recent && !report.optBoolean("stale") &&
+                !report.optBoolean("checking")
+            val items = report.optJSONArray("items")
+            complete = complete && verified && items != null
+            if (items != null) {
+                val available = (0 until items.length()).count {
+                    items.optJSONObject(it)?.optString("state") == "available"
+                }
+                if (verified || available > 0) observedCount = (observedCount ?: 0) + available
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            complete = false
+        }
+    }
+    return AppUpdatesSummary(observedCount, complete)
+}
+
 private fun rootFor(route: String) = when {
     route in sections || route == "Logs" || route == FAILED || route.startsWith("unit:") ||
         route.startsWith("drive:") || route.startsWith("array:") -> Destination.System
@@ -173,7 +213,6 @@ internal fun NexoraApp(
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val alerts by notifications.state.collectAsStateWithLifecycle()
-    val demo by model.demo.state.collectAsStateWithLifecycle()
     val prefs = state.display
     val profile = state.profile?.copy(name = connection.server?.name ?: "Nexora server", address = connection.pairing.address)
     val holder = rememberSaveableStateHolder()
@@ -181,17 +220,11 @@ internal fun NexoraApp(
     var routeDirection by remember { mutableIntStateOf(1) }
     var systemSection by rememberSaveable(profile?.id) { mutableStateOf("Services") }
     var stack by rememberSaveable { mutableStateOf(arrayListOf("Home")) }
-    val storage = key(profile?.id) {
-        val loaded by produceState<ProfileStorage?>(null, model, profile?.id) { value = profile?.let { model.storageFor(it.id) } }
-        loaded
-    }
     val metrics = remember(model.metrics, auth.session.id, connection.pairing) {
         model.metrics.forSession(auth.session.id, connection.pairing)
     }
     val raid by metrics.storage.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    val projection = remember(storage, model.demo) { storage?.let { AppsDemoProjection(model.demo, it.apps, scope) } }
-    val projected = projection?.state?.collectAsStateWithLifecycle()?.value ?: demo
     val context = LocalContext.current
     val permissionPrefs = remember(context) { context.getSharedPreferences("nexora_notification_permission", Context.MODE_PRIVATE) }
     var requestedPermission by rememberSaveable { mutableStateOf(permissionPrefs.getBoolean("requested", false)) }
@@ -243,6 +276,18 @@ internal fun NexoraApp(
     LaunchedEffect(restored) { if (stack != restored) stack = restored }
     val route = restored.last()
     val cpuDetail = route == "metric:Cpu" || route == "metric:Temperature"
+    var thermalRefresh by remember { mutableIntStateOf(0) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var applicationSummary by remember(auth.session.id) { mutableStateOf(AppUpdatesSummary()) }
+    LaunchedEffect(route == "Home", auth.session.id, lifecycle) {
+        if (route != "Home") return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                applicationSummary = readAppUpdatesSummary(model.liveApps, auth.session.id)
+                delay(45_000)
+            }
+        }
+    }
     val cpuRange = when {
         cpuDetail -> prefs.range
         route == "Home" -> MonitorRange.FifteenMinutes
@@ -256,7 +301,6 @@ internal fun NexoraApp(
         route == "Home" -> MonitorRange.FifteenMinutes
         else -> null
     }
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val storageAccess by rememberUpdatedState(allowTerminal)
     val provisioning = remember(auth.session.id, connection.pairing, scope, lifecycle) {
         StorageProvisioning(context, scope, connection.pairing) {
@@ -405,7 +449,7 @@ internal fun NexoraApp(
     if (storageRoute || route == "Home" || route == "Hardware" || route == "metric:Temperature" ||
         route == "Files") {
         val selection by rememberUpdatedState(performance.value)
-        LaunchedEffect(metrics, lifecycle, auth.session.id) {
+        LaunchedEffect(metrics, lifecycle, auth.session.id, thermalRefresh) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 metrics.observeStorage(snapshotFlow { selection })
             }
@@ -424,7 +468,7 @@ internal fun NexoraApp(
     }
     if (cpuRange != null || route == "Hardware") {
         val visibleRequest by rememberUpdatedState(cpuRange to if (route == "metric:Temperature") 9_000L else 3_000L)
-        LaunchedEffect(metrics, lifecycle, auth.session.id) {
+        LaunchedEffect(metrics, lifecycle, auth.session.id, thermalRefresh) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 metrics.observeCpu(snapshotFlow { visibleRequest })
             }
@@ -582,6 +626,11 @@ internal fun NexoraApp(
         HomeAction.Host -> hostSheet = true
         HomeAction.Power -> powerSheet = true
         HomeAction.Files -> switchRoot(Destination.Files)
+        HomeAction.AppUpdates -> {
+            switchRoot(Destination.Apps)
+            appTab = 1
+            appsShortcut++
+        }
         HomeAction.FailedServices -> { holder.removeState("${profile?.id}:$FAILED"); open(FAILED) }
         else -> open(event.name)
     } }
@@ -646,9 +695,9 @@ internal fun NexoraApp(
                 powerMessage, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
-            if (route != "Apps" && !terminalInsetsRoute && route != "Updates" && route != "Backup" && route != "Files" && !cpuDetail && !memoryDetail && !networkDetail &&
+            if (route != "Home" && route != "Hardware" && route != "Apps" && !terminalInsetsRoute && route != "Updates" && route != "Backup" && route != "Files" && !cpuDetail && !memoryDetail && !networkDetail &&
                 !storageRoute && !servicesRoute && !certificatesRoute) Text(
-                if (route == "Home" || route == "Hardware") "Live resources · Management in preview" else "Preview data",
+                "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
@@ -699,9 +748,9 @@ internal fun NexoraApp(
             holder.SaveableStateProvider("${profile.id}:$route") {
                 val content = Modifier.fillMaxSize()
                 when {
-                    route == "Home" -> HomeScreen(projected, connection, network, prefs.storageId,
+                    route == "Home" -> HomeScreen(connection, network, prefs.storageId,
                         { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, raid, ::inspectStorage, cpu = cpu, memory = memory, systemUpdates = updates,
-                        backupAlert = backup.report?.alert?.let { if (backup.error != null) "$it · Stale" else it })
+                        applicationUpdates = applicationSummary.count, applicationUpdatesComplete = applicationSummary.complete)
                     route == "Apps" -> key(appsShortcut) {
                         LiveAppsScreen(
                             sessionId = auth.session.id,
@@ -789,7 +838,8 @@ internal fun NexoraApp(
                         })
                     route == "Network" || route.startsWith("metric:") -> ResourceScreen(raid, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
                         prefs.range, network, { range -> model.display { it.copy(range = range) } },
-                        { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory)
+                        { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory,
+                        onTemperatureRetry = { metrics.refreshTemperature(prefs.range); thermalRefresh++ })
                     certificatesRoute -> {
                         val pairing = connection.pairing
                         val permitted by rememberUpdatedState(allowTerminal)

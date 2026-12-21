@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh Nexora physical drive health
+
+[Timer]
+OnBootSec=90s
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target

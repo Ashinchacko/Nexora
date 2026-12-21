@@ -25,13 +25,23 @@ import java.time.Instant
 @Composable
 internal fun ResourceScreen(storage: StorageUiState, resource: MonitorResource, range: MonitorRange, network: NetworkUiState,
                            onRange: (MonitorRange) -> Unit, onNic: (String) -> Unit, modifier: Modifier = Modifier,
-                           cpu: CpuUiState, memory: MemoryUiState) {
+                           cpu: CpuUiState, memory: MemoryUiState, onTemperatureRetry: () -> Unit = {}) {
     val nic = network.selected
     val tint = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.tertiary
     val history = rememberMonitorHistory(cpu, memory, network, resource, range)
     val lines = history.lines
     val packageTemp = cpu.current?.temperatureC
+    val thermalPage = resource == MonitorResource.Temperature
+    val peak = if (thermalPage) lines.first().points.mapNotNull { it.value }.maxOrNull() else null
+    val sensors = if (thermalPage) buildList {
+        for ((label, reading) in cpu.current?.thermalSensors.orEmpty()) add(label to temperature(reading))
+        for (drive in storage.devices) {
+            if (drive.raid == null && drive.kind != "Logical") {
+                drive.health?.temperatureC?.let { add(drive.model.ifBlank { drive.name } to temperature(it)) }
+            }
+        }
+    } else emptyList()
     Column(modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (resource == MonitorResource.Network) {
@@ -64,16 +74,16 @@ internal fun ResourceScreen(storage: StorageUiState, resource: MonitorResource, 
             else -> Triple(network.at.takeIf { nic != null }, network.error, network.missingLabel)
         }
         updated?.let { MetricLabel("${if (error == null) "Updated" else "Last reading"} · ${stampLabel.format(it)}") }
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+        if (!thermalPage) error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         val values = when (resource) {
-            MonitorResource.Cpu -> listOf("CPU utilization" to (cpu.current?.usagePercent?.let(::percent) ?: cpu.missingLabel),
-                "Package temp" to (packageTemp?.let(::temperature) ?: cpu.missingLabel))
+            MonitorResource.Cpu -> listOfNotNull("CPU utilization" to (cpu.current?.usagePercent?.let(::percent) ?: cpu.missingLabel),
+                packageTemp?.let { cpu.temperatureLabel() to temperature(it) })
             MonitorResource.Ram -> listOf("Used memory" to memory.byteLabel(memory.current?.usedBytes),
                 "Capacity" to memory.byteLabel(memory.current?.totalBytes))
             MonitorResource.Swap -> listOf("Used swap" to memory.byteLabel(memory.current?.swapUsedBytes),
                 "Capacity" to memory.byteLabel(memory.current?.swapTotalBytes))
-            MonitorResource.Temperature -> listOf("CPU package" to (packageTemp?.let(::temperature) ?: cpu.missingLabel),
-                "Window peak" to (lines.first().points.mapNotNull { it.value }.maxOrNull()?.let(::temperature) ?: cpu.missingLabel))
+            MonitorResource.Temperature -> listOfNotNull(packageTemp?.let { cpu.temperatureLabel() to temperature(it) },
+                peak?.let { "Window peak" to temperature(it) })
             MonitorResource.Network -> listOf("↓ Download" to network.downloadLabel, "↑ Upload" to network.uploadLabel)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -93,15 +103,28 @@ internal fun ResourceScreen(storage: StorageUiState, resource: MonitorResource, 
         val max = history.maximum ?: niceCeiling(lines.maxOfOrNull { line ->
             line.points.maxOfOrNull { it.value ?: 0.0 } ?: 0.0
         } ?: 0.0)
-        InspectHistory(lines, range, history.unit, max, Triple(resource, range, network.selectionKey.takeIf { resource == MonitorResource.Network }),
-            timeWindow = history.window, emptyMessage = emptyMessage)
+        if (!thermalPage || peak != null) {
+            InspectHistory(lines, range, history.unit, max, Triple(resource, range, network.selectionKey.takeIf { resource == MonitorResource.Network }),
+                timeWindow = history.window, emptyMessage = emptyMessage)
+        }
         when (resource) {
             MonitorResource.Cpu -> CpuDetails(cpu)
             MonitorResource.Network -> InfoList("Interface details", network.interfaceDetails())
             MonitorResource.Ram -> InfoList("Memory breakdown", memory.breakdown())
             MonitorResource.Swap -> InfoList("Swap allocation", memory.swapAllocation())
-            MonitorResource.Temperature -> InfoList("Thermal sensors", listOf("CPU package" to (packageTemp?.let(::temperature) ?: cpu.missingLabel)) +
-                storage.devices.filter { it.raid == null && it.kind != "Logical" }.map { it.model.ifBlank { it.name } to temperature(it.health?.temperatureC) })
+            MonitorResource.Temperature -> {
+                if (sensors.isNotEmpty()) InfoList("Thermal sensors", sensors)
+                if (packageTemp == null && peak == null && sensors.isEmpty() || error != null || storage.error != null) {
+                    MonitorPanel {
+                        MetricLabel(when {
+                            cpu.loading && storage.loading -> "Checking temperature sensors…"
+                            error != null || storage.error != null -> "Some temperature readings could not be refreshed."
+                            else -> "The server reported no measurable CPU or drive temperature."
+                        })
+                        MotionTextButton(onClick = onTemperatureRetry) { Text("Retry") }
+                    }
+                }
+            }
         }
     }
 }
@@ -164,7 +187,7 @@ private fun InspectHistory(lines: List<TelemetryLine>, range: MonitorRange, unit
 }
 
 @Composable private fun CpuDetails(cpu: CpuUiState) {
-    InfoList("Processor", cpu.processorDetails())
+    cpu.processorDetails().takeIf { it.isNotEmpty() }?.let { InfoList("Processor", it) }
     val threads = cpu.current?.perCpu.orEmpty()
     MonitorPanel {
         SectionTitle("Per-thread utilization")

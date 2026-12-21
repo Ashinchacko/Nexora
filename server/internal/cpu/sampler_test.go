@@ -27,7 +27,7 @@ func TestSamplerDeltasAndTopology(t *testing.T) {
 			8: {50, 10, 15, 50, 50, 2, 2, 2},
 			2: {50, 10, 15, 50, 50, 3, 3, 3},
 		},
-		Temperatures: map[string]float64{"package0": 36, "package1": 48},
+		Temperatures: map[string]float64{"Package id 0": 36, "Package id 1": 48},
 	}
 	s := NewSampler(samplerReader(func() (Reading, error) { return reading, nil }))
 	s.now = func() time.Time { return now }
@@ -87,7 +87,7 @@ func TestSamplerHistoryRecordsFailuresAndSuspend(t *testing.T) {
 	s := NewSampler(samplerReader(func() (Reading, error) {
 		counter++
 		counters := [8]uint64{counter}
-		return Reading{Total: counters, CPUs: map[int][8]uint64{0: counters}, Temperatures: map[string]float64{"package0": 41}}, readErr
+		return Reading{Total: counters, CPUs: map[int][8]uint64{0: counters}, Temperatures: map[string]float64{"Package id 0": 41}}, readErr
 	}))
 	s.now = func() time.Time { return now }
 	s.sample()
@@ -150,6 +150,21 @@ func TestHottestPackageExcludesControlTemperatures(t *testing.T) {
 	temperatures["Tdie"] = 37
 	temperatures["Package id 0"] = 43
 	assertMeasurement(t, hottestPackage(temperatures), 43)
+}
+
+func TestCPUSelectedTemperatureUsesHighestCoreOnlyAsFallback(t *testing.T) {
+	temperatures := map[string]float64{"Core 0": 51, "Core 1": 63, "Tctl": 71, "cpu_thermal": 59}
+	got, source := cpuTemperatureReading(temperatures)
+	if source != "core" || hottestPackage(temperatures) != nil {
+		t.Fatalf("incorrect fallback source %q", source)
+	}
+	assertMeasurement(t, got, 63)
+	temperatures["Package id 0"] = 56
+	got, source = cpuTemperatureReading(temperatures)
+	if source != "package" {
+		t.Fatalf("incorrect preferred source %q", source)
+	}
+	assertMeasurement(t, got, 56)
 }
 
 func TestSamplerMemoryAndCPUFailuresAreIndependent(t *testing.T) {

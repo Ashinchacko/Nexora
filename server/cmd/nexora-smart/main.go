@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"nexora/server/internal/cpu"
 	"os"
@@ -19,6 +20,7 @@ import (
 )
 
 const outputDir = "/run/nexora-smart"
+const collectionInterval = 8 * time.Minute
 
 var disk = regexp.MustCompile(`^(sd[a-z]+|hd[a-z]+|nvme[0-9]+n[0-9]+)$`)
 
@@ -27,18 +29,25 @@ func summary(data []byte) *cpu.StorageHealth {
 		Smart *struct {
 			Passed *bool `json:"passed"`
 		} `json:"smart_status"`
+		Support struct {
+			Available *bool `json:"available"`
+		} `json:"smart_support"`
 		Temperature struct{ Current *float64 } `json:"temperature"`
 		Hours       struct{ Hours *int64 }     `json:"power_on_time"`
 		NVMe        struct {
-			Critical *int     `json:"critical_warning"`
-			Wear     *float64 `json:"percentage_used"`
+			Critical    *int     `json:"critical_warning"`
+			Wear        *float64 `json:"percentage_used"`
+			Temperature *float64 `json:"temperature"`
 		} `json:"nvme_smart_health_information_log"`
 	}
 	if json.Unmarshal(data, &raw) != nil {
 		return nil
 	}
 	h := &cpu.StorageHealth{Status: "Unavailable", TemperatureC: raw.Temperature.Current, PowerOnHours: raw.Hours.Hours, WearPercent: raw.NVMe.Wear}
-	if h.TemperatureC != nil && (*h.TemperatureC < -50 || *h.TemperatureC > 150) {
+	if h.TemperatureC == nil {
+		h.TemperatureC = raw.NVMe.Temperature
+	}
+	if h.TemperatureC != nil && (*h.TemperatureC == 0 || *h.TemperatureC <= -50 || *h.TemperatureC >= 150) {
 		h.TemperatureC = nil
 	}
 	if h.PowerOnHours != nil && *h.PowerOnHours < 0 {
@@ -53,6 +62,8 @@ func summary(data []byte) *cpu.StorageHealth {
 		} else {
 			h.Status = "Failing"
 		}
+	} else if raw.Support.Available != nil && !*raw.Support.Available {
+		h.Reason = "unsupported"
 	}
 	if h.WearPercent != nil && *h.WearPercent >= 100 {
 		h.Warning = "Rated endurance reached"
@@ -63,10 +74,54 @@ func summary(data []byte) *cpu.StorageHealth {
 	if h.Warning != "" && h.Status != "Failing" {
 		h.Status = "Warning"
 	}
-	if h.Status == "Unavailable" && h.TemperatureC == nil && h.PowerOnHours == nil && h.WearPercent == nil {
+	if h.Status == "Unavailable" && h.Reason == "" && h.TemperatureC == nil && h.PowerOnHours == nil && h.WearPercent == nil {
 		return nil
 	}
 	return h
+}
+
+const standbyExitCode = 98
+const unsupportedPowerCheckExitCode = 99
+
+func classifyHealth(data []byte, exitCode int, err error) *cpu.StorageHealth {
+	reason := "collection_failed"
+	switch {
+	case exitCode == standbyExitCode:
+		reason = "sleeping"
+	case exitCode == unsupportedPowerCheckExitCode:
+		reason = "unsupported"
+	case errors.Is(err, os.ErrPermission):
+		reason = "permission_denied"
+	case err == nil || (exitCode >= 0 && exitCode&3 == 0):
+		// Exit bits 3 through 7 describe device health. Keep the reported failure.
+		if health := summary(data); health != nil {
+			return health
+		}
+	case exitCode < 0:
+		return &cpu.StorageHealth{Status: "Unavailable", Reason: reason}
+	}
+	if reason == "collection_failed" {
+		if health := summary(data); health != nil && health.Reason == "unsupported" {
+			return health
+		}
+	}
+	var report struct {
+		Smartctl struct {
+			Messages []struct{ String string }
+		}
+	}
+	if reason == "collection_failed" && json.Unmarshal(data, &report) == nil {
+		for _, message := range report.Smartctl.Messages {
+			value := strings.ToLower(message.String)
+			switch {
+			case strings.Contains(value, "permission denied"), strings.Contains(value, "operation not permitted"):
+				return &cpu.StorageHealth{Status: "Unavailable", Reason: "permission_denied"}
+			case strings.Contains(value, "not supported"), strings.Contains(value, "unavailable - device lacks smart"):
+				reason = "unsupported"
+			}
+		}
+	}
+	return &cpu.StorageHealth{Status: "Unavailable", Reason: reason}
 }
 
 func sequence(name string) string {
@@ -84,31 +139,38 @@ func collect(name string, gid int) error {
 		return nil
 	}
 	path := outputDir + "/" + seq + ".json"
-	if st, err := os.Stat(path); err == nil && time.Since(st.ModTime()) < 10*time.Minute {
+	if st, err := os.Stat(path); err == nil && time.Since(st.ModTime()) < collectionInterval {
 		return nil
 	}
 	args := []string{"-j", "-H", "-A"}
+	var h *cpu.StorageHealth
 	if strings.HasPrefix(name, "nvme") {
 		controller, _, _ := strings.Cut(strings.TrimPrefix(name, "nvme"), "n")
 		status, _ := os.ReadFile("/sys/class/nvme/nvme" + controller + "/device/power/runtime_status")
-		if strings.TrimSpace(string(status)) != "active" {
-			return nil
+		switch strings.TrimSpace(string(status)) {
+		case "active":
+		case "suspended", "suspending":
+			h = &cpu.StorageHealth{Status: "Unavailable", Reason: "sleeping"}
+		default:
+			h = &cpu.StorageHealth{Status: "Unavailable", Reason: "collection_failed"}
 		}
 	} else {
 		// Stop if standby or if the bridge cannot safely check power mode.
-		args = append(args, "-n", "standby,2,2")
+		args = append(args, "-n", fmt.Sprintf("standby,%d,%d", standbyExitCode, unsupportedPowerCheckExitCode))
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/bin/smartctl", append(args, "/dev/"+name)...)
-	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin"}
-	data, err := cmd.Output()
-	// smartctl uses exit bits 3..7 for health issues. Preserve reported failures.
-	if err != nil && (cmd.ProcessState == nil || cmd.ProcessState.ExitCode()&3 != 0) {
-		return nil
+	if h == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "/usr/bin/smartctl", append(args, "/dev/"+name)...)
+		cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin"}
+		data, err := cmd.Output()
+		exitCode := -1
+		if cmd.ProcessState != nil {
+			exitCode = cmd.ProcessState.ExitCode()
+		}
+		h = classifyHealth(data, exitCode, err)
 	}
-	h := summary(data)
-	if h == nil || seq != sequence(name) {
+	if seq != sequence(name) {
 		return nil
 	}
 	f, err := os.CreateTemp(outputDir, ".health-*")

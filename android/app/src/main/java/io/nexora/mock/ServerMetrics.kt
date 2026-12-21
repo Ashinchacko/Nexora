@@ -116,6 +116,12 @@ internal class MetricSession(
         if (range == null) currentDue else minOf(currentDue, cpuSeries.remaining(range, maxOf(interval, HISTORY_INTERVAL)))
     }
 
+    fun refreshTemperature(range: MonitorRange) {
+        cpuNow.expire(Unit)
+        cpuSeries.expire(range)
+        storageNow.expire(Unit)
+    }
+
     suspend fun observeMemory(requests: Flow<MonitorRange?>) = poll(requests, "Memory") { range, error ->
         fun publish(issue: String?) {
             val current = memoryNow[Unit]
@@ -243,7 +249,9 @@ internal class MetricCache<K, V>(private val capacity: Int, private val now: () 
     private val values = LinkedHashMap<K, Entry<V>>(capacity, .75f, true)
 
     operator fun get(key: K): V? = values[key]?.value
-    fun age(key: K): Long = values[key]?.let { now() - it.at } ?: Long.MAX_VALUE
+    fun age(key: K): Long = values[key]?.let { if (it.at == Long.MIN_VALUE) Long.MAX_VALUE else now() - it.at }
+        ?: Long.MAX_VALUE
+    fun expire(key: K) { values[key]?.let { values[key] = Entry(it.value, Long.MIN_VALUE) } }
     fun remaining(key: K, ttl: Long): Long = (ttl - age(key)).coerceIn(1L, ttl)
     fun stale(key: K, ttl: Long, label: String): String? =
         "$label refresh pending · Cached data".takeIf { key in values && age(key) > maxOf(10_000L, 2 * ttl) }

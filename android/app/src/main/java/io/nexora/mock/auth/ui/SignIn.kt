@@ -25,11 +25,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -52,7 +50,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
@@ -98,7 +95,6 @@ internal fun SignInScreen(
 ) {
     var username by rememberSaveable(initialUsername) { mutableStateOf(initialUsername) }
     var password by remember { mutableStateOf("") }
-    var remembered by rememberSaveable(initialRemember) { mutableStateOf(initialRemember) }
     var serverMenu by remember { mutableStateOf(false) }
     var recovery by rememberSaveable { mutableStateOf(false) }
     val focus = LocalFocusManager.current
@@ -108,7 +104,7 @@ internal fun SignInScreen(
             focus.clearFocus()
             val submittedPassword = password
             password = ""
-            onSignIn(username, submittedPassword, remembered)
+            onSignIn(username, submittedPassword, initialRemember)
         }
     }
     NexoraTheme {
@@ -196,15 +192,7 @@ internal fun SignInScreen(
                             enabled = !busy, onDone = submit)
                         FieldError(error)
                     }
-                    Row(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                            .toggleable(value = remembered, enabled = !busy, role = Role.Checkbox) { remembered = it },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Checkbox(checked = remembered, onCheckedChange = null, enabled = !busy)
-                        Text("Remember me", style = MaterialTheme.typography.bodyMedium)
-                    }
+                    Spacer(Modifier.height(12.dp))
                     PrimaryButton(
                         onClick = submit, enabled = canSubmit, shape = NexoraShape.Small,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),

@@ -59,7 +59,13 @@ internal val StorageDevice.displayName: String
 internal fun String.storageLabel() = ifBlank { "Unavailable" }.replace('_', ' ').replaceFirstChar { it.uppercase() }
 
 internal val StorageDevice.statusLabel: String
-    get() = (raid?.health ?: health?.status).orEmpty().storageLabel()
+    get() = raid?.health?.storageLabel() ?: when (health?.reason) {
+        "sleeping" -> "Sleeping"
+        "unsupported" -> "SMART unsupported"
+        "permission_denied" -> "SMART access denied"
+        "collection_failed" -> "SMART refresh failed"
+        else -> health?.status.orEmpty().storageLabel()
+    }
 
 internal fun StorageDevice.members(devices: List<StorageDevice>): List<StorageDevice> {
     val byId = devices.associateBy { it.id }
@@ -70,6 +76,27 @@ internal fun StorageDevice.members(devices: List<StorageDevice>): List<StorageDe
         if (ioId == drive.id) drive
         else drive.copy(id = ioId, name = member.name, read = null, write = null)
     }.distinctBy { it.id }
+}
+
+/** Count each verified underlying physical disk once, even if several member slots are partitions on it. */
+internal fun StorageDevice.rawMemberCapacity(devices: List<StorageDevice>): Long? {
+    val array = raid ?: return null
+    val members = array.members.filterNot { it.state.equals("spare", true) }
+    if (members.isEmpty() || (array.configured?.let { members.size < it } == true) ||
+        (array.failed ?: 0) > 0 || members.any { it.deviceId.isBlank() || it.state.equals("missing", true) }) {
+        return null
+    }
+    val byId = devices.associateBy(StorageDevice::id)
+    var total = 0L
+    for (id in members.map { it.deviceId }.distinct()) {
+        val drive = byId[id]?.takeIf {
+            it.raid == null && !it.isBtrfsPool && !it.kind.equals("Logical", true)
+        } ?: return null
+        val bytes = drive.capacityBytes?.takeIf { it > 0 } ?: return null
+        if (bytes > Long.MAX_VALUE - total) return null
+        total += bytes
+    }
+    return total
 }
 
 internal fun StorageUiState.activityFor(device: StorageDevice) =
@@ -104,16 +131,16 @@ internal fun ioRate(rate: Double?): String {
 ) {
     val samples = storage.historyFor(device?.id)
     StorageCard {
-        SectionTitle(if (members != null) "Member I/O" else "Disk I/O")
+        SectionTitle("Disk I/O")
         if (members != null) {
             var open by remember { mutableStateOf(false) }
             Box {
                 MotionTextButton(onClick = { open = true }, enabled = members.isNotEmpty()) {
-                    Text(device?.let { "/dev/${it.name} ▾" } ?: "Select member ▾")
+                    Text(device?.let { "Member · ${it.model.ifBlank { it.displayName }} ▾" } ?: "Select member ▾")
                 }
-                DropdownMenu(open && members.isNotEmpty(), { open = false }) {
+                DropdownMenu(open && members.isNotEmpty(), { open = false }, Modifier.heightIn(max = 320.dp)) {
                     members.forEach { member ->
-                        DropdownMenuItem(text = { Text("/dev/${member.name} · ${member.displayName}") },
+                        DropdownMenuItem(text = { Text(member.model.ifBlank { member.displayName }) },
                             onClick = { open = false; onSelect(member.id) })
                     }
                 }

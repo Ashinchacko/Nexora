@@ -62,3 +62,25 @@ func TestTemperatureUsesOnlyDriveHwmon(t *testing.T) {
 		}
 	}
 }
+
+func TestTemperatureDoesNotReadSleepingOrRotatingDriveHwmon(t *testing.T) {
+	root := t.TempDir()
+	writeCPUFixture(t, root, map[string]string{
+		"sys/class/block/sda/diskseq":                         "2",
+		"sys/class/block/sda/queue/rotational":                "1",
+		"sys/class/block/sda/device/hwmon/hwmon0/name":        "drivetemp",
+		"sys/class/block/sda/device/hwmon/hwmon0/temp1_input": "36000",
+		"run/nexora-smart/2.json":                             `{"status":"Unavailable","reason":"sleeping"}`,
+		"sys/class/block/sdb/queue/rotational":                "1",
+		"sys/class/block/sdb/device/hwmon/hwmon1/name":        "drivetemp",
+		"sys/class/block/sdb/device/hwmon/hwmon1/temp1_input": "41000",
+	})
+	r := NewReader(root)
+	sleeping := r.StorageHealthFor(StorageDevice{Name: "sda"})
+	if sleeping == nil || sleeping.Reason != "sleeping" || sleeping.TemperatureC != nil {
+		t.Fatalf("sleeping drive health: %+v", sleeping)
+	}
+	if got := r.StorageHealthFor(StorageDevice{Name: "sdb"}); got != nil {
+		t.Fatalf("unguarded rotating drive health: %+v", got)
+	}
+}

@@ -51,7 +51,7 @@ internal data class StorageMember(
 )
 internal data class StorageHealth(
     val status: String = "", val temperatureC: Double? = null, val powerOnHours: Long? = null,
-    val wearPercent: Double? = null, val warning: String = "",
+    val wearPercent: Double? = null, val warning: String = "", val reason: String = "",
 )
 internal data class StorageEvent(val at: Instant, val deviceId: String, val message: String)
 internal data class StorageSample(val at: Instant, val read: Double?, val write: Double?)
@@ -87,7 +87,8 @@ private fun JSONObject.device() = StorageDevice(
         StorageFilesystem(text("type"), strings("mounts"), total, used, available, text("profile"), text("label"))
     },
     health = optJSONObject("health")?.run {
-        StorageHealth(text("status"), measurement("temperature_c"), quantity("power_on_hours"), measurement("wear_percent"), text("warning"))
+        StorageHealth(text("status"), measurement("temperature_c"), quantity("power_on_hours"),
+            measurement("wear_percent"), text("warning"), text("reason"))
     },
     raid = optJSONObject("raid")?.run {
         StorageRaid(text("uuid"), text("level"), text("state"), text("health"), text("sync_action"),

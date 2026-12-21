@@ -882,6 +882,11 @@ deploy_backend() {
         printf '%s\n' 'Inspect the service with systemctl status nexora.service and journalctl -u nexora.service.' >&2
         return 1
     fi
+    if confirm 'Install optional drive temperature and SMART monitoring?'; then
+        if ! install_smart_collector "$source_dir" "$bundle" "$go_binary" "${builder:-}"; then
+            error 'Drive health setup did not complete. Nexora HTTPS remains available.'
+        fi
+    fi
     printf 'Nexora HTTPS port: 8443\n'
     show_pairing "$pairing_ip" "$pairing_fingerprint" || return 1
     printf '%s\n' \
@@ -890,6 +895,22 @@ deploy_backend() {
         '3. Open Nexora.' \
         '4. Scan the server pairing QR code.' \
         '5. Sign in with the administrator account you configured.'
+}
+
+install_smart_collector() {
+    local source_dir=$1 bundle=$2 go_binary=$3 builder=$4
+    local candidate="$bundle/nexora-smart"
+    ensure_arch_packages smartctl smartmontools || return 1
+    if (( EUID == 0 )); then
+        (cd "$work_dir/build/server" && runuser -u "$builder" -- env \
+            GOCACHE="$work_dir/build/cache" GOPATH="$work_dir/build/gopath" CGO_ENABLED=0 \
+            "$go_binary" build -mod=readonly -trimpath -o "$work_dir/build/nexora-smart" ./cmd/nexora-smart) || return 1
+        install -m 0700 "$work_dir/build/nexora-smart" "$candidate" || return 1
+    else
+        (cd "$source_dir/server" && CGO_ENABLED=0 "$go_binary" build -mod=readonly -trimpath \
+            -o "$candidate" ./cmd/nexora-smart) || return 1
+    fi
+    as_root bash "$source_dir/deploy/hardware/install-smart.sh" "$candidate"
 }
 
 configure_storage() {

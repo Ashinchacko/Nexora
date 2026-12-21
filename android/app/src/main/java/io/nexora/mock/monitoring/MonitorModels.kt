@@ -66,13 +66,18 @@ internal fun CpuUiState.topology(compact: Boolean = false): String {
 }
 
 internal fun CpuUiState.processorDetails(): List<Pair<String, String>> {
-    fun mhz(value: Double?) = value?.let { "${formatNumber(it)} MHz" } ?: missingLabel
-    return listOf(
-        "Model" to (current?.model ?: missingLabel),
-        "Topology" to topology(),
-        "Inventory clock" to mhz(current?.inventoryMhz),
-        "Current frequency" to mhz(current?.frequencyMhz),
-    )
+    val processor = current ?: return emptyList()
+    return buildList {
+        processor.model?.let { add("Model" to it) }
+        if (processor.cores != null || processor.threads != null) add("Topology" to topology())
+        processor.frequencyMhz?.let { add("Current frequency" to "${formatNumber(it)} MHz") }
+    }
+}
+
+internal fun CpuUiState.temperatureLabel(): String = when (current?.temperatureSource) {
+    "core" -> "CPU core temperature"
+    "thermal_zone" -> "CPU temperature"
+    else -> "CPU package temperature"
 }
 
 internal fun CpuUiState.window(range: MonitorRange): ClosedRange<Instant>? =
@@ -86,7 +91,7 @@ internal fun CpuUiState.sensorLine(resource: MonitorResource, range: MonitorRang
         if (window == null || sample.at !in window) null
         else TelemetryPoint(sample.at, if (usage) sample.usagePercent else sample.temperatureC)
     }
-    return TelemetryLine(if (usage) "Utilization" else "CPU package", color, points)
+    return TelemetryLine(if (usage) "Utilization" else "CPU temperature", color, points)
 }
 
 internal data class MonitorHistory(

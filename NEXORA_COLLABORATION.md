@@ -51,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- Codex/rinto integrated the dashboard cleanup, logical storage selector, storage details and hardware temperature collection on `codex/dashboard-storage-temperature`. The [handoff](NEXORA_CONTEXT.md#dashboard-storage-and-thermal-monitoring) records checks on Home-server and the remaining device and SMART verification.
 - Codex/rinto replaced Processes with the local Certificate Manager on `codex/local-certificate-manager`. The [handoff](NEXORA_CONTEXT.md#local-application-certificate-manager) records verification and remaining deployment checks.
 - Codex/rinto integrated `codex/immich-install-fix` with master's live Files and System Backup changes. See the [handoff](NEXORA_CONTEXT.md#single-drive-immich-setup) for verification and remaining live checks.
 - Codex/rinto integrated post-install single-drive and multi-drive Btrfs provisioning on `codex/storage-provisioning`. Android UI, filesystem mounting and Snapper registration were developed in separate scopes. The [handoff](NEXORA_CONTEXT.md#post-install-btrfs-provisioning) records verification and remaining integrations.
