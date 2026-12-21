@@ -7,21 +7,24 @@ import io.nexora.mock.notifications.data.ServerEventTemplates
 import io.nexora.mock.notifications.data.ServerEventType
 import kotlinx.coroutines.delay
 import org.json.JSONObject
+import java.time.Instant
 
 internal fun updateEvents(response: JSONObject, serverId: String, serverName: String): List<ServerEvent> = buildList {
     val observed = response.long("checked_at_ms") ?: System.currentTimeMillis()
     response.optJSONArray("items").objects().filter {
-        !response.optBoolean("stale") && it.string("state") == "available"
+        !it.optBoolean("stale") && it.string("state") == "available"
     }.forEach { item ->
         val id = item.string("id") ?: return@forEach
         val context = item.string("context") ?: return@forEach
+        val checked = item.string("checked_at")?.let { runCatching { Instant.parse(it) }.getOrNull() }
+        if (checked == null && response.optBoolean("stale")) return@forEach
         val digest = item.string("available_version") ?: item.string("available_digest") ?: item.string("registry_digest")
             ?: item.optJSONArray("images").objects().mapNotNull { it.string("available_digest") }
                 .distinct().sorted().joinToString(",").takeIf(String::isNotBlank)
             ?: return@forEach
         val workload = item.string("service") ?: id
         add(podmanEvent(serverId, serverName, ServerEventType.CONTAINER_UPDATE_AVAILABLE,
-            "$context:$workload:$digest", item.string("name"), observed))
+            "$context:$workload:$digest", item.string("name"), checked?.toEpochMilli() ?: observed))
     }
     response.optJSONArray("jobs").objects().forEach { job ->
         val state = when (job.string("state")) {

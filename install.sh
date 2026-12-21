@@ -931,7 +931,8 @@ configure_podman() {
         owner=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
         owner_arg=("$owner")
     fi
-    ensure_arch_packages podman podman podman-compose podman-compose skopeo skopeo newuidmap shadow newgidmap shadow || return 1
+    ensure_arch_packages podman podman podman-compose podman-compose skopeo skopeo \
+        curl curl python3 python newuidmap shadow newgidmap shadow || return 1
     as_root bash "$source_dir/deploy/podman/install.sh" "${owner_arg[@]}" <&3
 }
 

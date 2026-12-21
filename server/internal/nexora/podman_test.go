@@ -87,8 +87,9 @@ func TestPodmanUpdateJobIsScopedAndReconnects(t *testing.T) {
 		case "inventory":
 			return json.Marshal([]map[string]string{{"id": id, "name": "photos", "image": "example.org/photos:v1"}})
 		case "registry_scan":
-			return json.Marshal(map[string]any{"complete": true, "checked_at": time.Now(),
-				"items": []map[string]any{{"id": id, "name": "photos", "state": "available", "can_apply": true}}})
+			now := time.Now()
+			return json.Marshal(map[string]any{"complete": false, "checked_at": now,
+				"items": []map[string]any{{"id": id, "name": "photos", "state": "available", "can_apply": true, "checked_at": now}}})
 		case "update_check", "update_submit", "update_status":
 			if request.ID != id || request.Context != "personal" || request.Kind != "containers" {
 				t.Errorf("unscoped update request %+v", request)
@@ -140,7 +141,7 @@ func TestPodmanUpdateJobIsScopedAndReconnects(t *testing.T) {
 	waitFor(apps, prefix+"/updates?context=personal", `"state":"available"`)
 	waitFor(apps, prefix+"/updates?context=personal", `"all_checked":false`)
 	request(apps, "POST", prefix+"/updates/check?context=personal", 202)
-	waitFor(apps, prefix+"/updates?context=personal", `"all_checked":true`)
+	waitFor(apps, prefix+"/updates?context=personal", `"stale":true`)
 	request(apps, "POST", prefix+"/updates/apply?context=root&id="+id, 409)
 	accepted := request(apps, "POST", apply, 202)
 	var job updateJob

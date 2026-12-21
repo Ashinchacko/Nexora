@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -17,28 +18,72 @@ import (
 )
 
 const archNewsFeed = "https://archlinux.org/feeds/news/"
+const archSecurityFeed = "https://security.archlinux.org/all.json"
 
 type archAdvisory struct {
+	Name     string   `json:"name"`
 	Packages []string `json:"packages"`
 	Fixed    string   `json:"fixed"`
 	Severity string   `json:"severity"`
+	Status   string   `json:"status"`
 	Issues   []string `json:"issues"`
 }
 
 var archCVE = regexp.MustCompile(`^CVE-[0-9]{4}-[0-9]{4,}$`)
+var archAVG = regexp.MustCompile(`^AVG-[1-9][0-9]*$`)
 
 func unavailableArchSecurity() archUpdateSecurity {
-	return archUpdateSecurity{Status: "unavailable", Unfixed: []archVulnerability{}}
+	return archUpdateSecurity{Status: "unavailable", Fixed: []archVulnerability{},
+		Unfixed: []archVulnerability{}, Unknown: []archVulnerability{}}
+}
+
+func retainArchSecurity(fresh, previous archUpdateSecurity, now time.Time) archUpdateSecurity {
+	if fresh.Status == "available" {
+		fresh.CheckedAt = &now
+	} else if previous.CheckedAt != nil {
+		previous.Status = "stale"
+		return previous
+	}
+	return fresh
 }
 
 func (m *archUpdateMonitor) security(ctx context.Context, packages []archPackageUpdate) archUpdateSecurity {
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
+	if m.tracker == nil {
+		return unavailableArchSecurity()
+	}
+	body, err := m.tracker(ctx)
+	var records []json.RawMessage
+	if err != nil || json.Unmarshal(body, &records) != nil || len(records) == 0 {
+		return unavailableArchSecurity()
+	}
+	tracker, err := os.CreateTemp("", "nexora-arch-security-")
+	if err != nil {
+		return unavailableArchSecurity()
+	}
+	defer os.Remove(tracker.Name())
+	_, writeErr := tracker.Write(body)
+	if closeErr := tracker.Close(); writeErr != nil || closeErr != nil {
+		return unavailableArchSecurity()
+	}
 	output, _, code := m.run(ctx, nil, "/usr/bin/arch-audit", "--json", "--show-testing", "--color", "never",
-		"--source", "https://security.archlinux.org/all.json")
+		"--source", tracker.Name())
 	var advisories []archAdvisory
 	if code != 0 || json.Unmarshal(output, &advisories) != nil || advisories == nil || len(advisories) > 4096 {
 		return unavailableArchSecurity()
+	}
+	output, _, code = m.run(ctx, nil, "/usr/bin/pacman", "-Q")
+	if code != 0 {
+		return unavailableArchSecurity()
+	}
+	installed := make(map[string]string)
+	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || !archPackageName.MatchString(fields[0]) || !archVersion.MatchString(fields[1]) {
+			return unavailableArchSecurity()
+		}
+		installed[fields[0]] = fields[1]
 	}
 	index := make(map[string]int, len(packages))
 	for i, pkg := range packages {
@@ -46,6 +91,23 @@ func (m *archUpdateMonitor) security(ctx context.Context, packages []archPackage
 	}
 	fixed := map[string]archVulnerability{}
 	unfixed := map[string]archVulnerability{}
+	unknown := map[string]archVulnerability{}
+	type comparison struct {
+		order int
+		valid bool
+	}
+	compared := make(map[[2]string]comparison)
+	compare := func(left, right string) comparison {
+		key := [2]string{left, right}
+		if result, ok := compared[key]; ok {
+			return result
+		}
+		output, _, code := m.run(ctx, nil, "/usr/bin/vercmp", left, right)
+		order, err := strconv.Atoi(strings.TrimSpace(string(output)))
+		result := comparison{order, code == 0 && err == nil}
+		compared[key] = result
+		return result
+	}
 	for _, advisory := range advisories {
 		if len(advisory.Packages) == 0 || (advisory.Fixed != "" && !archVersion.MatchString(advisory.Fixed)) {
 			return unavailableArchSecurity()
@@ -54,40 +116,76 @@ func (m *archUpdateMonitor) security(ctx context.Context, packages []archPackage
 			if !archPackageName.MatchString(name) {
 				return unavailableArchSecurity()
 			}
+			version := installed[name]
+			if version == "" {
+				continue
+			}
 			group := unfixed
-			if i, exists := index[name]; exists && advisory.Fixed != "" {
-				output, _, code := m.run(ctx, nil, "/usr/bin/vercmp", packages[i].AvailableVersion, advisory.Fixed)
-				comparison, err := strconv.Atoi(strings.TrimSpace(string(output)))
-				if err != nil || code != 0 {
-					return unavailableArchSecurity()
-				}
-				if comparison >= 0 {
-					group = fixed
+			if strings.EqualFold(advisory.Status, "unknown") {
+				group = unknown
+			} else if advisory.Fixed != "" {
+				current := compare(version, advisory.Fixed)
+				switch {
+				case !current.valid:
+					group = unknown
+				case current.order >= 0:
+					continue
+				case packages == nil:
+					group = unknown
+				default:
+					if i, exists := index[name]; exists {
+						candidate := compare(packages[i].AvailableVersion, advisory.Fixed)
+						switch {
+						case !candidate.valid || packages[i].InstalledVersion != version:
+							group = unknown
+						case candidate.order >= 0:
+							group = fixed
+						}
+					}
 				}
 			}
-			addArchVulnerability(group, name, advisory)
+			addArchVulnerability(group, name, version, advisory)
 		}
+	}
+	if ctx.Err() != nil {
+		return unavailableArchSecurity()
 	}
 	for name, advisory := range fixed {
 		pkg := &packages[index[name]]
 		pkg.SecurityFix, pkg.Severity, pkg.CVEs = true, advisory.Severity, advisory.CVEs
 	}
-	result := make([]archVulnerability, 0, len(unfixed))
-	for _, advisory := range unfixed {
+	count := len(fixed)
+	result := archUpdateSecurity{Status: "available", FixCount: &count, Fixed: sortedArchVulnerabilities(fixed),
+		Unfixed: sortedArchVulnerabilities(unfixed), Unknown: sortedArchVulnerabilities(unknown)}
+	if packages == nil {
+		result.FixCount = nil
+	}
+	return result
+}
+
+func sortedArchVulnerabilities(group map[string]archVulnerability) []archVulnerability {
+	result := make([]archVulnerability, 0, len(group))
+	for _, advisory := range group {
 		result = append(result, advisory)
 	}
 	slices.SortFunc(result, func(a, b archVulnerability) int { return strings.Compare(a.Name, b.Name) })
-	count := len(fixed)
-	return archUpdateSecurity{Status: "available", FixCount: &count, Unfixed: result}
+	return result
 }
 
-func addArchVulnerability(group map[string]archVulnerability, name string, advisory archAdvisory) {
+func addArchVulnerability(group map[string]archVulnerability, name, installed string, advisory archAdvisory) {
 	const maxCVEs = 50
-	entry := group[name]
+	entry, alreadyReported := group[name]
 	entry.Name = name
+	entry.InstalledVersion = installed
 	severity := []string{"", "Low", "Medium", "High", "Critical"}
-	if slices.Index(severity, advisory.Severity) > slices.Index(severity, entry.Severity) {
+	if !alreadyReported || slices.Index(severity, advisory.Severity) > slices.Index(severity, entry.Severity) {
 		entry.Severity = advisory.Severity
+		if advisory.Fixed != "" {
+			entry.FixedVersion = advisory.Fixed
+		}
+		if archAVG.MatchString(advisory.Name) {
+			entry.AdvisoryURL = "https://security.archlinux.org/" + advisory.Name
+		}
 	}
 	for _, cve := range advisory.Issues {
 		if len(entry.CVEs) >= maxCVEs {
@@ -108,36 +206,59 @@ type archUpdateAnnouncement struct {
 }
 
 type archUpdateNews struct {
-	Status string                   `json:"status"`
-	Items  []archUpdateAnnouncement `json:"items"`
+	Status    string                   `json:"status"`
+	CheckedAt *time.Time               `json:"checked_at,omitempty"`
+	Items     []archUpdateAnnouncement `json:"items"`
+}
+
+func retainArchNews(fresh, previous archUpdateNews, now time.Time) archUpdateNews {
+	if fresh.Status == "available" {
+		fresh.CheckedAt = &now
+	} else if previous.CheckedAt != nil {
+		previous.Status = "stale"
+		return previous
+	}
+	return fresh
 }
 
 func unavailableArchNews() archUpdateNews {
 	return archUpdateNews{Status: "unavailable", Items: []archUpdateAnnouncement{}}
 }
 
-func fetchArchUpdateNews(ctx context.Context, now time.Time) archUpdateNews {
+func fetchArchSecurityTracker(ctx context.Context) ([]byte, error) {
+	return readArchFeed(ctx, archSecurityFeed, 10<<20)
+}
+
+func readArchFeed(ctx context.Context, feed string, maxSize int64) ([]byte, error) {
 	client := http.Client{
 		Timeout: 12 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	r, err := http.NewRequestWithContext(ctx, http.MethodGet, archNewsFeed, nil)
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, feed, nil)
 	if err != nil {
-		return unavailableArchNews()
+		return nil, err
 	}
 	r.Header.Set("User-Agent", "Nexora Arch Updates")
 	resp, err := client.Do(r)
 	if err != nil {
-		return unavailableArchNews()
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return unavailableArchNews()
+		return nil, errors.New("Arch feed returned an unexpected HTTP status")
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, (512<<10)+1))
-	if err != nil || len(body) > 512<<10 {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSize+1))
+	if err != nil || int64(len(body)) > maxSize {
+		return nil, errors.New("could not read the Arch feed within its size limit")
+	}
+	return body, nil
+}
+
+func fetchArchUpdateNews(ctx context.Context, now time.Time) archUpdateNews {
+	body, err := readArchFeed(ctx, archNewsFeed, 512<<10)
+	if err != nil {
 		return unavailableArchNews()
 	}
 	result, err := parseArchUpdateNews(body, now)

@@ -368,17 +368,17 @@ private fun PodmanInventoryRow(kind: PodmanKind, row: PodmanRow, onOpen: () -> U
 }
 
 @Composable
-internal fun PodmanContextPicker(contexts: List<PodmanContext>, context: PodmanContext, onContext: (String) -> Unit) {
+internal fun PodmanContextPicker(contexts: List<PodmanContext>, context: PodmanContext, onContext: (String) -> Unit, showOwner: Boolean = true) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         if (contexts.size == 1) {
             Text(context.label, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
-            MotionTextButton({ expanded = true }) { Text(context.label + "  ▾") }
+            MotionTextButton({ expanded = true }) { Text((if (showOwner) context.label else context.id) + "  ▾") }
             DropdownMenu(expanded, { expanded = false }) {
                 contexts.forEach { item ->
-                    DropdownMenuItem(text = { Text(item.label) }, onClick = { expanded = false; onContext(item.id) })
+                    DropdownMenuItem(text = { Text(if (showOwner) item.label else item.id) }, onClick = { expanded = false; onContext(item.id) })
                 }
             }
         }

@@ -6,19 +6,29 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.Instant
 
 class PodmanPresentationTest {
     private val id = "1".repeat(64)
 
     @Test
-    fun availableManualUpdateSuppressesUpToDateMessage() {
-        val current = JSONObject().put("state", "up_to_date")
-        val manual = JSONObject().put("state", "available").put("can_apply", false)
-        val automatic = JSONObject().put("state", "available").put("can_apply", true)
-        assertTrue(manualUpdate(manual))
-        assertFalse(manualUpdate(automatic))
-        assertTrue(allAutomaticUpdatesCurrent(listOf(current), emptyList()))
-        assertFalse(allAutomaticUpdatesCurrent(listOf(current), listOf(manual)))
+    fun onlyFreshAuthorizedUpdatesInTheSelectedRuntimeCanBeApplied() {
+        val now = Instant.parse("2026-12-21T12:00:00Z")
+        val item = JSONObject().put("state", "available").put("can_apply", true).put("id", id)
+            .put("context", "photos").put("checked_at", "2026-12-21T11:00:00Z")
+        assertTrue(freshApplyTarget(item, "photos", now))
+        assertFalse(freshApplyTarget(item, "other", now))
+        assertFalse(freshApplyTarget(item, "photos", now.plusSeconds(6 * 60 * 60)))
+        assertFalse(freshApplyTarget(item.put("stale", true), "photos", now))
+        assertFalse(freshApplyTarget(item.put("stale", false).put("can_apply", false), "photos", now))
+    }
+
+    @Test
+    fun applyOnlySendsAVersionWhenReviewIncludesTheExactRelease() {
+        assertEquals("podman/updates/apply?context=photos&id=$id", PodmanRequest.apply("photos", id).path)
+        assertEquals("podman/updates/apply?context=photos&id=$id&version=v4.1.0",
+            PodmanRequest.apply("photos", id, "v4.1.0").path)
+        assertTrue(runCatching { PodmanRequest.apply("photos", id, "v4.1.0&version=v4.2.0") }.isFailure)
     }
 
     @Test

@@ -174,6 +174,34 @@ internal class SshTransport(context: Context) {
         return fixedRequest(pairing, command.command, attempt, null, allowed)
     }
 
+    fun backgroundUpdateStatus(
+        pairing: Pairing, id: String?, attempt: SshConnectAttempt, allowed: () -> Boolean,
+    ): String {
+        require(id == null || backupOperationId.matches(id))
+        return fixedRequest(pairing, "/usr/local/libexec/nexora-system-update background-status" +
+            id?.let { " $it" }.orEmpty(), attempt, null, allowed)
+    }
+
+    fun backgroundUpdateAuthorize(
+        pairing: Pairing, id: String, restorePoint: Boolean, response: Pair<String, String>?,
+        attempt: SshConnectAttempt, allowed: () -> Boolean, onPassword: () -> CharArray?,
+    ): String {
+        require(backupOperationId.matches(id))
+        val request = if (response == null) {
+            "background-submit $id " + if (restorePoint) "snapshot" else "plain"
+        } else {
+            require(backupOperationId.matches(response.first) && response.second.length <= 120)
+            require(response.second.all { it in ' ' .. '~' })
+            val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(
+                response.second.ifEmpty { " " }.toByteArray(Charsets.US_ASCII),
+            )
+            "background-respond $id ${response.first} $encoded"
+        }
+        return sudoAuthorization(pairing, attempt, allowed, onPassword) { prompt ->
+            "/usr/bin/sudo -k -S -p '$prompt' -- /usr/local/libexec/nexora-system-update $request"
+        }
+    }
+
     fun backupRequest(
         pairing: Pairing,
         command: SshBackupCommand,

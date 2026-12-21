@@ -252,14 +252,23 @@ def snapper(config, *args):
     return ["/usr/bin/snapper", "--config", config, *args]
 
 
-def root_config():
-    if run(["/usr/bin/findmnt", "-n", "-o", "FSTYPE", "--mountpoint", "/"]).stdout.strip() != "btrfs":
+def root_config(optional=False):
+    mount = run(["/usr/bin/findmnt", "-n", "-o", "FSTYPE", "--mountpoint", "/"])
+    if mount.returncode:
+        raise Unavailable("The root filesystem could not be verified.")
+    if mount.stdout.strip() != "btrfs":
+        if optional:
+            return None
         raise Unavailable("A Btrfs root is required.")
+    if optional and not pathlib.Path("/usr/bin/snapper").is_file() and not os.path.lexists("/.snapshots"):
+        return None
     listing = run(["/usr/bin/snapper", "--utc", "--csvout", "list-configs", "--columns", "config,subvolume"])
     if listing.returncode:
         raise Unavailable("Snapper configuration could not be verified.")
     configs = [row["config"] for row in csv.DictReader(listing.stdout.splitlines())
                if row.get("subvolume") == "/" and CONFIG.fullmatch(row.get("config", ""))]
+    if optional and not configs and not os.path.lexists("/.snapshots"):
+        return None
     if len(configs) != 1:
         raise Unavailable("A single Snapper configuration for / is required.")
     name = configs[0]
@@ -428,6 +437,50 @@ def update_with_restore_point():
     return code
 
 
+def required_update_snapshot(config, kind, operation, pre=None):
+    args = ["create", "--type", kind, "--read-only", "--print-number", "--cleanup-algorithm", "number",
+            "--userdata", f"nexora=update,operation={operation}",
+            "--description", "Before Nexora system upgrade" if kind == "pre" else "After Nexora system upgrade"]
+    if pre is not None:
+        args.extend(["--pre-number", pre])
+    created = run(snapper(config, *args), timeout=60)
+    identifier = created.stdout.strip()
+    if created.returncode or not re.fullmatch(r"[1-9][0-9]{0,9}", identifier):
+        raise Unavailable(f"Snapper did not return a {kind}-update restore point.")
+    listed = run(snapper(config, "--csvout", "list", "--columns", "number,type,pre-number,userdata,read-only"))
+    for row in csv.DictReader(io.StringIO(listed.stdout)):
+        if (not listed.returncode and row.get("number") == identifier and row.get("type") == kind
+                and (pre is None or row.get("pre-number") == pre)
+                and row.get("read-only") in {"yes", "true", "1"}
+                and {f"operation={operation}", "nexora=update"} <= {tag.strip() for tag in (row.get("userdata") or "").split(",")}):
+            return identifier
+    raise Unavailable(f"Snapper could not verify the {kind}-update restore point.")
+
+
+def update_with_required_restore_point(operation, optional=False):
+    try:
+        config = root_config(optional=optional)
+        if config is None:
+            return subprocess.call(["/usr/bin/pacman", "-Syu"])
+        print("Creating pre-update restore point.", flush=True)
+        pre = required_update_snapshot(config, "pre", operation)
+    except (Unavailable, OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        print("Required pre-update restore point could not be verified. Packages were left unchanged.", flush=True)
+        return 90
+    print(f"Verified pre-update restore point {pre}.", flush=True)
+    code = subprocess.call(["/usr/bin/pacman", "-Syu"])
+    if code == 0:
+        try:
+            print("Verifying post-update restore point.", flush=True)
+            post = required_update_snapshot(config, "post", operation, pre=pre)
+            print(f"Verified post-update restore point {post}.", flush=True)
+        except (Unavailable, OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+            print("Packages were upgraded, but the post-update restore point could not be verified.", flush=True)
+            code = 91
+    subprocess.run(["/usr/bin/systemctl", "start", "--no-block", "nexora-backup-status.service"], check=False)
+    return code
+
+
 def main(args):
     os.umask(0o077)
     try:
@@ -444,6 +497,11 @@ def main(args):
             if os.geteuid() != 0:
                 raise Unavailable("This operation requires interactive sudo.")
             return update_with_restore_point()
+        if (len(args) == 2 and args[0] in {"_update-required", "_update-if-configured"}
+                and re.fullmatch(r"[a-f0-9]{32}", args[1])):
+            if os.geteuid() != 0:
+                raise Unavailable("This operation requires interactive sudo.")
+            return update_with_required_restore_point(args[1], optional=args[0] == "_update-if-configured")
         if len(args) == 2 and args[0] == "_apply":
             if os.geteuid() != 0:
                 raise Unavailable("This operation requires interactive sudo.")

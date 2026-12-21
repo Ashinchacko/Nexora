@@ -45,9 +45,11 @@ internal class PodmanRequest private constructor(
             require(PodmanKind.Containers.validId(id))
             return PodmanRequest("${request.path}&id=$id", post = true)
         }
-        fun apply(context: String, id: String): PodmanRequest {
+        fun apply(context: String, id: String, version: String? = null): PodmanRequest {
             require(PodmanKind.Containers.validId(id))
-            return PodmanRequest("${scoped(context, "updates/apply").path}&id=$id", post = true)
+            require(version == null || version.matches(Regex("v(?:0|[1-9][0-9]{0,8})\\.(?:0|[1-9][0-9]{0,8})\\.(?:0|[1-9][0-9]{0,8})")))
+            val reviewed = version?.let { "&version=$it" }.orEmpty()
+            return PodmanRequest("${scoped(context, "updates/apply").path}&id=$id$reviewed", post = true)
         }
 
         private fun resource(kind: PodmanKind, id: String): String {

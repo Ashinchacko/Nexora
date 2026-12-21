@@ -16,7 +16,7 @@ command() {
         printf '%s\n' /usr/bin/podman
     elif [[ $* == '-v pacman' ]]; then
         printf '%s\n' /usr/bin/pacman
-    elif [[ ${1:-} == -v && ${2:-} =~ ^(podman-compose|skopeo|newuidmap|newgidmap)$ ]]; then
+    elif [[ ${1:-} == -v && ${2:-} =~ ^(podman-compose|skopeo|curl|python3|newuidmap|newgidmap)$ ]]; then
         printf '/usr/bin/%s\n' "$2"
     else
         builtin command "$@"
@@ -85,5 +85,30 @@ fail_worker=no
 pairing_ssh='{"username":"media"}'
 configure_podman 3<<<'yes' >/dev/null
 [[ ${#calls[@]} == 1 && ${calls[0]} == "bash $root/deploy/podman/install.sh media" ]]
+
+# Exercise upgrade admission without creating or replacing units in /etc.
+source "$root/deploy/podman/install.sh"
+unit=nexora-podman-check.service
+fixture_dir=$(mktemp -d)
+trap 'unlink "$fixture_dir/missing" 2>/dev/null || true; unlink "$fixture_dir/stock"; rmdir "$fixture_dir"' EXIT
+new_unit="$root/deploy/podman/$unit"
+previous="$fixture_dir/stock"
+review_unit "$unit" "$new_unit" "$fixture_dir/missing"
+stat() {
+    [[ ${*: -1} == "$previous" ]] || return 1
+    printf '%s\n' '0:644'
+}
+sed -E '/^(StartLimitIntervalSec|StartLimitBurst|Restart|RestartSec)=/d' "$new_unit" >"$previous"
+review_unit "$unit" "$new_unit" "$previous"
+printf '\n# operator customization\n' >>"$previous"
+if review_unit "$unit" "$new_unit" "$previous"; then
+    printf '%s\n' 'Podman setup accepted an operator-customized checker unit.' >&2
+    exit 1
+fi
+ln -s "$previous" "$fixture_dir/missing"
+if review_unit "$unit" "$new_unit" "$fixture_dir/missing"; then
+    printf '%s\n' 'Podman setup accepted a symlinked checker unit.' >&2
+    exit 1
+fi
 
 printf '%s\n' 'Podman installer consent, preservation, dependency, and failure fixtures passed.'

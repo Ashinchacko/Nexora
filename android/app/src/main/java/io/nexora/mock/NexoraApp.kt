@@ -125,7 +125,6 @@ private const val NOTIFICATIONS = "Notifications"
 private const val NOTIFICATION_SETTINGS = "Notification Settings"
 private const val NOTIFICATION_PERMISSION = "Notification permission"
 private const val TEST_NOTIFICATION = "Test Notification"
-private const val UPDATE_SESSION = "Update session"
 private const val BACKUP_SESSION = "Snapshot operation"
 private val notificationRoutes = setOf(NOTIFICATIONS, NOTIFICATION_SETTINGS, NOTIFICATION_PERMISSION, TEST_NOTIFICATION)
 private fun rootFor(route: String) = when {
@@ -538,7 +537,7 @@ internal fun NexoraApp(
             backOffset = 0f
         }
     }
-    val terminalInsetsRoute = route == "Terminal" || route == UPDATE_SESSION || route == BACKUP_SESSION
+    val terminalInsetsRoute = route == "Terminal" || route == BACKUP_SESSION
     val terminalImeVisible = terminalInsetsRoute && WindowInsets.isImeVisible
     PredictiveBackHandler(enabled = stack.size > 1 && profile != null && !terminalImeVisible) { events ->
         previewBack(events, ::back)
@@ -806,12 +805,11 @@ internal fun NexoraApp(
                     route == BACKUP_SESSION -> SystemUpdateTerminal(auth.session.id, connection.pairing, allowTerminal,
                         terminalImeVisible, ::back, content, backup = true)
                     route == "Updates" -> SystemUpdatesScreen(updates, updatesModel::refresh, updatesModel::start,
-                        { open(UPDATE_SESSION) }, { switchRoot(Destination.Terminal) }, { powerSheet = true }, content,
+                        updatesModel::respond, { switchRoot(Destination.Terminal) }, { powerSheet = true }, content,
                         restorePointAvailable = backup.error == null && backup.report?.let {
                             it.configured && it.upgradeRestoreSupported
-                        } == true)
-                    route == UPDATE_SESSION -> SystemUpdateTerminal(auth.session.id, connection.pairing, allowTerminal,
-                        terminalImeVisible, ::back, content)
+                        } == true, sshAccount = connection.pairing.ssh?.username,
+                        onPassword = updatesModel::providePassword)
                     route == "Reference snapshot" -> ReferenceSnapshotScreen(state.snapshot, model::reload, content)
                 }
             }

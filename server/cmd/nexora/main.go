@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"syscall"
@@ -30,7 +32,7 @@ func main() {
 }
 
 func run() error {
-	mode := flag.String("mode", "serve", "serve, check, admin-status, provision-admin, podman-broker, podman-policy-check or podman-registry-check")
+	mode := flag.String("mode", "serve", "serve, check, update-checker, admin-status, provision-admin, podman-broker, podman-policy-check or podman-registry-check")
 	configPath := flag.String("config", "/etc/nexora/config.json", "server configuration path")
 	dbPath := flag.String("db", "/var/lib/nexora-data/nexora.db", "administrator and session database")
 	tlsDir := flag.String("tls-dir", os.Getenv("CREDENTIALS_DIRECTORY"), "directory with HTTPS credentials")
@@ -45,6 +47,12 @@ func run() error {
 		return runPodmanBroker()
 	case "podman-registry-check":
 		return runPodmanRegistryCheck()
+	case "podman-registry-check-local":
+		return runLocalPodmanRegistryCheck()
+	case "update-checker":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return nexora.RunUpdateChecker(ctx)
 	case "check", "serve":
 		config, err := nexora.ReadConfig(*configPath)
 		if err != nil {
@@ -93,7 +101,6 @@ func run() error {
 			return err
 		}
 		defer listener.Close()
-		nexora.StartUpdateChecks(ctx)
 		sampled := make(chan struct{})
 		go func() {
 			defer close(sampled)
@@ -225,12 +232,50 @@ func runPodmanRegistryCheck() error {
 		}
 		raw, err := client.Call(ctx, podman.Request{Operation: "registry_scan", Kind: "containers", Context: owner.ID}, nil)
 		var result podman.RegistryScan
-		if err != nil || nexora.DecodeJSON(bytes.NewReader(raw), &result) != nil || !result.Complete {
+		if err != nil || nexora.DecodeJSON(bytes.NewReader(raw), &result) != nil {
+			log.Printf("Podman registry scan: context=%q stage=broker_response", owner.ID)
 			partial = true
+			continue
+		}
+		if !result.Complete {
+			partial = true
+			for _, item := range result.Items {
+				if item.State == "unknown" || item.State == "registry_unavailable" {
+					log.Printf("Podman registry scan: context=%q workload=%q stage=verification state=%q reason=%q",
+						owner.ID, item.Name, item.State, item.Reason)
+				}
+			}
 		}
 	}
 	if partial {
 		return errors.New("at least one rootless Podman registry check was incomplete")
+	}
+	return nil
+}
+
+func runLocalPodmanRegistryCheck() error {
+	uid := os.Geteuid()
+	if uid == 0 || uid != os.Getuid() {
+		return errors.New("the local registry check must run directly as the rootless Podman owner")
+	}
+	account, err := user.Current()
+	if err != nil {
+		return errors.New("the local Podman account could not be identified")
+	}
+	owner := podman.Context{ID: "local", Owner: account.Username, UID: uid}
+	runtime := &podman.Runtime{Contexts: []podman.Context{owner}, Run: podman.RunCommand, Installed: podman.Installed}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	result, err := runtime.Handle(ctx, podman.Request{Operation: "registry_scan", Context: owner.ID, Kind: "containers"})
+	if err != nil {
+		return err
+	}
+	scan := result.(podman.RegistryScan)
+	if err := json.NewEncoder(os.Stdout).Encode(scan); err != nil {
+		return err
+	}
+	if !scan.Complete {
+		return errors.New("the local registry check was incomplete")
 	}
 	return nil
 }

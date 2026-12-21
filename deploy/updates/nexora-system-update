@@ -29,6 +29,8 @@ HISTORY_SIZE = 16
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 MAINTENANCE_LOCKS = (pathlib.Path("/run/nexora-storage.lock"), pathlib.Path("/run/nexora-deploy.lock"))
 STAGES = (
+    (re.compile(r"^Creating pre-update restore point"), "snapshotting"),
+    (re.compile(r"^Verifying post-update restore point"), "verifying"),
     (re.compile(r"^\[sudo\] password for [^:]+:\s*$"), "awaiting_sudo"),
     (re.compile(r"^:: Synchronizing package databases"), "synchronizing"),
     (re.compile(r"^(?:resolving dependencies|looking for conflicting packages)"), "resolving"),
@@ -384,6 +386,10 @@ def status(user, path, boot):
 
 
 def main(args):
+    if args and args[0] in {"background-status", "background-submit", "background-respond", "background-work"}:
+        sys.path.insert(0, "/usr/local/libexec/nexora-update")
+        import background_upgrade
+        return background_upgrade.main(args, sys.modules[__name__])
     if args not in (["status"], ["start"], ["start-with-restore-point"], ["attach"]) and not (
         len(args) in (2, 3) and args[0] == "_run" and JOB_ID.fullmatch(args[1])
         and (len(args) == 2 or args[2] == "restore-point")

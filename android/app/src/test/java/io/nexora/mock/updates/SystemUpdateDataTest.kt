@@ -11,6 +11,32 @@ import org.junit.Test
 
 class SystemUpdateDataTest {
     @Test
+    fun staleSecurityAndNewsKeepSeparateTimestampsAndVerifiedLinks() {
+        val snapshot = UpdateCheck.decode(JSONObject("""
+            {"status":"current","checked_at":"2026-12-19T15:00:00Z","packages":[],
+             "security":{"status":"stale","checked_at":"2026-12-19T10:00:00Z","fix_count":1,
+               "fixed":[{"name":"a","installed_version":"1","fixed_version":"2","severity":"High",
+                 "cves":["CVE-2026-1234"],"advisory_url":"https://security.archlinux.org/AVG-123/"}],
+               "unfixed":[{"name":"b","installed_version":"1","cves":["CVE-2026-5555"],
+                 "advisory_url":"https://security.archlinux.org@elsewhere.invalid/AVG-123"}],
+               "unknown":[{"name":"c","advisory_url":"https://security.archlinux.org/AVG-123?redirect=1"}]},
+             "announcements":{"status":"stale","checked_at":"2026-12-19T09:00:00Z","items":[
+                {"title":"Manual steps","url":"https://archlinux.org/news/manual/",
+                 "requires_review":true,"published_at":"2026-12-18T08:00:00Z"}]}}
+        """.trimIndent())).snapshot!!
+        assertEquals(1, snapshot.securityCount)
+        assertEquals(1, snapshot.unfixedSecurityCount)
+        assertEquals("https://security.archlinux.org/AVG-123/", snapshot.fixedVulnerabilities.single().advisoryUrl)
+        assertEquals("https://security.archlinux.org/CVE-2026-5555", snapshot.unfixedVulnerabilities.single().advisoryUrl)
+        assertNull(snapshot.unknownVulnerabilities.single().advisoryUrl)
+        assertEquals(Instant.parse("2026-12-19T10:00:00Z"), snapshot.securityCheckedAt)
+        assertEquals(Instant.parse("2026-12-19T09:00:00Z"), snapshot.announcementsCheckedAt)
+        assertEquals(Instant.parse("2026-12-18T08:00:00Z"), snapshot.announcements.single().publishedAt)
+        assertTrue(snapshot.securityStale)
+        assertTrue(snapshot.announcementsStale)
+    }
+
+    @Test
     fun repositoryFailureRetainsLastSuccessfulUpdatesAndDoesNotReportCurrent() {
         val check = UpdateCheck.decode(JSONObject("""
             {"status":"repository_unavailable","checked_at":"2026-12-19T12:00:00Z",

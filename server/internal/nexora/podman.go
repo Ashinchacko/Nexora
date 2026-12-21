@@ -524,8 +524,7 @@ func (a *appsAPI) applyUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	snapshot := a.updates[contextID]
 	update, eligible := eligibleUpdate(snapshot.Items, id)
-	if snapshot.Checking || snapshot.Stale || snapshot.CheckedAtMS == 0 ||
-		time.Since(time.UnixMilli(snapshot.CheckedAtMS)) > 6*time.Hour || !eligible {
+	if snapshot.Checking || !eligible {
 		a.mu.Unlock()
 		apiError(w, http.StatusConflict, "check_update_first")
 		return
@@ -566,7 +565,12 @@ func (a *appsAPI) applyUpdate(w http.ResponseWriter, r *http.Request) {
 func eligibleUpdate(items []json.RawMessage, id string) (podman.Update, bool) {
 	for _, item := range items {
 		var update podman.Update
-		if json.Unmarshal(item, &update) == nil && update.ID == id && update.State == "available" && update.CanApply {
+		var freshness struct {
+			Stale bool `json:"stale"`
+		}
+		if json.Unmarshal(item, &update) == nil && json.Unmarshal(item, &freshness) == nil &&
+			update.ID == id && update.State == "available" && update.CanApply && !freshness.Stale &&
+			!update.CheckedAt.IsZero() && time.Since(update.CheckedAt) >= 0 && time.Since(update.CheckedAt) <= 6*time.Hour {
 			return update, true
 		}
 	}

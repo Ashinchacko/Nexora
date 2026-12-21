@@ -172,10 +172,12 @@ func RunCommand(ctx context.Context, owner Context, program string, args ...stri
 		groups = append(groups, uint32(number))
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
-	cmd.Dir = "/"
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid:    true,
-		Credential: &syscall.Credential{Uid: uint32(owner.UID), Gid: uint32(gid), Groups: groups},
+	cmd.Dir = account.HomeDir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if os.Geteuid() == 0 {
+		cmd.SysProcAttr.Credential = &syscall.Credential{Uid: uint32(owner.UID), Gid: uint32(gid), Groups: groups}
+	} else if owner.UID != os.Geteuid() {
+		return nil, errors.New("a local registry check cannot switch Linux users")
 	}
 	cmd.Env = []string{"PATH=/usr/bin", "LANG=C.UTF-8", "HOME=" + account.HomeDir,
 		"USER=" + owner.Owner, "LOGNAME=" + owner.Owner, "SYSTEMD_COLORS=0", "SYSTEMD_PAGER=cat"}

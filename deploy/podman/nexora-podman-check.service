@@ -4,6 +4,8 @@ Requires=nexora-podman.socket
 After=nexora-podman.socket network-online.target
 Wants=network-online.target
 ConditionFileIsExecutable=/usr/local/bin/nexora-server
+StartLimitIntervalSec=2h
+StartLimitBurst=3
 
 [Service]
 Type=oneshot
@@ -11,6 +13,8 @@ User=nexora
 Group=nexora
 ExecStart=/usr/local/bin/nexora-server --mode=podman-registry-check
 TimeoutStartSec=28min
+Restart=on-failure
+RestartSec=15min
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX

@@ -61,7 +61,7 @@ internal fun LiveAppsScreen(
                 when (tab) {
                     0 -> DiscoverScreen(sessionId, serverId, repository, discover, { select(2) }, onMessage)
                     1 -> LiveUpdatesScreen(sessionId, serverId, repository, requestedCheck, { requestedCheck = null },
-                        onMessage, onUpdateSnapshot, discover = discover)
+                        onMessage, onUpdateSnapshot)
                     2 -> LivePodmanScreen(sessionId, repository, onMessage) { context, id ->
                         requestedCheck = "$context:$id"
                         select(1)
