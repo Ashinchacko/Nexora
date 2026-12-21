@@ -1,5 +1,6 @@
 package io.nexora.mock.updates
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
@@ -29,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import io.nexora.mock.backup.BackupAdministratorDialog
 import io.nexora.mock.design.MetricLabel
 import io.nexora.mock.design.MotionOutlinedButton
 import io.nexora.mock.design.MotionTextButton
@@ -48,11 +51,13 @@ internal fun SystemUpdatesScreen(
     state: SystemUpdatesState,
     onRefresh: () -> Unit,
     onStart: (Boolean) -> Unit,
-    onAttach: () -> Unit,
+    onRespond: (String, String) -> Unit,
     onSshSetup: () -> Unit,
     onPower: () -> Unit,
     modifier: Modifier = Modifier,
     restorePointAvailable: Boolean = false,
+    sshAccount: String? = null,
+    onPassword: (CharArray?) -> Unit,
 ) {
     val snapshot = state.snapshot
     val job = state.job
@@ -60,17 +65,24 @@ internal fun SystemUpdatesScreen(
     val online = state.connection == UpdateConnection.Online
     val canStart = state.canStart && online && !active && !state.jobBusy
     val notices = snapshot?.announcements.orEmpty()
-    val reviewRequired = notices.any { it.requiresReview }
+    val newsNeedsManualCheck = snapshot?.announcementsAvailable != true || snapshot.announcementsStale
+    val reviewRequired = newsNeedsManualCheck || notices.any { it.requiresReview }
     val refreshAllowed = online && !state.checking
     var confirm by remember { mutableStateOf(false) }
-    var restorePoint by remember(restorePointAvailable) { mutableStateOf(restorePointAvailable) }
-    var reviewed by remember(notices) { mutableStateOf(false) }
+    var reviewed by remember(notices, newsNeedsManualCheck) { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
     var openError by remember { mutableStateOf(false) }
+    var securitySection by remember { mutableStateOf<SecuritySection?>(null) }
     val uriHandler = LocalUriHandler.current
     fun refresh() { if (refreshAllowed) onRefresh() }
     fun openNotice(notice: UpdateAnnouncement) {
         openError = runCatching { uriHandler.openUri(notice.url) }.isFailure
+    }
+    val selectedSection = securitySection
+    if (selectedSection != null) {
+        BackHandler { securitySection = null }
+        SecurityDetails(snapshot, selectedSection, modifier) { securitySection = null }
+        return
     }
     PullToRefreshBox(isRefreshing = state.checking, onRefresh = ::refresh, modifier = modifier) {
         LazyColumn(
@@ -94,12 +106,26 @@ internal fun SystemUpdatesScreen(
                 InfoList("Package updates", buildList {
                     add("Available updates" to (snapshot?.takeIf { it.checkedAt != null }?.packages?.size?.toString()
                         ?: "Unavailable"))
-                    add("Security updates" to (snapshot?.securityCount?.toString() ?: "Security status unavailable"))
-                    snapshot?.unfixedSecurityCount?.takeIf { it > 0 }?.let {
-                        add("Vulnerable packages without an available fix" to it.toString())
-                    }
                     add("Last checked" to (snapshot?.checkedAt?.let(stampLabel::format) ?: "Unavailable"))
                 })
+            }
+            item {
+                MonitorPanel {
+                    SectionTitle("Security")
+                    MotionTextButton(onClick = { securitySection = SecuritySection.Fixes }) {
+                        Text("Security updates · ${snapshot?.securityCount ?: "Unavailable"}")
+                    }
+                    MotionTextButton(onClick = { securitySection = SecuritySection.Unfixed }) {
+                        Text("Vulnerable packages without an available fix · ${snapshot?.unfixedSecurityCount ?: "Unavailable"}")
+                    }
+                    snapshot?.unknownVulnerabilities?.takeIf { it.isNotEmpty() }?.let {
+                        MotionTextButton(onClick = { securitySection = SecuritySection.Unknown }) {
+                            Text("Fix availability unverified · ${it.size}")
+                        }
+                    }
+                    snapshot?.securityCheckedAt?.let { MetricLabel("Advisories checked ${stampLabel.format(it)}") }
+                    if (snapshot?.securityStale == true) MetricLabel("Showing the last successful security check.")
+                }
             }
             if (snapshot != null && snapshot.checkedAt != null && snapshot.packages.isEmpty() && online &&
                 state.checkError == null && !state.checking) {
@@ -108,11 +134,14 @@ internal fun SystemUpdatesScreen(
             if (snapshot != null && !snapshot.announcementsAvailable) {
                 item { MetricLabel("Arch Linux announcements are unavailable.") }
             }
-            if (notices.isNotEmpty()) item {
+            if (notices.isNotEmpty() || snapshot?.announcementsCheckedAt != null) item {
                 MonitorPanel {
                     SectionTitle("Arch Linux announcements")
+                    snapshot?.announcementsCheckedAt?.let { MetricLabel("Checked ${stampLabel.format(it)}") }
+                    if (snapshot?.announcementsStale == true) MetricLabel("Showing the last successful announcement check.")
                     notices.forEach { notice ->
                         Text(notice.title, style = MaterialTheme.typography.bodyMedium)
+                        notice.publishedAt?.let { MetricLabel(stampLabel.format(it)) }
                         if (notice.requiresReview) MetricLabel("Review before upgrading. Manual intervention may be required.")
                         MotionTextButton(onClick = { openNotice(notice) }) { Text("Read announcement") }
                     }
@@ -120,16 +149,21 @@ internal fun SystemUpdatesScreen(
                 }
             }
             if (job != null) item {
-                UpgradeStatus(job, reportLive = online && state.jobError == null)
+                UpgradeStatus(job, reportLive = online)
             }
             state.jobError?.let { message -> item { MetricLabel(message) } }
+            if (state.authorizing) item { MetricLabel("Authenticating administrator") }
+            job?.prompt?.let { prompt ->
+                item(key = prompt.id) {
+                    UpgradePromptPanel(prompt, online && !state.authorizing, onRespond)
+                }
+            }
             item {
                 when {
-                    active -> PrimaryButton(onClick = onAttach, modifier = Modifier.fillMaxWidth(),
-                        enabled = online && state.jobError == null) { Text("View update session") }
+                    active -> Unit
                     !state.sshConfigured -> MotionOutlinedButton(onClick = onSshSetup, modifier = Modifier.fillMaxWidth(),
                         enabled = online) { Text("Set up SSH") }
-                    else -> PrimaryButton(onClick = { reviewed = false; restorePoint = restorePointAvailable; confirm = true }, modifier = Modifier.fillMaxWidth(),
+                    else -> PrimaryButton(onClick = { reviewed = false; confirm = true }, modifier = Modifier.fillMaxWidth(),
                         enabled = canStart) { Text("Update system") }
                 }
             }
@@ -164,15 +198,14 @@ internal fun SystemUpdatesScreen(
                 Text("Updates will continue on the server if your phone disconnects.")
                 Text("Some upgrades may require administrator input.")
                 if (restorePointAvailable) {
-                    Row(Modifier.toggleable(value = restorePoint, role = Role.Checkbox, onValueChange = { restorePoint = it })
-                        .heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Checkbox(checked = restorePoint, onCheckedChange = null)
-                        Text("Create a system restore point before updating.")
-                    }
+                    Text("The server will verify a restore point before and after the upgrade.")
                 }
-                if (snapshot?.announcementsAvailable == false) {
-                    Text("The Arch Linux announcements feed is unavailable. Check Arch Linux news for manual-intervention notices.")
+                if (newsNeedsManualCheck) {
+                    Text("Check Arch Linux news for current manual-intervention notices.")
+                    MotionTextButton(onClick = {
+                        openError = runCatching { uriHandler.openUri("https://archlinux.org/news/") }.isFailure
+                    }) { Text("Open Arch Linux news") }
+                    if (openError) MetricLabel("Unable to open Arch Linux news.")
                 }
                 if (reviewRequired) {
                     Row(
@@ -183,7 +216,7 @@ internal fun SystemUpdatesScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Checkbox(checked = reviewed, onCheckedChange = null)
-                        Text("I reviewed the listed Arch Linux manual-intervention announcements.")
+                        Text("I reviewed the applicable Arch Linux manual-intervention announcements.")
                     }
                 }
                 state.jobError?.let { MetricLabel(it) }
@@ -192,11 +225,92 @@ internal fun SystemUpdatesScreen(
         confirmButton = {
             MotionTextButton(enabled = canStart && (!reviewRequired || reviewed), onClick = {
                 confirm = false
-                onStart(restorePointAvailable && restorePoint)
+                onStart(restorePointAvailable)
             }) { Text("Update system") }
         },
         dismissButton = { MotionTextButton(onClick = { confirm = false }) { Text("Cancel") } },
     )
+    if (state.awaitingPassword) BackupAdministratorDialog(sshAccount, onPassword, purpose = "system upgrade")
+}
+
+@Composable
+private fun UpgradePromptPanel(prompt: UpdatePrompt, enabled: Boolean, onRespond: (String, String) -> Unit) {
+    var selection by remember(prompt.id) { mutableStateOf("") }
+    MonitorPanel {
+        SectionTitle("Administrator response required")
+        Text(prompt.text)
+        if (prompt.selection) {
+            OutlinedTextField(selection, { value ->
+                if (value.length <= 120 && value.all { it in "0123456789 ,-^" }) selection = value
+            }, singleLine = true, label = { Text("Package selection") }, enabled = enabled)
+            MotionTextButton(onClick = { onRespond(prompt.id, selection.trim()) },
+                enabled = enabled && selection.isNotBlank()) { Text("Submit selection") }
+        } else {
+            Row {
+                MotionTextButton(onClick = { onRespond(prompt.id, "y") }, enabled = enabled) { Text("Yes") }
+                MotionTextButton(onClick = { onRespond(prompt.id, "n") }, enabled = enabled) { Text("No") }
+                if (prompt.text.endsWith("/a]", ignoreCase = true)) {
+                    MotionTextButton(onClick = { onRespond(prompt.id, "a") }, enabled = enabled) { Text("All") }
+                }
+            }
+        }
+        if (prompt.selection) MotionTextButton(onClick = { onRespond(prompt.id, "") }, enabled = enabled) {
+            Text("Use displayed default")
+        }
+    }
+}
+
+private enum class SecuritySection(val title: String) {
+    Fixes("Security updates"),
+    Unfixed("Vulnerable packages without an available fix"),
+    Unknown("Fix availability unverified"),
+}
+
+@Composable
+private fun SecurityDetails(
+    snapshot: UpdateSnapshot?, section: SecuritySection, modifier: Modifier, onBack: () -> Unit,
+) {
+    val vulnerabilities = when (section) {
+        SecuritySection.Fixes -> snapshot?.fixedVulnerabilities
+        SecuritySection.Unfixed -> snapshot?.unfixedVulnerabilities
+        SecuritySection.Unknown -> snapshot?.unknownVulnerabilities
+    }.orEmpty()
+    val count = when (section) {
+        SecuritySection.Fixes -> snapshot?.securityCount
+        SecuritySection.Unfixed -> snapshot?.unfixedSecurityCount
+        SecuritySection.Unknown -> snapshot?.unknownVulnerabilities?.size
+    }
+    val uriHandler = LocalUriHandler.current
+    var openError by remember { mutableStateOf(false) }
+    LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { SectionTitle(section.title) }
+                MotionTextButton(onClick = onBack) { Text("Back") }
+            }
+        }
+        if (snapshot?.securityStale == true) item { MetricLabel("Showing the last successful security check.") }
+        if (vulnerabilities.isEmpty()) item {
+            MetricLabel(if (count == 0) "No packages reported in this category." else "Security details are unavailable.")
+        }
+        items(vulnerabilities, key = UpdateVulnerability::name) { entry ->
+            MonitorPanel {
+                Text(entry.name, style = MaterialTheme.typography.titleSmall)
+                entry.installedVersion?.let { MetricLabel("Installed · $it") }
+                entry.fixedVersion?.let { MetricLabel("Fixed version · $it") }
+                entry.severity?.let { MetricLabel("Severity · $it") }
+                if (entry.cves.isNotEmpty()) MetricLabel(entry.cves.joinToString(" · "))
+                entry.advisoryUrl?.let { url ->
+                    MotionTextButton(onClick = {
+                        openError = runCatching { uriHandler.openUri(url) }.isFailure
+                    }) { Text("Open Arch advisory") }
+                }
+            }
+        }
+        if (openError) item { MetricLabel("Unable to open the Arch advisory.") }
+        item { MetricLabel("Arch advisories cover supported repository packages. AUR, third-party and container packages can be outside their coverage.") }
+    }
 }
 
 @Composable
@@ -215,11 +329,18 @@ private fun PackageUpdate(update: UpdatePackage) {
 
 @Composable
 private fun UpgradeStatus(job: UpdateJob, reportLive: Boolean) {
+    var showLogs by remember(job.id) { mutableStateOf(false) }
     MonitorPanel {
         SectionTitle(if (job.status == UpdateJobStatus.Active && !reportLive) "Last known upgrade state" else job.status.label)
         if (job.status == UpdateJobStatus.Active && reportLive) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (job.status == UpdateJobStatus.Active && !reportLive) MetricLabel("Progress is stale. Reconnect to check the upgrade.")
         UpgradeDetails(job, countElapsed = reportLive && job.status == UpdateJobStatus.Active)
+        if (job.logs.isNotEmpty()) {
+            MotionTextButton(onClick = { showLogs = !showLogs }) {
+                Text(if (showLogs) "Hide update logs" else "Show update logs")
+            }
+            if (showLogs) job.logs.forEach { MetricLabel(it) }
+        }
     }
 }
 
@@ -271,7 +392,7 @@ private val UpdateJobStatus.label: String
 internal fun SystemUpdatesState.homeNotice(): Pair<String, String>? {
     if (job?.status == UpdateJobStatus.Active) {
         return if (connection == UpdateConnection.Online && jobError == null) {
-            "Updating system" to (job.stage ?: "View update session")
+            "Updating system" to (job.stage ?: "Preparing update")
         } else {
             "System update status unavailable" to (connection.notice ?: "View last known state")
         }

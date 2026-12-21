@@ -5,21 +5,25 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.nexora.mock.auth.ApiFailure
 import io.nexora.mock.auth.Pairing
+import io.nexora.mock.ssh.SshBackupAuthorizationFailure
 import io.nexora.mock.ssh.SshConnectAttempt
 import io.nexora.mock.ssh.SshFailure
 import io.nexora.mock.ssh.SshTransport
-import io.nexora.mock.ssh.SshUpdateCommand
 import io.nexora.mock.ssh.SshUpdateUnavailable
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 internal class SystemUpdatesModel(application: Application) : AndroidViewModel(application) {
@@ -39,6 +43,8 @@ internal class SystemUpdatesModel(application: Application) : AndroidViewModel(a
     private var lastRefreshedJob: String? = null
     private var attempt: SshConnectAttempt? = null
     private var submitting = false
+    private var passwordChannel: Channel<CharArray>? = null
+    private val receipts = application.getSharedPreferences("nexora_update_receipts", 0)
 
     fun belongsTo(sessionId: String, pairing: Pairing) = identity == (sessionId to pairing)
 
@@ -57,10 +63,12 @@ internal class SystemUpdatesModel(application: Application) : AndroidViewModel(a
     fun offline() {
         access = null
         submitting = false
+        passwordChannel?.cancel()
         attempt?.close()
         sshVerified = false
         mutableState.update {
-            it.copy(connection = UpdateConnection.Offline, canStart = false, checking = false)
+            it.copy(connection = UpdateConnection.Offline, canStart = false, checking = false,
+                awaitingPassword = false, authorizing = false)
         }
     }
 
@@ -98,36 +106,92 @@ internal class SystemUpdatesModel(application: Application) : AndroidViewModel(a
     fun start(restorePoint: Boolean = false) {
         val current = access ?: return
         if (!current.allowed() || !state.value.canStart || !sshVerified || submitting) return
+        authorize(current, UUID.randomUUID().toString().replace("-", ""), restorePoint, null)
+    }
+
+    fun respond(promptId: String, answer: String) {
+        val current = access ?: return
+        val job = state.value.job ?: return
+        val prompt = job.prompt ?: return
+        if (!valid(current) || !sshVerified || submitting || prompt.id != promptId ||
+            state.value.connection != UpdateConnection.Online || answer.length > 120) return
+        authorize(current, job.id, false, promptId to answer)
+    }
+
+    fun providePassword(password: CharArray?) {
+        val channel = passwordChannel
+        if (password == null) channel?.cancel()
+        else if (channel?.trySend(password)?.isSuccess != true) password.fill('\u0000')
+        mutableState.update { it.copy(awaitingPassword = false) }
+    }
+
+    private fun authorize(current: Access, id: String, restorePoint: Boolean, response: Pair<String, String>?) {
         submitting = true
-        mutableState.update { it.copy(canStart = false, jobError = null) }
+        val credentials = Channel<CharArray>(1, onUndeliveredElement = { it.fill('\u0000') })
+        passwordChannel = credentials
+        mutableState.update { it.copy(canStart = false, jobError = null, authorizing = true) }
         viewModelScope.launch {
-            requestLock.withLock {
-                if (!valid(current)) return@withLock
-                try {
-                    if (canStart(state.value, whileSubmitting = true)) {
-                        sshVerified = false
-                        val command = if (restorePoint) SshUpdateCommand.StartWithRestorePoint else SshUpdateCommand.Start
-                        val started = ssh(current, command)
-                        if (valid(current)) publishJobs(started)
+            try {
+                requestLock.withLock {
+                    if (!valid(current)) return@withLock
+                    try {
+                        if (response == null) {
+                            val saved = withContext(Dispatchers.IO) {
+                                receipts.edit().putString(receiptKey(current), id).commit()
+                            }
+                            if (!saved) {
+                                mutableState.update { it.copy(jobError = "The update request could not be saved on this device.") }
+                                return@withLock
+                            }
+                        }
+                        val result = ssh(current) { transport, connecting ->
+                            transport.backgroundUpdateAuthorize(current.pairing, id, restorePoint, response,
+                                connecting, current.allowed) {
+                                if (!valid(current)) null else {
+                                    mutableState.update { it.copy(awaitingPassword = true) }
+                                    try {
+                                        runBlocking { withTimeoutOrNull(75_000) { credentials.receiveCatching().getOrNull() } }
+                                    } finally {
+                                        mutableState.update { it.copy(awaitingPassword = false) }
+                                    }
+                                }
+                            }
+                        }
+                        if (valid(current)) publishJobs(result)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        if (valid(current)) mutableState.update { it.copy(jobError = sshMessage(failure)) }
                     }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    if (valid(current)) mutableState.update {
-                        it.copy(jobBusy = true, canStart = false, jobError = sshMessage(failure))
-                    }
-                } finally { if (valid(current)) submitting = false }
-                read(current, check = false, preserveStartError = true)
+                    if (valid(current)) submitting = false
+                    read(current, check = false, preserveStartError = true)
+                }
+            } finally {
+                credentials.cancel()
+                if (passwordChannel === credentials) {
+                    passwordChannel = null
+                    if (valid(current)) submitting = false
+                    mutableState.update { it.copy(authorizing = false, awaitingPassword = false, canStart = canStart(it)) }
+                }
             }
         }
     }
+
+    private fun receiptKey(current: Access): String =
+        "${current.pairing.address}|${current.pairing.fingerprint}|${current.pairing.ssh?.username.orEmpty()}"
 
     private suspend fun read(current: Access, check: Boolean, preserveStartError: Boolean = false) {
         if (!valid(current)) return
         readPackages(current, check)
         if (!valid(current) || current.pairing.ssh == null) return
         val jobs = try {
-            ssh(current, SshUpdateCommand.Status)
+            val key = receiptKey(current)
+            val requested = receipts.getString(key, null)
+            val reported = updateStatus(current, requested)
+            if (requested != null && reported.error == null && !reported.busy) {
+                receipts.edit().remove(key).apply()
+                if (reported.latest == null) updateStatus(current, null) else reported
+            } else reported
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -179,32 +243,37 @@ internal class SystemUpdatesModel(application: Application) : AndroidViewModel(a
     }
 
     private fun publishJobs(jobs: UpdateJobs, previousError: String? = null) {
-        sshVerified = jobs.error == null
+        sshVerified = jobs.error == null && jobs.protocol == 1
         mutableState.update {
             val missing = if (jobs.error == null && it.job?.status == UpdateJobStatus.Active) {
                 it.job.copy(status = UpdateJobStatus.Unknown, stage = null)
             } else it.job
             val next = it.copy(job = jobs.latest ?: missing,
                 history = jobs.history.takeUnless { entries -> entries.isEmpty() && jobs.error != null } ?: it.history,
-                jobBusy = jobs.busy, jobError = jobs.error ?: previousError)
+                jobBusy = jobs.busy, jobError = jobs.error ?: previousError ?:
+                    "Repair System Updates on the server to enable persistent upgrades.".takeIf { jobs.protocol != 1 })
             next.copy(canStart = canStart(next))
         }
     }
 
-    private fun canStart(state: SystemUpdatesState, whileSubmitting: Boolean = false) =
+    private fun canStart(state: SystemUpdatesState) =
         sshVerified && state.connection == UpdateConnection.Online && state.checkError == null && !state.checking &&
-            (!submitting || whileSubmitting) &&
+            !submitting &&
             !state.jobBusy && state.job?.status != UpdateJobStatus.Active && state.job?.status != UpdateJobStatus.Unknown &&
             state.snapshot?.packages?.isNotEmpty() == true
 
-    private suspend fun ssh(current: Access, command: SshUpdateCommand): UpdateJobs {
+    private suspend fun updateStatus(current: Access, id: String?) = ssh(current) { transport, connecting ->
+        transport.backgroundUpdateStatus(current.pairing, id, connecting, current.allowed)
+    }
+
+    private suspend fun ssh(
+        current: Access, request: (SshTransport, SshConnectAttempt) -> String,
+    ): UpdateJobs {
         val connecting = SshConnectAttempt()
         attempt = connecting
         return try {
             val result = withContext(Dispatchers.IO) {
-                val body = SshTransport(getApplication()).updateRequest(
-                    current.pairing, command, connecting, current.allowed,
-                )
+                val body = request(SshTransport(getApplication()), connecting)
                 UpdateJobs.decode(JSONObject(body))
             }
             check(valid(current))
@@ -216,6 +285,12 @@ internal class SystemUpdatesModel(application: Application) : AndroidViewModel(a
     }
 
     private fun sshMessage(failure: Exception): String = when (failure) {
+        is SshBackupAuthorizationFailure -> when (failure.kind) {
+            SshBackupAuthorizationFailure.Kind.CANCELLED -> "Administrator authentication was cancelled."
+            SshBackupAuthorizationFailure.Kind.REJECTED -> "The server rejected the administrator password or sudo authorization."
+            SshBackupAuthorizationFailure.Kind.UNAVAILABLE -> "The server did not present the expected sudo password prompt."
+            SshBackupAuthorizationFailure.Kind.UNCONFIRMED -> "The update request is unconfirmed. Checking the original operation."
+        }
         is SshUpdateUnavailable -> if (failure.missing) "Install the Nexora System Updates helper on Arch."
             else "The SSH helper returned no update status. Refresh before starting another update."
         is SshFailure -> when (failure.kind) {

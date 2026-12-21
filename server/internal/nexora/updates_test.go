@@ -31,8 +31,14 @@ func TestArchUpdateChecksSeparateEmptyAndFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			m := archUpdateMonitor{stateDir: dir, run: func(_ context.Context, env []string, path string, args ...string) ([]byte, []byte, int) {
+				if path == "/usr/bin/pacman-conf" {
+					return []byte("[options]\n"), nil, 0
+				}
+				if path == "/usr/bin/fakeroot" {
+					return nil, nil, 0
+				}
 				validDB := filepath.Join(dir, "checkupdates")
-				if path != "/usr/bin/checkupdates" || !slices.Equal(args, []string{"--nocolor"}) ||
+				if path != "/usr/bin/checkupdates" || !slices.Equal(args, []string{"--nosync", "--nocolor"}) ||
 					!slices.Equal(env, []string{"CHECKUPDATES_DB=" + validDB}) {
 					t.Errorf("unexpected command: %v %s %v", env, path, args)
 				}
@@ -59,6 +65,12 @@ func TestArchUpdateChecksCacheDeduplicationAndStaleFailures(t *testing.T) {
 		now:      func() time.Time { return time.Unix(clock.Load(), 0) },
 		news:     func(context.Context, time.Time) archUpdateNews { return unavailableArchNews() },
 		run: func(ctx context.Context, _ []string, path string, _ ...string) ([]byte, []byte, int) {
+			if path == "/usr/bin/pacman-conf" {
+				return []byte("[options]\n"), nil, 0
+			}
+			if path == "/usr/bin/fakeroot" {
+				return nil, nil, 0
+			}
 			if path != "/usr/bin/checkupdates" {
 				return nil, nil, -2
 			}
@@ -111,27 +123,33 @@ func waitArchUpdateStatus(t *testing.T, m *archUpdateMonitor, ctx context.Contex
 }
 
 func TestArchUpdateAdvisoriesCompareOfferedVersionsAndCountUniquePackages(t *testing.T) {
-	m := archUpdateMonitor{run: func(_ context.Context, _ []string, path string, args ...string) ([]byte, []byte, int) {
-		switch path {
-		case "/usr/bin/arch-audit":
-			return []byte(`[
+	m := archUpdateMonitor{tracker: func(context.Context) ([]byte, error) { return []byte(`[{}]`), nil },
+		run: func(_ context.Context, _ []string, path string, args ...string) ([]byte, []byte, int) {
+			switch path {
+			case "/usr/bin/arch-audit":
+				return []byte(`[
 				{"packages":["linux"],"fixed":"6.12.2","severity":"Medium","issues":["CVE-2026-1010"]},
 				{"packages":["linux"],"fixed":"6.11.1","severity":"High","issues":["CVE-2026-1020","CVE-2026-1020"]},
 				{"packages":["linux"],"fixed":"7.0.0","severity":"Critical","issues":["CVE-2026-1040"]},
 				{"packages":["openssl"],"fixed":null,"severity":"Low","issues":["CVE-2026-1030"]}
 			]`), nil, 0
-		case "/usr/bin/vercmp":
-			if !slices.Contains([]string{"6.12.2", "6.11.1", "7.0.0"}, args[1]) || args[0] != "6.12.2" {
-				t.Fatalf("unexpected candidate or fix version: %v", args)
+			case "/usr/bin/vercmp":
+				if args[0] == "6.11.0" {
+					return []byte("-1"), nil, 0
+				}
+				if !slices.Contains([]string{"6.12.2", "6.11.1", "7.0.0"}, args[1]) || args[0] != "6.12.2" {
+					t.Fatalf("unexpected candidate or fix version: %v", args)
+				}
+				if args[1] == "7.0.0" {
+					return []byte("-1"), nil, 0
+				}
+				return []byte("1"), nil, 0
+			case "/usr/bin/pacman":
+				return []byte("linux 6.11.0\nopenssl 1\n"), nil, 0
+			default:
+				return nil, nil, -2
 			}
-			if args[1] == "7.0.0" {
-				return []byte("-1"), nil, 0
-			}
-			return []byte("1"), nil, 0
-		default:
-			return nil, nil, -2
-		}
-	}}
+		}}
 	packages := []archPackageUpdate{
 		{Name: "linux", InstalledVersion: "6.11.0", AvailableVersion: "6.12.2"},
 		{Name: "nano", InstalledVersion: "1", AvailableVersion: "2"},
@@ -142,6 +160,15 @@ func TestArchUpdateAdvisoriesCompareOfferedVersionsAndCountUniquePackages(t *tes
 		!packages[0].SecurityFix || packages[0].Severity != "High" || len(packages[0].CVEs) != 2 ||
 		packages[1].SecurityFix {
 		t.Fatalf("incorrect advisory grouping: %+v, %+v", got, packages)
+	}
+	stale := retainArchSecurity(unavailableArchSecurity(),
+		retainArchSecurity(got, unavailableArchSecurity(), time.Now()), time.Now().Add(time.Hour))
+	if stale.Status != "stale" || stale.CheckedAt == nil || stale.FixCount == nil || *stale.FixCount != 1 {
+		t.Fatalf("security source failure lost the earlier result: %+v", stale)
+	}
+	unverified := m.security(t.Context(), nil)
+	if unverified.FixCount != nil || len(unverified.Unknown) != 1 || unverified.Unknown[0].Name != "linux" {
+		t.Fatalf("unavailable package candidates were counted as confirmed fixes: %+v", unverified)
 	}
 }
 

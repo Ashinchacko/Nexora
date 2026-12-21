@@ -1,0 +1,11 @@
+[Unit]
+Description=Nexora reviewed Arch upgrade %i
+After=network-online.target systemd-logind.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+UMask=0077
+ExecStart=/usr/bin/systemd-inhibit --what=shutdown:sleep --mode=block --who=Nexora --why=Arch-system-upgrade /usr/local/libexec/nexora-system-update background-work %i
+Restart=no
+TimeoutStopSec=90s
