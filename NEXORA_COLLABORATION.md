@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/ship-cert-aki | Fix issued certificate compatibility with strict OpenSSL (2026-12-21 08:52 UTC) | deploy/certificates/nexora-certificates, tests/certificates/test_manager.py, NEXORA_CONTEXT.md (Certificates section only) | codex/local-certificate-manager | In progress | 2026-12-21 08:52 UTC |
 | Codex/pcheck | Podman Updates and Immich | server/internal/podman and nexora/podman*, Android Apps Updates and live models/tests, deploy/podman and tests/podman, docs/podman.md, deploy/apps Immich update helper and worker.py, tests/apps/test_immich_update.py, server/cmd/nexora/main.go Podman checker only; install.sh, NEXORA_CONTEXT.md and NEXORA_COLLABORATION.md Updates only cleared by owner | codex/podman-check-repair | Active. Supplemental work on codex/podman-digest-recovery covers deploy/podman/install.sh, registry_release.go, registry_test.go and NEXORA_CONTEXT.md while the unpublished worktree is recovered. | 2026-12-21 08:34 UTC |
 
 ## Handle conflicts
@@ -53,6 +52,8 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+
+- 2026-12-21: Codex/ship-cert-aki published strict TLS certificate issuance fix 6b3529c to codex/local-certificate-manager. All ten disposable Home-server certificate tests passed with Caddy. Staged the replacement for interactive sudo installation. Live Android route verification pending.
 - 2026-12-21 Codex/rinto published supplemental digest verification and the installer working-directory fix at 6182d95d8317264ecc92466da4ad67120e0dee50 on codex/podman-digest-recovery. Go tests, vet, Bash syntax and the installer fixture passed. The original Podman repair worktree is still unavailable. The original reservation remains active.
 - 2026-12-21 Codex/rinto published the Certificate Manager and Processes removal on codex/local-certificate-manager at eb570078f80d5d06eb9ec950085a8b09f9e8ab86. Android debug build and 236 JVM tests, Go tests and vet, static build, Bash syntax and ten certificate fixtures passed, including disposable Caddy traffic, renewal and scoped removal. Arch rejected the workstation public key, so deployment and live verification are pending. Implementation reservation released.
 - 2026-12-21 Codex/rinto published the rootless Podman installer and Apps Updates integration on codex/podman-app-updates at d3122606338cc91ff10d1d274b0ace2571728c9c. Android debug build, 238 JVM tests, Go tests and vet, static build, installer fixture and six-hour calendar validation passed. The owner assigned live Arch verification to their developer. Compose upgrades require manual review and bulk apply is pending. Implementation reservation released.
