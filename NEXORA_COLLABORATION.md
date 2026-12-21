@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship-updates | Merge system-updates-repair and Snapper tag fix (2026-12-21 08:17 UTC) | Android main/test io/nexora/mock/updates/ descendants, NexoraApp.kt (System Updates only), ssh/SshTransport.kt (Updates only), deploy/updates/ and tests/updates/ descendants, deploy/backup/nexora-system-backup, tests/backup/operations-test.py, docs/system-updates.md, server/internal/nexora/updates*.go, own tracker entry | codex/ship-updates to master | Integrating | 2026-12-21 08:17 UTC |
 | Codex/rinto | Rootless Podman management and Apps Updates (2026-12-21 08:05:20 UTC) | server/internal/podman/ descendants, server/internal/nexora/podman*.go and api.go, server/cmd/nexora/main.go, deploy/podman/ and tests/podman/ descendants, deploy/apps/ integration, tests/apps/ integration, Android apps/live/ and apps/management/ and corresponding tests, AuthenticatedApp.kt and NexoraApp.kt (Apps only), PairedAuthRepository.kt (Podman only), install.sh (Podman only), docs/podman.md, docs/backend-api.md (Podman only), NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/podman-app-updates | In progress | 2026-12-21 08:05:20 UTC |
 
 ## Handle conflicts
