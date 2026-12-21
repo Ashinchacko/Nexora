@@ -29,7 +29,7 @@ func main() {
 }
 
 func run() error {
-	mode := flag.String("mode", "serve", "serve, check, admin-status, provision-admin, podman-broker or podman-policy-check")
+	mode := flag.String("mode", "serve", "serve, check, update-checker, admin-status, provision-admin, podman-broker or podman-policy-check")
 	configPath := flag.String("config", "/etc/nexora/config.json", "server configuration path")
 	dbPath := flag.String("db", "/var/lib/nexora-data/nexora.db", "administrator and session database")
 	tlsDir := flag.String("tls-dir", os.Getenv("CREDENTIALS_DIRECTORY"), "directory with HTTPS credentials")
@@ -42,6 +42,10 @@ func run() error {
 		return err
 	case "podman-broker":
 		return runPodmanBroker()
+	case "update-checker":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return nexora.RunUpdateChecker(ctx)
 	case "check", "serve":
 		config, err := nexora.ReadConfig(*configPath)
 		if err != nil {
@@ -89,7 +93,6 @@ func run() error {
 		}
 		defer listener.Close()
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		nexora.StartUpdateChecks(ctx)
 		sampled := make(chan struct{})
 		go func() {
 			defer close(sampled)

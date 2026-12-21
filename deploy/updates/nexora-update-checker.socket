@@ -1,0 +1,11 @@
+[Unit]
+Description=Nexora local update cache
+
+[Socket]
+ListenStream=/run/nexora-update-checker.sock
+SocketUser=nexora
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=nexora.service
