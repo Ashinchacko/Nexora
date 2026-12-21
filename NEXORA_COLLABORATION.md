@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto | Rootless Podman management and Apps Updates (2026-12-21 08:05:20 UTC) | server/internal/podman/ descendants, server/internal/nexora/podman*.go and api.go, server/cmd/nexora/main.go, deploy/podman/ and tests/podman/ descendants, deploy/apps/ integration, tests/apps/ integration, Android apps/live/ and apps/management/ and corresponding tests, AuthenticatedApp.kt and NexoraApp.kt (Apps only), PairedAuthRepository.kt (Podman only), install.sh (Podman only), docs/podman.md, docs/backend-api.md (Podman only), NEXORA_CONTEXT.md, NEXORA_COLLABORATION.md | codex/podman-app-updates | In progress | 2026-12-21 08:05:20 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-21 Codex/rinto published the rootless Podman installer and Apps Updates integration on codex/podman-app-updates at d3122606338cc91ff10d1d274b0ace2571728c9c. Android debug build, 238 JVM tests, Go tests and vet, static build, installer fixture and six-hour calendar validation passed. The owner assigned live Arch verification to their developer. Compose upgrades require manual review and bulk apply is pending. Implementation reservation released.
 - 2026-12-21 08:20 UTC Codex/ship-updates verified master 9bdf2a0ed3bf16bfa2e4bd00dea203084033baf6 merging c6975d8 into b9300d6 with Snapper tag whitespace regression coverage. Debug assembly, 237 JVM tests, Go suite, vet, static build, installer handoff and 25 Python tests passed. One tmux case skipped. Live fixed upgrade unverified. Reservation released.
 - 2026-12-21 Codex/rinto merged codex/immich-install-fix into master at b9300d6f72f1634bf708f55f46b21dfaa7f1594b. Preserved live Files and System Backup-only behavior. Android debug and JVM tests, Go tests, Bash syntax and 44 Immich fixtures passed. Live Immich deployment, device and private HTTPS remain unverified. Reservation released.
 - 2026-12-21 Codex/rinto published the System Updates repair on codex/system-updates-repair at c6975d8ede3f80e39311afcec12fc0c1ef8b499a. Android build and JVM tests, Go checks, installer fixtures and simulated deployment operations passed. Arch test-server verification remains pending a trusted SSH host key and administrator approval for an actual upgrade. Implementation reservation released.
