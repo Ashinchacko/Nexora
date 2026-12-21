@@ -24,6 +24,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -59,6 +60,7 @@ import io.nexora.mock.design.attentionColor
 import io.nexora.mock.design.formatBytes
 import io.nexora.mock.design.motionPress
 import io.nexora.mock.design.shadedSurface
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -82,14 +84,23 @@ internal fun LivePodmanScreen(
     var menuId by rememberSaveable { mutableStateOf<String?>(null) }
     var direction by remember { mutableIntStateOf(1) }
     var refresh by remember { mutableIntStateOf(0) }
+    val revision by repository.inventoryRevision.collectAsStateWithLifecycle()
+    val inventoryRefresh = refresh + revision
     var action by remember { mutableStateOf<PodmanAction?>(null) }
     var actionRow by remember { mutableStateOf<PodmanRow?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var resourceInput by remember { mutableStateOf<PodmanResourceInput?>(null) }
+    var measuredVolume by remember(session) { mutableStateOf<Pair<Pair<String, String>, Long>?>(null) }
+
+    fun checkImageUpdates(context: String) {
+        menuId = null
+        onCheckUpdates(context, "")
+    }
 
     val statusLoad = rememberPodmanLoad(repository, session, PodmanRequest.status(), refresh, maxAgeMillis = 30_000)
     val status = statusLoad.value?.let { runCatching { PodmanStatus.decode(it) }.getOrNull() }
     val contexts = status?.takeIf(PodmanStatus::installed)?.contexts.orEmpty()
-    val chosen = contexts.firstOrNull { it.id == contextId } ?: contexts.firstOrNull()
+    val chosen = contexts.firstOrNull { it.id == contextId } ?: contexts.firstOrNull(PodmanContext::rootless) ?: contexts.firstOrNull()
     if (chosen == null) {
         Column(Modifier.fillMaxSize().padding(16.dp)) {
             PodmanTitle("Containers")
@@ -99,7 +110,7 @@ internal fun LivePodmanScreen(
         return
     }
     val inventory = rememberPodmanLoad(repository, session, PodmanRequest.inventory(chosen.id, kind),
-        refresh, maxAgeMillis = if (kind == PodmanKind.Containers) 8_000 else 60_000)
+        inventoryRefresh, maxAgeMillis = if (kind == PodmanKind.Containers) 8_000 else 60_000)
     val rows = remember(inventory.value, chosen.id, kind) { inventory.value.inventory(chosen.id, kind) }
     val active = detailsId?.let { id -> rows.firstOrNull { it.id == id } }
     val menu = menuId?.let { id -> rows.firstOrNull { it.id == id } }
@@ -135,17 +146,23 @@ internal fun LivePodmanScreen(
             val detail = detailsId
             when {
                 log != null -> PodmanLogs(session, repository, chosen, kind, log, rows.firstOrNull { it.id == log }?.name, ::back)
-                detail != null -> PodmanResourceDetails(session, repository, chosen, kind, detail, active, refresh,
-                    ::back, { refresh++ }, ::confirm, ::logs, { onCheckUpdates(chosen.id, detail) }, busy || inventory.error != null)
+                detail != null -> PodmanResourceDetails(session, repository, chosen, kind, detail, active, inventoryRefresh,
+                    ::back, { refresh++ }, ::confirm, ::logs,
+                    { if (kind == PodmanKind.Images) checkImageUpdates(chosen.id) else onCheckUpdates(chosen.id, detail) },
+                    busy || inventory.error != null,
+                    measuredVolume?.takeIf { it.first == (chosen.id to detail) }?.second)
                 else -> PodmanInventory(kind, rows, inventory, contexts, chosen, busy,
                     onBack = ::back, onContext = {
                         contextId = it
                         menuId = null
+                        detailsId = null
+                        logsId = null
                     }, onKind = {
                         direction = if (it == PodmanKind.Containers) -1 else 1
                         menuId = null
                         kind = it
-                    }, onRefresh = { refresh++ }, onDetails = ::details, onMenu = { menuId = it.id })
+                    }, onRefresh = { refresh++ }, onDetails = ::details, onMenu = { menuId = it.id },
+                    onResourceInput = { resourceInput = it })
             }
         }
     }
@@ -157,10 +174,10 @@ internal fun LivePodmanScreen(
                 if (kind in setOf(PodmanKind.Containers, PodmanKind.Services)) {
                     ManagementActionRow("View logs", ManagementGlyphs.Info) { logs(menu) }
                 }
-                if (kind == PodmanKind.Containers) {
+                if (kind in setOf(PodmanKind.Containers, PodmanKind.Images)) {
                     ManagementActionRow("Check for updates", ManagementGlyphs.Update) {
                         menuId = null
-                        onCheckUpdates(chosen.id, menu.id)
+                        if (kind == PodmanKind.Images) checkImageUpdates(chosen.id) else onCheckUpdates(chosen.id, menu.id)
                     }
                 }
                 MenuActions(menu, busy || inventory.error != null) { confirm(menu, it) }
@@ -172,18 +189,36 @@ internal fun LivePodmanScreen(
     if (target != null && planned != null) {
         NexoraDialog(
             onDismissRequest = { if (!busy) { action = null; actionRow = null } },
-            title = { Text("${planned.name} ${target.name}?") },
+            title = { Text("${planned.label} ${target.name}?") },
             text = {
-                Text(if (planned == PodmanAction.Start) "Start this resource in the ${chosen.label} context?"
-                    else "This can interrupt the workload and connected clients.")
+                Text(when {
+                    planned == PodmanAction.Remove && kind == PodmanKind.Volumes ->
+                        "Deleting this unused volume may permanently destroy application data."
+                    planned == PodmanAction.Remove && kind in setOf(PodmanKind.Containers, PodmanKind.Pods) ->
+                        "Remove this stopped resource? Its volumes and persistent data will be kept."
+                    planned == PodmanAction.Remove -> "Remove this unused resource?"
+                    planned == PodmanAction.Size -> "The server will calculate the size of the volume."
+                    planned == PodmanAction.Start -> "Start this resource in the ${chosen.label} context?"
+                    else -> "This can interrupt the workload and connected clients."
+                })
             },
             confirmButton = {
                 MotionTextButton(enabled = !busy, onClick = {
                     busy = true
                     scope.launch {
                         try {
-                            repository.transient(session, PodmanRequest.action(target.context, kind, target.id, planned))
-                            onMessage("Server verified the operation on ${target.name}.")
+                            val result = repository.transient(session, PodmanRequest.action(target.context, kind, target.id, planned))
+                            if (planned == PodmanAction.Size) {
+                                val size = result.long("size_bytes") ?: result.long("usage_bytes")
+                                if (size == null) onMessage("The volume size is unavailable.")
+                                else {
+                                    measuredVolume = (target.context to target.id) to size
+                                    details(target)
+                                }
+                            } else {
+                                if (planned == PodmanAction.Remove && detailsId == target.id) detailsId = null
+                                onMessage("Server verified the operation on ${target.name}.")
+                            }
                         } catch (failure: Exception) {
                             val error = podmanError(failure)
                             onMessage("$error Could not verify the result. Refresh before retrying.")
@@ -199,6 +234,37 @@ internal fun LivePodmanScreen(
             dismissButton = { MotionTextButton({ action = null; actionRow = null }, enabled = !busy) { Text("Cancel") } },
         )
     }
+    val input = resourceInput
+    if (input != null) {
+        var value by remember(input, chosen.id) { mutableStateOf("") }
+        val text = value.trim()
+        NexoraDialog(
+            onDismissRequest = { if (!busy) resourceInput = null },
+            title = { Text(input.title) },
+            text = {
+                OutlinedTextField(value, { value = it.take(input.maxLength) }, singleLine = true,
+                    label = { Text(if (input == PodmanResourceInput.PullImage) "Registry image reference" else "Name") })
+            },
+            confirmButton = {
+                MotionTextButton(enabled = !busy && input.validValue(text), onClick = {
+                    busy = true
+                    scope.launch {
+                        try {
+                            repository.transient(session, PodmanRequest.resourceInput(chosen.id, input, text))
+                            onMessage("Server verified the operation on $text.")
+                            resourceInput = null
+                        } catch (failure: Exception) {
+                            onMessage(podmanError(failure))
+                        } finally {
+                            refresh++
+                            busy = false
+                        }
+                    }
+                }) { Text(input.title) }
+            },
+            dismissButton = { MotionTextButton({ resourceInput = null }, enabled = !busy) { Text("Cancel") } },
+        )
+    }
 }
 
 @Composable
@@ -206,12 +272,12 @@ private fun PodmanInventory(
     kind: PodmanKind, rows: List<PodmanRow>, inventory: PodmanLoad,
     contexts: List<PodmanContext>, context: PodmanContext, busy: Boolean,
     onBack: () -> Unit, onContext: (String) -> Unit, onKind: (PodmanKind) -> Unit, onRefresh: () -> Unit,
-    onDetails: (PodmanRow) -> Unit, onMenu: (PodmanRow) -> Unit,
+    onDetails: (PodmanRow) -> Unit, onMenu: (PodmanRow) -> Unit, onResourceInput: (PodmanResourceInput) -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(LiveContainerFilter.All) }
     var sizeSort by rememberSaveable { mutableStateOf(false) }
-    val supportsActions = kind in setOf(PodmanKind.Containers, PodmanKind.Services, PodmanKind.Pods)
+    val input = PodmanResourceInput.entries.firstOrNull { it.kind == kind && it.path in context.resourceActions }
     val visible = remember(rows, query, kind, filter, sizeSort) {
         when (kind) {
             PodmanKind.Containers -> filteredContainers(rows, query, filter)
@@ -242,6 +308,9 @@ private fun PodmanInventory(
                 )
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                if (input != null) MotionTextButton({ onResourceInput(input) }, enabled = !busy && inventory.error == null) {
+                    Text(input.title)
+                }
                 if (kind == PodmanKind.Images) {
                     MotionTextButton({ sizeSort = !sizeSort }) { Text(if (sizeSort) "Sort by name" else "Sort by size") }
                 }
@@ -251,7 +320,7 @@ private fun PodmanInventory(
                 empty = "No ${kind.path}${if (rows.isEmpty()) "." else " match the current filters."}".takeIf { visible.isEmpty() })
         }
         items(visible, key = PodmanRow::id) { row ->
-            PodmanInventoryRow(kind, row, { onDetails(row) }, if (supportsActions) ({ onMenu(row) }) else null,
+            PodmanInventoryRow(kind, row, { onDetails(row) }, { onMenu(row) },
                 Modifier.animateItem(NexoraMotion.spec(NexoraMotion.Fast), NexoraMotion.placement,
                     NexoraMotion.spec(NexoraMotion.Fast)))
         }
@@ -278,8 +347,10 @@ private fun PodmanInventoryRow(kind: PodmanKind, row: PodmanRow, onOpen: () -> U
             Column(Modifier.weight(1f)) {
                 Text(row.name, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 val summary = when (kind) {
-                    PodmanKind.Images -> row.data.long("size_bytes")?.let(::formatBytes)
-                    PodmanKind.Volumes, PodmanKind.Networks -> row.data.string("driver")
+                    PodmanKind.Images -> listOfNotNull(row.data.long("size_bytes")?.let(::formatBytes),
+                        displayTimestamp(row.data.string("created_at")), row.data.usageLabel()).joinToString(" · ")
+                    PodmanKind.Volumes -> row.data.usageLabel()
+                    PodmanKind.Networks -> row.data.string("driver")
                     PodmanKind.Pods -> listOfNotNull(row.state.nice(), row.data.long("member_count")?.let { "$it containers" })
                         .joinToString(" · ")
                     else -> if (row.health == "unhealthy") "Unhealthy" else row.state.nice()
@@ -345,7 +416,7 @@ private val BackIcon = storeLineVector("Back") {
 @Composable
 private fun MenuActions(row: PodmanRow, disabled: Boolean, onAction: (PodmanAction) -> Unit) {
     PodmanAction.entries.filter { it.verb in row.actions }.forEach { action ->
-        ManagementActionRow(action.name, ManagementGlyphs.Restart, enabled = !disabled) { onAction(action) }
+        ManagementActionRow(action.label, ManagementGlyphs.Restart, enabled = !disabled) { onAction(action) }
     }
 }
 
@@ -354,10 +425,9 @@ private fun PodmanResourceDetails(
     session: String, repository: LiveAppsRepository, context: PodmanContext, kind: PodmanKind, id: String,
     fallback: PodmanRow?, refresh: Int, onBack: () -> Unit, onRefresh: () -> Unit,
     onAction: (PodmanRow, PodmanAction) -> Unit, onLogs: (PodmanRow) -> Unit, onCheck: () -> Unit, disabled: Boolean,
+    measuredBytes: Long?,
 ) {
-    val detail = if (kind in setOf(PodmanKind.Containers, PodmanKind.Services, PodmanKind.Pods)) {
-        rememberPodmanLoad(repository, session, PodmanRequest.detail(context.id, kind, id), refresh, maxAgeMillis = 8_000)
-    } else PodmanLoad(loading = false)
+    val detail = rememberPodmanLoad(repository, session, PodmanRequest.detail(context.id, kind, id), refresh, maxAgeMillis = 8_000)
     val row = detail.value?.let { PodmanRow.decode(it, context.id, kind) } ?: fallback
     val stats = if (kind == PodmanKind.Containers && row?.state == "running") {
         rememberPodmanLoad(repository, session, PodmanRequest.stats(context.id, id),
@@ -374,7 +444,7 @@ private fun PodmanResourceDetails(
             PodmanLoadHint(detail, onRefresh, "Resource unavailable.".takeIf { row == null })
         }
         if (row != null) {
-            item("overview") { DetailsPanel("Overview", resourceDetails(kind, row, context, related)) }
+            item("overview") { DetailsPanel("Overview", resourceDetails(kind, row, context, related, measuredBytes)) }
             if (kind == PodmanKind.Containers) {
                 item("statistics") {
                     val values = stats?.value
@@ -416,7 +486,7 @@ private fun PodmanResourceDetails(
                     if (kind in setOf(PodmanKind.Containers, PodmanKind.Services)) {
                         ManagementActionRow("View logs", ManagementGlyphs.Info) { onLogs(row) }
                     }
-                    if (kind == PodmanKind.Containers) {
+                    if (kind in setOf(PodmanKind.Containers, PodmanKind.Images)) {
                         ManagementActionRow("Check for updates", ManagementGlyphs.Update, onClick = onCheck)
                     }
                 }
@@ -425,7 +495,9 @@ private fun PodmanResourceDetails(
     }
 }
 
-private fun resourceDetails(kind: PodmanKind, row: PodmanRow, context: PodmanContext, related: Map<String, String>): Map<String, String?> {
+private fun resourceDetails(
+    kind: PodmanKind, row: PodmanRow, context: PodmanContext, related: Map<String, String>, measuredBytes: Long?,
+): Map<String, String?> {
     val data = row.data
     val values = linkedMapOf<String, String?>("ID" to row.id, "Runtime" to context.label, "State" to row.state.nice())
     val listedMembers = data.optJSONArray("members").objects().mapNotNull { member ->
@@ -439,7 +511,8 @@ private fun resourceDetails(kind: PodmanKind, row: PodmanRow, context: PodmanCon
         PodmanKind.Containers -> values.putAll(mapOf(
             "Image" to row.image, "Image ID" to data.string("image_id"), "Image digest" to data.string("digest"), "Health" to row.health?.nice(),
             "Created" to displayTimestamp(data.string("created_at")), "Uptime" to data.long("uptime_seconds")?.let(::displayUptime),
-            "Restart count" to data.long("restart_count")?.toString(), "Service" to data.string("service"),
+            "Restart count" to data.long("restart_count")?.toString(), "Restart policy" to data.string("restart_policy"),
+            "Tag" to data.string("tag"), "Service" to data.string("service"),
         ))
         PodmanKind.Services -> values.putAll(mapOf(
             "Description" to data.string("description"), "Active state" to data.string("active_state")?.nice(),
@@ -453,10 +526,12 @@ private fun resourceDetails(kind: PodmanKind, row: PodmanRow, context: PodmanCon
             "Repository" to data.string("repository"), "Tag" to data.string("tag"),
             "Tags" to data.optJSONArray("tags").strings().joinToString("\n"), "Digest" to data.string("digest"),
             "Created" to displayTimestamp(data.string("created_at")),
-            "Size" to data.long("size_bytes")?.let(::formatBytes), "Containers" to containers,
+            "Size" to data.long("size_bytes")?.let(::formatBytes), "Usage" to data.usageLabel(), "Containers" to containers,
         ))
         PodmanKind.Volumes -> values.putAll(mapOf("Driver" to data.string("driver"), "Mount location" to data.string("mountpoint"),
-            "Usage" to data.long("usage_bytes")?.let(::formatBytes), "Containers" to containers))
+            "Usage" to data.usageLabel(),
+            "Size" to (measuredBytes ?: data.long("size_bytes") ?: data.long("usage_bytes"))?.let(::formatBytes),
+            "Containers" to containers))
         PodmanKind.Networks -> values.putAll(mapOf(
             "Driver" to data.string("driver"),
             "Subnets" to data.optJSONArray("subnets").objects().mapNotNull { it.string("subnet") }.joinToString("\n"),
@@ -465,6 +540,12 @@ private fun resourceDetails(kind: PodmanKind, row: PodmanRow, context: PodmanCon
         ))
     }
     return values
+}
+
+private fun JSONObject.usageLabel(): String? = when {
+    optJSONArray("container_ids")?.length()?.let { it > 0 } == true || opt("in_use") == true -> "In use"
+    has("container_ids") || opt("in_use") == false -> "Unused"
+    else -> null
 }
 
 @Composable

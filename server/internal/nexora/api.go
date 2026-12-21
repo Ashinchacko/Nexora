@@ -65,11 +65,13 @@ func (a *api) routes() http.Handler {
 	a.processRoutes(mux)
 	a.updateRoutes(mux)
 	a.backupRoutes(mux)
-	if a.apps != nil {
-		mux.Handle("/api/v1/podman/", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
-			a.apps.ServeHTTP(w, r)
-		}))
-	}
+	mux.Handle("/api/v1/podman/", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+		if a.apps == nil {
+			apiError(w, http.StatusServiceUnavailable, "podman_unavailable")
+			return
+		}
+		a.apps.ServeHTTP(w, r)
+	}))
 	serveFiles := a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
 		if a.files == nil {
 			apiError(w, http.StatusServiceUnavailable, "location_unavailable")

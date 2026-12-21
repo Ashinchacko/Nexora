@@ -127,4 +127,38 @@ class LiveAppsCacheTest {
             repository.close()
         }
     }
+
+    @Test
+    fun newResourceOperationsUseFixedPathsAndAValidatedBody() {
+        val create = PodmanRequest.resourceInput("photos", PodmanResourceInput.CreateVolume, "photos-data")
+        assertEquals("podman/volumes/create?context=photos", create.path)
+        assertEquals("photos-data", create.body?.getString("value"))
+        val paused = PodmanRequest.action("photos", PodmanKind.Containers, "a".repeat(64), PodmanAction.Pause)
+        assertEquals("podman/containers/${"a".repeat(64)}/pause?context=photos", paused.path)
+        assertTrue(runCatching { PodmanRequest.resourceInput("photos", PodmanResourceInput.CreateVolume, "../outside") }.isFailure)
+        assertTrue(runCatching { PodmanRequest.action("photos", PodmanKind.Volumes, "photos-data", PodmanAction.Pause) }.isFailure)
+    }
+
+    @Test
+    fun completedJobInvalidatesOnlyItsContextAndOnlyOnce() = runBlocking {
+        val other = PodmanRequest.inventory("system", PodmanKind.Containers)
+        val updates = PodmanRequest.updates("photos")
+        val repository = LiveAppsRepository(launcher) { _, request ->
+            if (request.path == updates.path) JSONObject("""{"jobs":[{"id":"job","context":"photos","state":"completed"}]}""")
+            else JSONObject("""{"items":[]}""")
+        }
+        repository.retainOnly("verified-a")
+        try {
+            repository.load("verified-a", inventory, 30_000)
+            repository.load("verified-a", other, 30_000)
+            repository.load("verified-a", updates, 0)
+            assertNull(repository.cached("verified-a", inventory))
+            assertTrue(repository.cached("verified-a", other) != null)
+            assertEquals(1, repository.inventoryRevision.value)
+            repository.load("verified-a", updates, 0, force = true)
+            assertEquals(1, repository.inventoryRevision.value)
+        } finally {
+            repository.close()
+        }
+    }
 }

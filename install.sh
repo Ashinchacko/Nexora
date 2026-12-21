@@ -923,11 +923,16 @@ configure_podman() {
         return 0
     fi
 
-    local source_dir
+    local source_dir owner=
+    local -a owner_arg=()
     source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
     [[ -f $source_dir/deploy/podman/install.sh ]] || { error 'Run from a complete Nexora checkout.'; return 1; }
-    ensure_arch_packages podman podman || return 1
-    as_root bash "$source_dir/deploy/podman/install.sh"
+    if [[ -n ${pairing_ssh:-} ]]; then
+        owner=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
+        owner_arg=("$owner")
+    fi
+    ensure_arch_packages podman podman podman-compose podman-compose skopeo skopeo newuidmap shadow newgidmap shadow || return 1
+    as_root bash "$source_dir/deploy/podman/install.sh" "${owner_arg[@]}" <&3
 }
 
 configure_ssh_terminal() {

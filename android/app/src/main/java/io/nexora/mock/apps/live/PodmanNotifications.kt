@@ -10,12 +10,18 @@ import org.json.JSONObject
 
 internal fun updateEvents(response: JSONObject, serverId: String, serverName: String): List<ServerEvent> = buildList {
     val observed = response.long("checked_at_ms") ?: System.currentTimeMillis()
-    response.optJSONArray("items").objects().filter { it.string("state") == "available" }.forEach { item ->
+    response.optJSONArray("items").objects().filter {
+        !response.optBoolean("stale") && it.string("state") == "available"
+    }.forEach { item ->
         val id = item.string("id") ?: return@forEach
         val context = item.string("context") ?: return@forEach
-        val digest = item.string("registry_digest") ?: item.string("image_id").orEmpty()
+        val digest = item.string("available_version") ?: item.string("available_digest") ?: item.string("registry_digest")
+            ?: item.optJSONArray("images").objects().mapNotNull { it.string("available_digest") }
+                .distinct().sorted().joinToString(",").takeIf(String::isNotBlank)
+            ?: return@forEach
+        val workload = item.string("service") ?: id
         add(podmanEvent(serverId, serverName, ServerEventType.CONTAINER_UPDATE_AVAILABLE,
-            "${context}:$id:$digest", item.string("name"), observed))
+            "$context:$workload:$digest", item.string("name"), observed))
     }
     response.optJSONArray("jobs").objects().forEach { job ->
         val state = when (job.string("state")) {

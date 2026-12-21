@@ -16,6 +16,8 @@ command() {
         printf '%s\n' /usr/bin/podman
     elif [[ $* == '-v pacman' ]]; then
         printf '%s\n' /usr/bin/pacman
+    elif [[ ${1:-} == -v && ${2:-} =~ ^(podman-compose|skopeo|newuidmap|newgidmap)$ ]]; then
+        printf '/usr/bin/%s\n' "$2"
     else
         builtin command "$@"
     fi
@@ -28,7 +30,7 @@ as_root() {
             [[ $fail_package == no ]] || return 1
             podman_installed=yes
             ;;
-        "bash $root/deploy/podman/install.sh")
+        "bash $root/deploy/podman/install.sh"|"bash $root/deploy/podman/install.sh media")
             [[ $podman_installed == yes && $fail_worker == no ]]
             ;;
         *)
@@ -36,6 +38,13 @@ as_root() {
             return 1
             ;;
     esac
+}
+
+jq() {
+    [[ $1 == -er ]] || return 1
+    read -r input
+    [[ $input == '{"username":"media"}' ]] || return 1
+    printf '%s\n' media
 }
 
 configure_podman 3<<<'' >/dev/null
@@ -70,5 +79,11 @@ if configure_podman 3<<<'yes' >/dev/null 2>&1; then
     exit 1
 fi
 [[ ${#calls[@]} == 1 && ${calls[0]} == "bash $root/deploy/podman/install.sh" ]]
+
+calls=()
+fail_worker=no
+pairing_ssh='{"username":"media"}'
+configure_podman 3<<<'yes' >/dev/null
+[[ ${#calls[@]} == 1 && ${calls[0]} == "bash $root/deploy/podman/install.sh media" ]]
 
 printf '%s\n' 'Podman installer consent, preservation, dependency, and failure fixtures passed.'

@@ -51,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- Codex/rinto prepared the rootless Podman installer and Apps Updates integration on `codex/podman-app-updates`. The [handoff](NEXORA_CONTEXT.md#rootless-podman-management-and-apps-updates) records local verification and the remaining developer-led Arch checks.
 - Codex/rinto integrated `codex/immich-install-fix` with master's live Files and System Backup changes. See the [handoff](NEXORA_CONTEXT.md#single-drive-immich-setup) for verification and remaining live checks.
 - Codex/rinto integrated post-install single-drive and multi-drive Btrfs provisioning on `codex/storage-provisioning`. Android UI, filesystem mounting and Snapper registration were developed in separate scopes. The [handoff](NEXORA_CONTEXT.md#post-install-btrfs-provisioning) records verification and remaining integrations.
 - Codex/rinto implemented durable background backup creation on `codex/background-backup`. The privileged worker and the dedicated pinned SSH authorization transport were developed in separate scopes. See the [handoff](NEXORA_CONTEXT.md#persistent-background-backup-creation).

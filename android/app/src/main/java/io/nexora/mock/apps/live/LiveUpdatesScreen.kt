@@ -8,11 +8,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -25,8 +27,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import io.nexora.mock.R
 import io.nexora.mock.apps.store.AppEmptyState
+import io.nexora.mock.apps.store.ApplicationIcon
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.PrimaryButton
@@ -34,6 +40,10 @@ import io.nexora.mock.design.shadedSurface
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.net.URI
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 @Composable
 private fun ImmichReleaseNotice(snapshot: DiscoverSnapshot, stale: Boolean) {
@@ -84,20 +94,22 @@ internal fun LiveUpdatesScreen(
     var refresh by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
     var confirming by remember { mutableStateOf<JSONObject?>(null) }
+    var details by remember { mutableStateOf<JSONObject?>(null) }
     var launcher by remember(serverId, repository) { mutableStateOf(repository.launcher.cached(serverId)) }
     LaunchedEffect(repository, serverId) { launcher = repository.launcher.entries(serverId) }
-    val statusLoad = rememberPodmanLoad(repository, session, PodmanRequest.status(), maxAgeMillis = 30_000)
+    val statusLoad = rememberPodmanLoad(repository, session, PodmanRequest.status(), refresh, maxAgeMillis = 30_000)
     val status = statusLoad.value?.let { runCatching { PodmanStatus.decode(it) }.getOrNull() }
     val contexts = status?.takeIf(PodmanStatus::installed)?.contexts.orEmpty()
     val requestedContext = requestedCheck?.substringBefore(':')
     val requestedContainer = requestedCheck?.substringAfter(':', missingDelimiterValue = "")
         ?.takeIf(PodmanKind.Containers::validId)
-    val context = contexts.firstOrNull { it.id == (requestedContext ?: selectedContext) } ?: contexts.firstOrNull()
+    val context = contexts.firstOrNull { it.id == (requestedContext ?: selectedContext) }
+        ?: contexts.firstOrNull(PodmanContext::rootless) ?: contexts.firstOrNull()
     if (context == null) {
         Column(Modifier.fillMaxSize().padding(16.dp)) {
             PodmanTitle("Updates")
             installedImmich?.let { ImmichReleaseNotice(it, discoverStale) }
-            PodmanLoadHint(statusLoad)
+            PodmanLoadHint(statusLoad, { refresh++ })
             PodmanSetupHint(status)
         }
         return
@@ -118,6 +130,9 @@ internal fun LiveUpdatesScreen(
     val runningJob = jobs.any { it.string("state") in runningStates }
     val (manual, eligible) = items.partition(::manualUpdate)
     val upToDate = allAutomaticUpdatesCurrent(eligible, manual)
+    val available = items.filter { it.string("state") == "available" }
+    val immichReported = items.any { it.string("name").equals("Immich", ignoreCase = true) }
+    val stale = load.value?.optBoolean("stale") == true
     LaunchedEffect(load.value, load.error, session) {
         if (load.error == null) load.value?.let(onUpdateSnapshot)
     }
@@ -135,7 +150,7 @@ internal fun LiveUpdatesScreen(
     }
 
     LaunchedEffect(requestedCheck, context.id) {
-        if (requestedContext == context.id && requestedContainer != null) {
+        if (requestedContext == context.id) {
             selectedContext = context.id
             startCheck(requestedContainer)
             onCheckConsumed()
@@ -148,36 +163,44 @@ internal fun LiveUpdatesScreen(
             PodmanTitle("Updates")
             PodmanContextPicker(contexts, context, { selectedContext = it })
             PodmanLoadHint(load, { refresh++ })
-            if (load.value?.string("failure") != null) {
-                Text("The last update check did not finish. Check again before applying updates.",
-                    color = MaterialTheme.colorScheme.error)
-            }
+            val failure = load.value?.string("failure")
+            val updateCount = load.value?.long("available_count") ?: available.size.toLong()
+            if (checked || updateCount > 0) Text(
+                "$updateCount update${if (updateCount == 1L) "" else "s"} available",
+                style = MaterialTheme.typography.titleSmall,
+            )
+            val lastCheck = load.value?.long("checked_at_ms")?.takeIf { it > 0 }
+            lastCheck?.let { Text("Last checked ${updatedAtLabel(it)}", style = MaterialTheme.typography.bodySmall) }
+            if (stale) Text("Showing the last verified results.", style = MaterialTheme.typography.bodySmall)
+            val attempted = load.value?.long("attempted_at_ms")?.takeIf { it > 0 && stale && it != lastCheck }
+            attempted?.let { Text("Last attempt ${updatedAtLabel(it)}", style = MaterialTheme.typography.bodySmall) }
+            failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             MotionTextButton({ scope.launch { startCheck() } },
                 enabled = !busy && !checking && !runningJob) {
-                Text(if (checking) "Checking…" else "Check for updates")
+                Text(if (checking) "Checking…" else if (failure != null) "Retry" else "Refresh")
             }
         }
         if (upToDate &&
-            load.error == null && load.value?.string("failure") == null && checked && !checking && !runningJob && !busy) {
+            load.error == null && load.value?.string("failure") == null && checked && !stale && !checking && !runningJob && !busy) {
             item("current") {
-                AppEmptyState("You're up to date", "All supported containers in this runtime were checked successfully.", null)
+                AppEmptyState("You're up to date.", "All supported containers in this runtime were checked successfully.", null)
             }
         } else if (!checking && load.value != null && items.isEmpty() && jobs.isEmpty()) item("empty") {
             AppEmptyState("No update results", "Check for updates to see which containers are eligible.", null)
         }
-        items(eligible, key = { "eligible:${it.string("id")}" }) { item ->
+        items(eligible.filter { it.string("state") != "up_to_date" }, key = { "eligible:${it.string("id")}" }) { item ->
             val actionable = item.optBoolean("can_apply") && item.string("state") == "available" &&
                 launcher != null && item.string("id")?.let(PodmanKind.Containers::validId) == true
-            UpdateCard(item) {
+            UpdateCard(item, onDetails = { details = item }) {
                 if (actionable) PrimaryButton({ confirming = item },
-                    enabled = !busy && !checking && !runningJob && load.error == null && load.value?.string("failure") == null) { Text("Update") }
+                    enabled = !busy && !stale && !checking && !runningJob && load.error == null && load.value?.string("failure") == null) { Text("Update") }
             }
         }
-        installedImmich?.let { snapshot -> item("immich-release") { ImmichReleaseNotice(snapshot, discoverStale) } }
+        if (!immichReported) installedImmich?.let { snapshot -> item("immich-release") { ImmichReleaseNotice(snapshot, discoverStale) } }
         if (manual.isNotEmpty()) item("manual-header") {
             Text("Manual updates", style = MaterialTheme.typography.titleMedium)
         }
-        items(manual, key = { "manual:${it.string("id")}" }) { UpdateCard(it) {} }
+        items(manual, key = { "manual:${it.string("id")}" }) { item -> UpdateCard(item, onDetails = { details = item }) {} }
         if (jobs.isNotEmpty()) item("jobs-header") {
             Text("Update activity", style = MaterialTheme.typography.titleMedium)
         }
@@ -189,10 +212,21 @@ internal fun LiveUpdatesScreen(
                 (job.string("reason") ?: job.string("error"))?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                job.optJSONArray("logs").strings().takeLast(8).forEach {
+                    Text(it, style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
     }
 
+    details?.let { item ->
+        NexoraDialog(
+            onDismissRequest = { details = null },
+            title = { Text(item.string("name") ?: "Update details") },
+            text = { UpdateTechnicalDetails(item) },
+            confirmButton = { MotionTextButton({ details = null }) { Text("Done") } },
+        )
+    }
     val selected = confirming
     if (selected != null) {
         NexoraDialog(
@@ -201,21 +235,12 @@ internal fun LiveUpdatesScreen(
             text = {
                 Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val affected = selected.optJSONArray("affected").strings()
-                    DetailsPanel("Update details", mapOf(
-                        "Current image" to selected.string("image"),
-                        "Current image ID" to selected.string("image_id"),
-                        "Registry image" to (selected.string("registry_image") ?: selected.string("image")),
-                        "Registry digest" to selected.string("registry_digest"),
-                        "Service" to selected.string("service"),
-                        "Expected downtime" to selected.string("expected_downtime"),
-                        "Affected workloads" to affected.joinToString("\n"),
-                    ))
+                    UpdateTechnicalDetails(selected)
                     Text("The application can be unavailable while its service restarts. Image rollback does not undo application data changes or database migrations.")
                 }
             },
             confirmButton = {
-                MotionTextButton(enabled = !busy && load.error == null && !runningJob && !checking, onClick = {
+                MotionTextButton(enabled = !busy && !stale && load.error == null && !runningJob && !checking, onClick = {
                     val id = selected.string("id") ?: return@MotionTextButton
                     val runtime = selected.string("context") ?: return@MotionTextButton
                     if (runtime != context.id || launcher == null ||
@@ -241,19 +266,64 @@ internal fun LiveUpdatesScreen(
 }
 
 @Composable
-private fun UpdateCard(item: JSONObject, action: @Composable () -> Unit) {
+private fun UpdateCard(item: JSONObject, onDetails: () -> Unit, action: @Composable () -> Unit) {
     Row(Modifier.fillMaxWidth().shadedSurface().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(item.string("name") ?: "Container", style = MaterialTheme.typography.titleSmall)
-            Text(updateStateLabel(item.string("state")), style = MaterialTheme.typography.bodyMedium)
-            (item.string("reason") ?: item.string("image"))?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        val name = item.string("name") ?: "Container"
+        if (name.equals("Immich", ignoreCase = true)) ApplicationIcon("immich", name, size = 28.dp)
+        else Icon(painterResource(R.drawable.ic_apps_container), null, Modifier.size(24.dp))
+        MotionTextButton(onDetails, modifier = Modifier.weight(1f)) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(name, style = MaterialTheme.typography.titleSmall)
+                item.string("installed_version")?.let { Text("Installed $it", style = MaterialTheme.typography.bodySmall) }
+                val available = item.string("available_version")?.let { "Available $it" } ?:
+                    if (item.string("state") == "available") "New image available" else updateStateLabel(item.string("state"))
+                Text(available, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         action()
     }
 }
+
+@Composable
+private fun UpdateTechnicalDetails(item: JSONObject) {
+    val handler = LocalUriHandler.current
+    Column(Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item.string("reason")?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        DetailsPanel("Image details", mapOf(
+            "Current image" to item.string("image"),
+            "Current digest" to (item.string("current_digest") ?: item.string("image_id")),
+            "Registry image" to item.string("registry_image"),
+            "Registry digest" to (item.string("available_digest") ?: item.string("registry_digest")),
+            "Service" to item.string("service"),
+            "Expected downtime" to item.string("expected_downtime"),
+            "Affected workloads" to item.optJSONArray("affected").strings().joinToString("\n"),
+        ))
+        item.optJSONArray("images").objects().forEach { image ->
+            DetailsPanel(image.string("name") ?: "Image", mapOf(
+                "Reference" to image.string("image"),
+                "Current digest" to image.string("current_digest"),
+                "Available digest" to image.string("available_digest"),
+                "Status" to image.string("reason"),
+            ))
+        }
+        val releaseNotes = item.string("release_notes_url")?.let(::verifiedReleaseNotesUrl)
+        if (releaseNotes != null) MotionTextButton({ runCatching { handler.openUri(releaseNotes) } }) { Text("Release notes") }
+    }
+}
+
+private fun verifiedReleaseNotesUrl(value: String): String? = runCatching {
+    val uri = URI(value)
+    value.takeIf {
+        uri.scheme == "https" && uri.rawAuthority == "github.com" &&
+            uri.rawPath.matches(Regex("/immich-app/immich/releases(?:/tag/v[0-9]+(?:\\.[0-9]+){1,2})?/?")) &&
+            uri.rawFragment == null && uri.rawQuery == null
+    }
+}.getOrNull()
+
+private fun updatedAtLabel(millis: Long): String = DateTimeFormatter.ofPattern("MMM d, HH:mm")
+    .withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(millis))
 
 internal fun manualUpdate(item: JSONObject): Boolean = when (item.string("state")) {
     "manual_required" -> true
@@ -262,14 +332,14 @@ internal fun manualUpdate(item: JSONObject): Boolean = when (item.string("state"
 }
 
 internal fun allAutomaticUpdatesCurrent(eligible: List<JSONObject>, manual: List<JSONObject>): Boolean =
-    eligible.isNotEmpty() && eligible.all { it.string("state") == "up_to_date" } &&
-        manual.none { it.string("state") == "available" }
+    eligible.all { it.string("state") == "up_to_date" } && manual.isEmpty()
 
-private val runningStates = setOf("checking", "downloading", "restarting", "downloading_and_restarting", "checking_health", "updating")
+private val runningStates = setOf("queued", "checking", "downloading", "restarting", "downloading_and_restarting", "checking_health", "updating")
 
 private fun updateStateLabel(state: String?): String = when (state) {
     "available" -> "Update available"
     "up_to_date" -> "Up to date"
+    "queued" -> "Preparing update"
     "checking" -> "Checking"
     "registry_unavailable" -> "Registry unavailable"
     "manual_required" -> "Manual update required"

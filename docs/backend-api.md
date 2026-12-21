@@ -143,15 +143,18 @@ The administrator-only Podman endpoints delegate bounded, fixed operations over 
 | --- | --- | --- |
 | GET | `/status` | Podman presence and configured owners with rootless flags |
 | GET | `/containers`, `/services`, `/pods`, `/images`, `/volumes`, `/networks` | One context, sanitized resource array |
-| GET | `/containers/{id}`, `/services/{id}`, `/pods/{id}` | One resource |
+| GET | `/{containers,services,pods,images,volumes,networks}/{id}` | One sanitized resource |
 | GET | `/containers/{id}/stats`, `/containers/{id}/logs`, `/services/{id}/logs` | Bounded snapshot or recent log entries |
 | POST | `/{containers,services,pods}/{id}/{start,stop,restart}` | Explicit, allowlisted action and verified result |
+| POST | `/containers/{id}/{pause,resume,remove}`, `/pods/{id}/remove` | Independent, enrolled resources |
+| POST | `/{images,volumes,networks}/{id}/remove`, `/volumes/{id}/size` | Verified use and ownership checks |
+| POST | `/images/pull`, `/volumes/create`, `/networks/create` | One typed `{"value":"…"}` body |
 | GET | `/updates` | Latest check results, checking state and recent jobs for a context |
 | POST | `/updates/check` | Request a check for one context or an optional exact container `id` |
 | POST | `/updates/apply` | Start one verified job with query keys `context` and `id` |
 | GET | `/jobs/{id}` | Last known job state |
 
-Inventory and actions require exactly one `context` query value. Resource IDs are full Podman IDs or concrete Podman-related unit names. Context IDs remain part of resource identity even when another context presents the same ID or name. Mutation requests accept an empty body or an empty JSON object. Update and job state are fetched separately from routine inventory. A scoped check produces a partial result with `all_checked` set to false. Job states are `checking`, `downloading_and_restarting`, `checking_health`, `completed` and `failed`. Unknown data remains absent or null. The Android cache is session-scoped.
+Inventory and actions require exactly one `context` query value. Resource IDs are full Podman IDs, named volumes or concrete Podman-related unit names. Existing-resource actions accept an empty body or an empty JSON object. Updates report `all_checked`, `stale`, timestamps and a nullable `available_count`. Apply accepts one eligible container and returns a durable job with progress and bounded sanitized logs. Job states are `checking`, `downloading_and_restarting`, `checking_health`, `completed` and `failed`. The Android cache is session-scoped.
 
 ### Discover deployment transport
 

@@ -3,6 +3,7 @@ package podman
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"regexp"
 	"slices"
 	"strings"
@@ -23,6 +24,8 @@ type Request struct {
 	Kind      string `json:"kind,omitempty"`
 	ID        string `json:"id,omitempty"`
 	Action    string `json:"action,omitempty"`
+	Value     string `json:"value,omitempty"`
+	JobID     string `json:"job_id,omitempty"`
 }
 
 // Context is supplied by local, trusted configuration. The status endpoint uses a separate DTO.
@@ -34,12 +37,14 @@ type Context struct {
 	PodActions       []string `json:"pod_actions,omitempty"`
 	ServiceActions   []string `json:"service_actions,omitempty"`
 	UpdateServices   []string `json:"update_services,omitempty"`
+	ManageResources  bool     `json:"manage_resources,omitempty"`
 }
 
 type RuntimeContext struct {
-	ID       string `json:"id"`
-	Owner    string `json:"owner"`
-	Rootless bool   `json:"rootless"`
+	ID              string   `json:"id"`
+	Owner           string   `json:"owner"`
+	Rootless        bool     `json:"rootless"`
+	ResourceActions []string `json:"resource_actions,omitempty"`
 }
 
 type Status struct {
@@ -71,19 +76,37 @@ func conflict() *Error {
 type Runner func(ctx context.Context, owner Context, program string, args ...string) ([]byte, error)
 
 type Runtime struct {
-	Contexts  []Context
-	Run       Runner
-	Installed func() bool
-	Progress  func(context.Context, string)
+	Contexts      []Context
+	LoadContexts  func() ([]Context, error)
+	Run           Runner
+	Installed     func() bool
+	Progress      func(context.Context, string)
+	UpdateJobs    *UpdateJobs
+	RegistryCache *RegistryCache
 }
 
 func (r *Runtime) Handle(ctx context.Context, req Request) (any, error) {
 	installed := r.Installed != nil && r.Installed()
+	policy := r.Contexts
+	if r.LoadContexts != nil {
+		var err error
+		policy, err = r.LoadContexts()
+		if err != nil {
+			return nil, &Error{"podman_policy_unavailable", "The rootless Podman owner policy could not be read."}
+		}
+	}
 	if req.Operation == "status" {
-		contexts := make([]RuntimeContext, 0, len(r.Contexts))
-		for _, owner := range r.Contexts {
+		if req != (Request{Operation: "status"}) {
+			return nil, invalid()
+		}
+		contexts := make([]RuntimeContext, 0, len(policy))
+		for _, owner := range policy {
 			if contextID.MatchString(owner.ID) {
-				contexts = append(contexts, RuntimeContext{owner.ID, owner.Owner, owner.UID != 0})
+				item := RuntimeContext{ID: owner.ID, Owner: owner.Owner, Rootless: owner.UID != 0}
+				if resourceManagement(owner) {
+					item.ResourceActions = []string{"images/pull", "volumes/create", "networks/create"}
+				}
+				contexts = append(contexts, item)
 			}
 		}
 		return Status{installed, contexts}, nil
@@ -91,25 +114,47 @@ func (r *Runtime) Handle(ctx context.Context, req Request) (any, error) {
 	if !installed {
 		return nil, &Error{"podman_not_installed", "Podman is not installed."}
 	}
-	ownerIndex := slices.IndexFunc(r.Contexts, func(c Context) bool { return c.ID == req.Context })
+	ownerIndex := slices.IndexFunc(policy, func(c Context) bool { return c.ID == req.Context })
 	if !contextID.MatchString(req.Context) || ownerIndex < 0 {
 		return nil, &Error{"context_unavailable", "This Podman context is not configured."}
 	}
-	owner := r.Contexts[ownerIndex]
+	owner := policy[ownerIndex]
+	if (req.Operation == "action" || req.Operation == "update_apply") && r.UpdateJobs != nil {
+		unlock, ok := r.UpdateJobs.tryMutation()
+		if !ok {
+			return nil, conflict()
+		}
+		defer unlock()
+	}
 	switch req.Operation {
+	case "update_submit", "update_status":
+		return r.HandleUpdateJob(ctx, owner, req)
+	case "registry_scan", "registry_cached":
+		if owner.UID == 0 || req != (Request{Operation: req.Operation, Context: owner.ID, Kind: "containers"}) {
+			return nil, denied()
+		}
+		if req.Operation == "registry_cached" {
+			if r.RegistryCache == nil {
+				return nil, absent()
+			}
+			return r.RegistryCache.cached(owner)
+		}
+		if r.RegistryCache != nil {
+			return r.RegistryCache.check(ctx, owner, func() (RegistryScan, error) { return r.registryScan(ctx, owner) })
+		}
+		return r.registryScan(ctx, owner)
 	case "inventory":
-		if req.ID != "" || req.Action != "" {
+		if req != (Request{Operation: "inventory", Context: owner.ID, Kind: req.Kind}) {
 			return nil, invalid()
 		}
 		return r.inventory(ctx, owner, req.Kind)
 	case "detail", "stats", "logs", "action", "update_check", "update_apply":
-		if req.Operation != "action" && req.Action != "" {
+		if req.JobID != "" || (req.Operation != "action" && (req.Action != "" || req.Value != "")) {
 			return nil, invalid()
 		}
-		if (req.Kind == "containers" || req.Kind == "pods") && !fullID.MatchString(req.ID) {
-			return nil, invalid()
-		}
-		if req.Kind == "services" && !isConcreteService(req.ID) {
+		creating := req.Operation == "action" && req.ID == "" && req.Value != "" &&
+			(req.Kind == "images" || req.Kind == "volumes" || req.Kind == "networks")
+		if !creating && (req.Value != "" || !ValidResourceID(req.Kind, req.ID)) {
 			return nil, invalid()
 		}
 	default:
@@ -125,6 +170,8 @@ func (r *Runtime) Handle(ctx context.Context, req Request) (any, error) {
 			return r.podDetail(ctx, owner, req.ID)
 		case "services":
 			return r.serviceDetail(ctx, owner, req.ID)
+		case "images", "volumes", "networks":
+			return r.storageResource(ctx, owner, req.Kind, req.ID)
 		}
 	case "stats":
 		if req.Kind == "containers" {
@@ -135,7 +182,7 @@ func (r *Runtime) Handle(ctx context.Context, req Request) (any, error) {
 			return r.logs(ctx, owner, req.Kind, req.ID)
 		}
 	case "action":
-		if req.Action != "start" && req.Action != "stop" && req.Action != "restart" {
+		if !validAction(req) {
 			return nil, invalid()
 		}
 		switch req.Kind {
@@ -144,7 +191,12 @@ func (r *Runtime) Handle(ctx context.Context, req Request) (any, error) {
 		case "pods":
 			return r.podAction(ctx, owner, req)
 		case "services":
+			if !isLifecycle(req.Action) {
+				return nil, invalid()
+			}
 			return r.serviceAction(ctx, owner, req.ID, req.Action)
+		case "images", "volumes", "networks":
+			return r.storageResourceAction(ctx, owner, req)
 		}
 	case "update_check", "update_apply":
 		if req.Kind == "containers" {
@@ -154,12 +206,36 @@ func (r *Runtime) Handle(ctx context.Context, req Request) (any, error) {
 	return nil, invalid()
 }
 
+func validAction(req Request) bool {
+	switch req.Kind {
+	case "containers":
+		return isLifecycle(req.Action) || slices.Contains([]string{"pause", "resume", "remove"}, req.Action)
+	case "pods":
+		return isLifecycle(req.Action) || req.Action == "remove"
+	case "services":
+		return isLifecycle(req.Action)
+	case "images":
+		return req.ID == "" && req.Action == "pull" || req.ID != "" && req.Action == "remove"
+	case "volumes":
+		return req.ID == "" && req.Action == "create" ||
+			req.ID != "" && (req.Action == "remove" || req.Action == "size")
+	case "networks":
+		return req.ID == "" && req.Action == "create" || req.ID != "" && req.Action == "remove"
+	default:
+		return false
+	}
+}
+
 func (r *Runtime) command(ctx context.Context, owner Context, program string, args ...string) ([]byte, error) {
 	if r.Run == nil {
 		return nil, unavailable()
 	}
 	timeout := 12 * time.Second
 	switch {
+	case program == "podman" && len(args) > 0 && args[0] == "pull":
+		timeout = 4 * time.Minute
+	case program == "du":
+		timeout = 45 * time.Second
 	case program == "podman" && len(args) > 0 && args[0] == "auto-update":
 		if slices.Contains(args, "--dry-run") {
 			timeout = 20 * time.Second
@@ -174,6 +250,10 @@ func (r *Runtime) command(ctx context.Context, owner Context, program string, ar
 	defer cancel()
 	out, err := r.Run(ctx, owner, program, args...)
 	if err != nil || len(out) > maxCLIBytes {
+		var problem *Error
+		if program == "skopeo" && errors.As(err, &problem) {
+			return nil, problem
+		}
 		return nil, unavailable()
 	}
 	return out, nil

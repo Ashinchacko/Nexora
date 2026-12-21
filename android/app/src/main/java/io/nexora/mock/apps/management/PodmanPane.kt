@@ -44,6 +44,7 @@ fun PodmanPane(repository: AppsRepository, modifier: Modifier = Modifier, onMess
     var inventory by rememberSaveable { mutableStateOf<ResourceKind?>(null) }
     var resourceTrail by rememberSaveable { mutableStateOf(arrayOf<String>()) }
     var logsId by rememberSaveable { mutableStateOf<String?>(null) }
+    var detailsId by rememberSaveable { mutableStateOf<String?>(null) }
     var menuId by rememberSaveable { mutableStateOf<String?>(null) }
     var removeId by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -60,6 +61,7 @@ fun PodmanPane(repository: AppsRepository, modifier: Modifier = Modifier, onMess
         direction = -1
         when {
             logsId != null -> logsId = null
+            detailsId != null -> detailsId = null
             resourceTrail.isNotEmpty() -> resourceTrail = resourceTrail.dropLast(1).toTypedArray()
             else -> inventory = null
         }
@@ -80,10 +82,11 @@ fun PodmanPane(repository: AppsRepository, modifier: Modifier = Modifier, onMess
         else if (action == ResourceAction.Remove) onMessage("${container.name} removed.")
     }
 
-    BackHandler(logsId != null || resourceTrail.isNotEmpty() || inventory != null) { back() }
+    BackHandler(logsId != null || detailsId != null || resourceTrail.isNotEmpty() || inventory != null) { back() }
     val currentInventory = inventory
     val route = when {
         logsId != null -> "logs:$logsId"
+        detailsId != null -> "details:$detailsId"
         resourceTrail.isNotEmpty() -> "resource:${resourceTrail.last()}"
         currentInventory != null -> "inventory:${currentInventory.name}"
         else -> "containers"
@@ -102,6 +105,15 @@ fun PodmanPane(repository: AppsRepository, modifier: Modifier = Modifier, onMess
                         if (logs.isEmpty()) MetricLabel("No app events yet.")
                         logs.asReversed().forEach { MetricLabel("${timeLabel(it.at)}  ${it.message}") }
                     }
+                }
+            }
+            detailsId != null -> Page(Modifier) {
+                val container = containers.find { it.id == detailsId }
+                PodmanTitle(container?.name ?: "Container details", onBack = ::back)
+                if (container == null) MetricLabel("This container no longer exists.")
+                else ResourceDetail(state, container, repository, ::openResource) { result ->
+                    if (result.success && repository.state.value.resources.none { it.id == container.id }) back()
+                    onMessage(result.message)
                 }
             }
             resourceTrail.isNotEmpty() -> key(resourceTrail.last()) {
@@ -132,7 +144,8 @@ fun PodmanPane(repository: AppsRepository, modifier: Modifier = Modifier, onMess
                 menuId = null
                 if (action == ResourceAction.Remove) removeId = selected.id else runAction(selected, action)
             },
-            onLogs = { direction = 1; menuId = null; logsId = selected.id }
+            onLogs = { direction = 1; menuId = null; logsId = selected.id },
+            onDetails = { direction = 1; menuId = null; detailsId = selected.id }
         )
     }
     if (removing != null) {
@@ -278,7 +291,8 @@ private fun ContainerActionSheet(
     container: AppResource,
     onDismiss: () -> Unit,
     onAction: (ResourceAction) -> Unit,
-    onLogs: () -> Unit
+    onLogs: () -> Unit,
+    onDetails: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val allowed = applicableActions(state, container)
@@ -323,6 +337,10 @@ private fun ContainerActionSheet(
                     onAction(ResourceAction.Restart)
                 }
             }
+            allowed.filter { it == ResourceAction.Pause || it == ResourceAction.Resume }.forEach { action ->
+                ManagementActionRow(action.name, ManagementGlyphs.Restart, onClick = { onAction(action) })
+            }
+            ManagementActionRow("View details", ManagementGlyphs.Info, onClick = onDetails)
             ManagementActionRow("View logs", PodmanGlyphs.Logs, color = colors.onSurface, iconColor = colors.primary, onClick = onLogs)
             HorizontalDivider(Modifier.padding(vertical = 4.dp))
             ManagementActionRow("Remove", ManagementGlyphs.Remove, enabled = blocked == null, color = colors.error) {

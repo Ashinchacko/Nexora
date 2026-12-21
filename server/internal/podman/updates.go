@@ -2,6 +2,7 @@ package podman
 
 import (
 	"context"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -17,19 +18,25 @@ var versionTag = regexp.MustCompile(`^(?:v)?[0-9]+(?:[.-][A-Za-z0-9_.-]+)?$`)
 var statefulImage = regexp.MustCompile(`(?i)(^|[-_.])(postgres(?:ql)?|mariadb|mysql|redis|valkey|mongo(?:db)?|cockroach|couchdb|elasticsearch|opensearch|etcd|rabbitmq|kafka|immich|nextcloud-aio)([-_.]|$)`)
 
 type Update struct {
-	Context          string    `json:"context"`
-	ID               string    `json:"id"`
-	Name             string    `json:"name"`
-	Image            string    `json:"image"`
-	ImageID          string    `json:"image_id,omitempty"`
-	RegistryImage    string    `json:"registry_image,omitempty"`
-	Service          string    `json:"service,omitempty"`
-	State            string    `json:"state"`
-	Reason           string    `json:"reason,omitempty"`
-	CheckedAt        time.Time `json:"checked_at"`
-	CanApply         bool      `json:"can_apply"`
-	ExpectedDowntime string    `json:"expected_downtime,omitempty"`
-	Affected         []string  `json:"affected,omitempty"`
+	Context          string          `json:"context"`
+	ID               string          `json:"id"`
+	Name             string          `json:"name"`
+	Image            string          `json:"image"`
+	ImageID          string          `json:"image_id,omitempty"`
+	RegistryImage    string          `json:"registry_image,omitempty"`
+	Service          string          `json:"service,omitempty"`
+	State            string          `json:"state"`
+	Reason           string          `json:"reason,omitempty"`
+	CheckedAt        time.Time       `json:"checked_at"`
+	CanApply         bool            `json:"can_apply"`
+	ExpectedDowntime string          `json:"expected_downtime,omitempty"`
+	Affected         []string        `json:"affected,omitempty"`
+	CurrentDigest    string          `json:"current_digest,omitempty"`
+	AvailableDigest  string          `json:"available_digest,omitempty"`
+	InstalledVersion string          `json:"installed_version,omitempty"`
+	AvailableVersion string          `json:"available_version,omitempty"`
+	ReleaseNotesURL  string          `json:"release_notes_url,omitempty"`
+	Images           []RegistryImage `json:"images,omitempty"`
 }
 
 type updateReport struct {
@@ -91,6 +98,9 @@ func (r *Runtime) update(ctx context.Context, owner Context, id string, apply bo
 		result.Service = immichComposeUnit
 		return manual("Immich services must be updated together using a Nexora-reviewed release procedure.")
 	}
+	if composeManaged(row.Labels) {
+		return manual("Compose services must be updated through their deployment configuration.")
+	}
 	if row.IsInfra || protectedWorkload(result.Name, result.Image) || !imageForUpdate(result.Image) || result.ImageID == "" {
 		return manual("The container uses a pinned or unsupported registry image reference.")
 	}
@@ -127,7 +137,13 @@ func (r *Runtime) update(ctx context.Context, owner Context, id string, apply bo
 	result.Service = unit.ID
 	blocked := ""
 	switch {
-	case row.Pod != "" || len(current.Dependencies) != 0 || requiresCoordination(result.Image):
+	case row.Pod != "" || len(current.Dependencies) != 0 || requiresCoordination(result.Image) ||
+		slices.ContainsFunc(current.Mounts, func(mount struct {
+			Type, Name, Destination string
+			RW                      *bool
+		}) bool {
+			return mount.Type == "bind"
+		}):
 		blocked = "This image or deployment requires a coordinated manual update."
 	case row.Labels[systemdLabel] != unit.ID || !serviceAllowed(owner, *unit, true) || !verifiedNetworkWait(*unit, units):
 		blocked = "Automatic updates require authorization for a verified single-container service."
@@ -179,6 +195,9 @@ func (r *Runtime) update(ctx context.Context, owner Context, id string, apply bo
 	if !result.CanApply {
 		return result, conflict()
 	}
+	if !r.updateSpaceAvailable(ctx, owner, result.ImageID) {
+		return result, &Error{"conflict", "Nexora could not verify sufficient free space in the owner's Podman storage."}
+	}
 	if !r.revalidateUpdate(ctx, owner, current, *unit) {
 		return result, &Error{"conflict", "The container, service or shared workloads changed during the update check."}
 	}
@@ -206,6 +225,32 @@ func (r *Runtime) update(ctx context.Context, owner Context, id string, apply bo
 	return result, nil
 }
 
+func (r *Runtime) updateSpaceAvailable(ctx context.Context, owner Context, imageID string) bool {
+	info, err := r.command(ctx, owner, "podman", "info", "--format", "{{.Store.GraphRoot}}")
+	if err != nil {
+		return false
+	}
+	root := strings.TrimSpace(string(info))
+	if !filepath.IsAbs(root) || root == "/" || filepath.Clean(root) != root || strings.ContainsAny(root, "\x00\r\n") {
+		return false
+	}
+	bytes, err := r.command(ctx, owner, "podman", "image", "inspect", "--format", "{{.Size}}", "--", imageID)
+	if err != nil {
+		return false
+	}
+	size, err := strconv.ParseUint(strings.TrimSpace(string(bytes)), 10, 64)
+	if err != nil || size == 0 {
+		return false
+	}
+	capacity, err := r.command(ctx, owner, "df", "--block-size=1", "--output=avail", "--", root)
+	if err != nil {
+		return false
+	}
+	_, line, ok := strings.Cut(strings.TrimSpace(string(capacity)), "\n")
+	free, err := strconv.ParseUint(strings.TrimSpace(line), 10, 64)
+	return ok && err == nil && free >= max(size, 512<<20)
+}
+
 func (r *Runtime) sharedUpdateWorkload(ctx context.Context, owner Context, container containerRow, unit serviceUnit) string {
 	containers, err := r.ps(ctx, owner)
 	if err != nil {
@@ -229,7 +274,7 @@ func (r *Runtime) sharedUpdateWorkload(ctx context.Context, owner Context, conta
 
 func (r *Runtime) revalidateUpdate(ctx context.Context, owner Context, before inspectContainer, unit serviceUnit) bool {
 	current, err := r.inspectContainer(ctx, owner, before.ID)
-	if err != nil || !current.State.Running || current.Image != before.Image || current.ImageName != before.ImageName || current.Pod != "" || len(current.Dependencies) != 0 || current.Config.Labels[systemdLabel] != unit.ID || current.Config.Labels[updateLabel] != "registry" {
+	if err != nil || !current.State.Running || current.Image != before.Image || current.ImageName != before.ImageName || current.Pod != "" || len(current.Dependencies) != 0 || composeManaged(current.Config.Labels) || current.Config.Labels[systemdLabel] != unit.ID || current.Config.Labels[updateLabel] != "registry" {
 		return false
 	}
 	units, err := r.showUnits(ctx, owner, unit.ID)

@@ -59,15 +59,18 @@ func podResource(owner Context, row podRow, containers []containerRow, units []s
 	item.MemberCount = &count
 
 	protected := protectedWorkload(item.Name, "") || slices.ContainsFunc(containers, func(container containerRow) bool {
-		return (container.Pod == row.ID || slices.Contains(item.ContainerIDs, container.ID)) && protectedWorkload(container.name(), container.Image)
+		return (container.Pod == row.ID || slices.Contains(item.ContainerIDs, container.ID)) &&
+			(protectedWorkload(container.name(), container.Image) || composeManaged(container.Labels))
 	})
+	protected = protected || composeManaged(row.Labels)
 	unit, suspect := associatedUnit(units, "pods", row.ID, row.Name, row.Labels[systemdLabel])
 	if unit != nil && unitMatchesContext(owner, *unit) {
 		item.Service = unit.ID
 		if verified && !protected && serviceAllowed(owner, *unit, false) {
 			item.Actions = serviceActions(*unit)
 		}
-	} else if unit == nil && verified && !suspect && !protected && slices.Contains(owner.PodActions, row.ID) {
+	} else if unit == nil && verified && !suspect && !protected &&
+		(slices.Contains(owner.PodActions, row.ID) || resourceManagement(owner)) {
 		for _, member := range containers {
 			managed, uncertain := associatedUnit(units, "containers", member.ID, member.name(), member.Labels[systemdLabel])
 			if member.Pod == row.ID && (managed != nil || uncertain) {
@@ -75,6 +78,9 @@ func podResource(owner Context, row podRow, containers []containerRow, units []s
 			}
 		}
 		item.Actions = lifecycleActions(item.State)
+		if resourceManagement(owner) && (item.State == "created" || item.State == "exited" || item.State == "stopped") {
+			item.Actions = append(item.Actions, "remove")
+		}
 	}
 	return item
 }
@@ -138,6 +144,17 @@ func (r *Runtime) podAction(ctx context.Context, owner Context, req Request) (Re
 	}
 	if !slices.Contains(item.Actions, req.Action) {
 		return Resource{}, denied()
+	}
+	if req.Action == "remove" {
+		if _, err := r.command(ctx, owner, "podman", "pod", "rm", "--", item.ID); err != nil {
+			return Resource{}, conflict()
+		}
+		after, err := r.pods(ctx, owner)
+		if err != nil || slices.ContainsFunc(after, func(row podRow) bool { return row.ID == item.ID }) {
+			return Resource{}, conflict()
+		}
+		item.State, item.Actions = "removed", []string{}
+		return item, nil
 	}
 	started := map[string]string{}
 	if item.Service != "" {
@@ -217,7 +234,7 @@ func (r *Runtime) imageInventory(ctx context.Context, owner Context) ([]Resource
 	if err != nil {
 		return nil, err
 	}
-	containers, _ := r.ps(ctx, owner)
+	containers, usageErr := r.ps(ctx, owner)
 	result := make([]Resource, 0, len(rows))
 	byID := map[string]int{}
 	for _, row := range rows {
@@ -261,6 +278,7 @@ func (r *Runtime) imageInventory(ctx context.Context, owner Context) ([]Resource
 	}
 	for i := range result {
 		item := &result[i]
+		markUsage(item, usageErr == nil, resourceManagement(owner))
 		if len(item.Tags) == 0 {
 			continue
 		}
@@ -279,12 +297,16 @@ func (r *Runtime) volumeInventory(ctx context.Context, owner Context) ([]Resourc
 	if err != nil {
 		return nil, err
 	}
-	rows, err := decodeRows[struct{ Name, Driver, Mountpoint string }](out)
+	rows, err := decodeRows[struct {
+		Name, Driver, Mountpoint string
+		Labels                   map[string]string
+		Options                  map[string]string
+	}](out)
 	if err != nil {
 		return nil, err
 	}
 	result := make([]Resource, 0, len(rows))
-	containers, _ := r.ps(ctx, owner)
+	containers, usageErr := r.ps(ctx, owner)
 	// List output uses Podman's mounted volume names. Absolute bind or
 	// engine-generated paths never compare equal to a named volume.
 	for _, row := range rows {
@@ -297,6 +319,10 @@ func (r *Runtime) volumeInventory(ctx context.Context, owner Context) ([]Resourc
 			if slices.Contains(container.Mounts, row.Name) {
 				item.ContainerIDs = append(item.ContainerIDs, container.ID)
 			}
+		}
+		markUsage(&item, usageErr == nil, resourceManagement(owner) && !composeManaged(row.Labels))
+		if row.Driver == "local" && len(row.Options) == 0 && row.Mountpoint != "" && owner.UID != 0 {
+			item.Actions = append(item.Actions, "size")
 		}
 		result = append(result, item)
 	}
@@ -311,11 +337,12 @@ func (r *Runtime) networkInventory(ctx context.Context, owner Context) ([]Resour
 	rows, err := decodeRows[struct {
 		ID, Name, Driver string
 		Subnets          []Subnet
+		Labels           map[string]string
 	}](out)
 	if err != nil {
 		return nil, err
 	}
-	containers, _ := r.ps(ctx, owner)
+	containers, usageErr := r.ps(ctx, owner)
 	result := make([]Resource, 0, len(rows))
 	for _, row := range rows {
 		if !fullID.MatchString(row.ID) || !resourceName.MatchString(row.Name) {
@@ -340,6 +367,8 @@ func (r *Runtime) networkInventory(ctx context.Context, owner Context) ([]Resour
 				item.ContainerIDs = append(item.ContainerIDs, row.ID)
 			}
 		}
+		protected := composeManaged(row.Labels) || slices.Contains([]string{"podman", "bridge", "host", "none", "default"}, item.Name)
+		markUsage(&item, usageErr == nil, resourceManagement(owner) && !protected)
 		result = append(result, item)
 	}
 	return result, nil

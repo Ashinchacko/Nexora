@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -29,7 +30,7 @@ func main() {
 }
 
 func run() error {
-	mode := flag.String("mode", "serve", "serve, check, admin-status, provision-admin, podman-broker or podman-policy-check")
+	mode := flag.String("mode", "serve", "serve, check, admin-status, provision-admin, podman-broker, podman-policy-check or podman-registry-check")
 	configPath := flag.String("config", "/etc/nexora/config.json", "server configuration path")
 	dbPath := flag.String("db", "/var/lib/nexora-data/nexora.db", "administrator and session database")
 	tlsDir := flag.String("tls-dir", os.Getenv("CREDENTIALS_DIRECTORY"), "directory with HTTPS credentials")
@@ -42,6 +43,8 @@ func run() error {
 		return err
 	case "podman-broker":
 		return runPodmanBroker()
+	case "podman-registry-check":
+		return runPodmanRegistryCheck()
 	case "check", "serve":
 		config, err := nexora.ReadConfig(*configPath)
 		if err != nil {
@@ -81,14 +84,15 @@ func run() error {
 			return errors.New("provision the initial administrator before starting the server")
 		}
 		address := net.JoinHostPort(config.Address, "8443")
-		apps := nexora.NewAppsAPI(podman.SocketClient{}, filepath.Join(filepath.Dir(*dbPath), "podman-jobs.json"))
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		apps := nexora.NewAppsAPIWithContext(ctx, podman.SocketClient{}, filepath.Join(filepath.Dir(*dbPath), "podman-jobs.json"))
 		server := nexora.HTTPServer(address, pair, nexora.HandlerWithApps(store, ca, config.Name, sampler, apps, fileService))
 		listener, err := net.Listen("tcp4", address)
 		if err != nil {
 			return err
 		}
 		defer listener.Close()
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		nexora.StartUpdateChecks(ctx)
 		sampled := make(chan struct{})
 		go func() {
@@ -182,17 +186,51 @@ func runPodmanBroker() error {
 	if listener.Addr().Network() != "unix" || listener.Addr().String() != podman.SocketPath {
 		return errors.New("invalid Podman broker socket")
 	}
-	policy, err := podman.OpenPolicy(podman.PolicyPath)
+	_, err = podman.OpenPolicy(podman.PolicyPath)
 	if err != nil {
 		return err
 	}
 	runtime := &podman.Runtime{
-		Contexts:  policy.Contexts,
-		Run:       podman.RunCommand,
-		Installed: podman.Installed,
-		Progress:  podman.ReportProgress,
+		LoadContexts: func() ([]podman.Context, error) {
+			policy, err := podman.OpenPolicy(podman.PolicyPath)
+			return slices.DeleteFunc(policy.Contexts, func(owner podman.Context) bool { return owner.UID == 0 }), err
+		},
+		Run:           podman.RunCommand,
+		Installed:     podman.Installed,
+		Progress:      podman.ReportProgress,
+		UpdateJobs:    podman.NewUpdateJobs("/var/lib/nexora-podman-jobs"),
+		RegistryCache: podman.NewRegistryCache("/var/lib/nexora-podman-jobs"),
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return podman.ServeBroker(ctx, listener, runtime)
+}
+
+func runPodmanRegistryCheck() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	client := podman.SocketClient{}
+	raw, err := client.Call(ctx, podman.Request{Operation: "status"}, nil)
+	if err != nil {
+		return errors.New("Podman registry check could not reach the local broker")
+	}
+	var status podman.Status
+	if err := nexora.DecodeJSON(bytes.NewReader(raw), &status); err != nil {
+		return errors.New("Podman registry check could not read the owner policy")
+	}
+	var partial bool
+	for _, owner := range status.Contexts {
+		if !owner.Rootless {
+			continue
+		}
+		raw, err := client.Call(ctx, podman.Request{Operation: "registry_scan", Kind: "containers", Context: owner.ID}, nil)
+		var result podman.RegistryScan
+		if err != nil || nexora.DecodeJSON(bytes.NewReader(raw), &result) != nil || !result.Complete {
+			partial = true
+		}
+	}
+	if partial {
+		return errors.New("at least one rootless Podman registry check was incomplete")
+	}
+	return nil
 }

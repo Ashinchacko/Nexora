@@ -16,7 +16,9 @@ internal enum class PodmanKind(val path: String, val label: String) {
 
 internal fun validRuntimeContext(context: String) = context.matches(Regex("[a-z][a-z0-9-]{0,31}"))
 
-internal data class PodmanContext(val id: String, val owner: String, val rootless: Boolean) {
+internal data class PodmanContext(
+    val id: String, val owner: String, val rootless: Boolean, val resourceActions: Set<String> = emptySet(),
+) {
     val label get() = if (rootless) "Rootless · $owner" else "Rootful · $owner"
 }
 
@@ -26,7 +28,9 @@ internal data class PodmanStatus(val installed: Boolean, val contexts: List<Podm
             json.getBoolean("installed"),
             json.optJSONArray("contexts").objects().mapNotNull {
                 val id = it.string("id").orEmpty()
-                if (!validRuntimeContext(id)) null else PodmanContext(id, it.string("owner") ?: id, it.optBoolean("rootless"))
+                if (!validRuntimeContext(id)) null else PodmanContext(
+                    id, it.string("owner") ?: id, it.optBoolean("rootless"), it.optJSONArray("resource_actions").strings().toSet(),
+                )
             }.distinctBy(PodmanContext::id),
         )
     }
@@ -48,7 +52,9 @@ internal data class PodmanRow(
             val name = json.string("name") ?: return null
             if (!kind.validId(id) || json.string("context") != context) return null
             return PodmanRow(context, id, name, json.string("state").orEmpty(), json.string("image"), json.string("health"),
-                json.optJSONArray("actions").strings().filter { it in PodmanAction.verbs }, json)
+                json.optJSONArray("actions").strings().filter { verb ->
+                    PodmanAction.entries.any { it.verb == verb && it.supports(kind) }
+                }, json)
         }
     }
 }
@@ -68,9 +74,34 @@ internal fun filteredContainers(rows: List<PodmanRow>, query: String, filter: Li
     }
 }
 
-internal enum class PodmanAction(val verb: String) {
-    Start("start"), Stop("stop"), Restart("restart");
-    companion object { val verbs = entries.map(PodmanAction::verb) }
+internal enum class PodmanAction(val verb: String, val label: String) {
+    Start("start", "Start"), Stop("stop", "Stop"), Restart("restart", "Restart"),
+    Pause("pause", "Pause"), Resume("resume", "Resume"), Remove("remove", "Remove"), Size("size", "Calculate size");
+
+    fun supports(kind: PodmanKind) = when (this) {
+        Start, Stop, Restart -> kind in setOf(PodmanKind.Containers, PodmanKind.Pods, PodmanKind.Services)
+        Pause, Resume -> kind == PodmanKind.Containers
+        Remove -> kind != PodmanKind.Services
+        Size -> kind == PodmanKind.Volumes
+    }
+}
+
+internal enum class PodmanResourceInput(val kind: PodmanKind, val verb: String, val title: String) {
+    PullImage(PodmanKind.Images, "pull", "Pull image"),
+    CreateVolume(PodmanKind.Volumes, "create", "Create volume"),
+    CreateNetwork(PodmanKind.Networks, "create", "Create network");
+
+    val path get() = "${kind.path}/$verb"
+    val maxLength get() = if (this == PullImage) 512 else 255
+
+    fun validValue(value: String) = if (this == PullImage) {
+        val registry = value.substringBefore('/')
+        val name = value.substringBefore('@')
+        value.length <= maxLength && value.matches(Regex("[a-z0-9][a-zA-Z0-9._/:@-]*")) &&
+            name.contains('/') && (registry == "localhost" || registry.any { it == '.' || it == ':' }) &&
+            name.split('/').none { it.isEmpty() || it == "." || it == ".." } &&
+            ('@' !in value || value.substringAfter('@').matches(Regex("sha256:[a-f0-9]{64}")))
+    } else value.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.-]{0,254}"))
 }
 
 internal fun JSONObject.string(name: String): String? =

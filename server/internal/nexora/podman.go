@@ -1,6 +1,7 @@
 package nexora
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sync"
 	"time"
@@ -24,6 +26,7 @@ type podmanClient interface {
 
 type appsAPI struct {
 	client  podmanClient
+	ctx     context.Context
 	mux     *http.ServeMux
 	mu      sync.Mutex
 	updates map[string]updateSnapshot
@@ -33,29 +36,38 @@ type appsAPI struct {
 }
 
 type updateSnapshot struct {
-	Items       []json.RawMessage `json:"items"`
-	Jobs        []updateJob       `json:"jobs"`
-	Checking    bool              `json:"checking"`
-	CheckedAtMS int64             `json:"checked_at_ms"`
-	Failure     string            `json:"failure,omitempty"`
-	AllChecked  bool              `json:"all_checked"`
-	target      string
+	Items          []json.RawMessage `json:"items"`
+	Jobs           []updateJob       `json:"jobs"`
+	Checking       bool              `json:"checking"`
+	CheckedAtMS    int64             `json:"checked_at_ms"`
+	Failure        string            `json:"failure,omitempty"`
+	AllChecked     bool              `json:"all_checked"`
+	AttemptedAtMS  int64             `json:"attempted_at_ms,omitempty"`
+	Stale          bool              `json:"stale,omitempty"`
+	AvailableCount int               `json:"available_count"`
+	target         string
 }
 
 type updateJob struct {
-	ID            string `json:"id"`
-	Context       string `json:"context"`
-	ContainerID   string `json:"container_id"`
-	ContainerName string `json:"container_name,omitempty"`
-	State         string `json:"state"`
-	Error         string `json:"error,omitempty"`
-	StartedAtMS   int64  `json:"started_at_ms"`
-	UpdatedAtMS   int64  `json:"updated_at_ms"`
+	ID            string   `json:"id"`
+	Context       string   `json:"context"`
+	ContainerID   string   `json:"container_id"`
+	ContainerName string   `json:"container_name,omitempty"`
+	State         string   `json:"state"`
+	Error         string   `json:"error,omitempty"`
+	StartedAtMS   int64    `json:"started_at_ms"`
+	UpdatedAtMS   int64    `json:"updated_at_ms"`
+	Logs          []string `json:"logs,omitempty"`
 }
 
 func NewAppsAPI(client podmanClient, jobPath string) http.Handler {
-	a := &appsAPI{client: client, jobPath: jobPath, mux: http.NewServeMux(), updates: make(map[string]updateSnapshot)}
+	return NewAppsAPIWithContext(nil, client, jobPath)
+}
+
+func NewAppsAPIWithContext(ctx context.Context, client podmanClient, jobPath string) http.Handler {
+	a := &appsAPI{client: client, ctx: ctx, jobPath: jobPath, mux: http.NewServeMux(), updates: make(map[string]updateSnapshot)}
 	a.restoreJobs()
+	a.restoreUpdates()
 	a.mux.HandleFunc("GET /api/v1/podman/status", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RawQuery != "" {
 			apiError(w, http.StatusBadRequest, "invalid_query")
@@ -67,13 +79,24 @@ func NewAppsAPI(client podmanClient, jobPath string) http.Handler {
 		path := "/api/v1/podman/" + kind
 		a.mux.HandleFunc("GET "+path, a.route("inventory", kind, ""))
 	}
-	for _, kind := range []string{"containers", "pods", "services"} {
+	for _, kind := range []string{"containers", "pods", "services", "images", "volumes", "networks"} {
 		path := "/api/v1/podman/" + kind + "/{id}"
 		a.mux.HandleFunc("GET "+path, a.route("detail", kind, ""))
-		for _, action := range []string{"start", "stop", "restart"} {
+		actions := map[string][]string{
+			"containers": {"start", "stop", "restart", "pause", "resume", "remove"},
+			"pods":       {"start", "stop", "restart", "remove"},
+			"services":   {"start", "stop", "restart"},
+			"images":     {"remove"},
+			"volumes":    {"size", "remove"},
+			"networks":   {"remove"},
+		}
+		for _, action := range actions[kind] {
 			a.mux.HandleFunc("POST "+path+"/"+action, a.route("action", kind, action))
 		}
 	}
+	a.mux.HandleFunc("POST /api/v1/podman/images/pull", a.createResource("images", "pull"))
+	a.mux.HandleFunc("POST /api/v1/podman/volumes/create", a.createResource("volumes", "create"))
+	a.mux.HandleFunc("POST /api/v1/podman/networks/create", a.createResource("networks", "create"))
 	a.mux.HandleFunc("GET /api/v1/podman/containers/{id}/stats", a.route("stats", "containers", ""))
 	a.mux.HandleFunc("GET /api/v1/podman/containers/{id}/logs", a.route("logs", "containers", ""))
 	a.mux.HandleFunc("GET /api/v1/podman/services/{id}/logs", a.route("logs", "services", ""))
@@ -81,9 +104,35 @@ func NewAppsAPI(client podmanClient, jobPath string) http.Handler {
 	a.mux.HandleFunc("POST /api/v1/podman/updates/check", a.checkUpdates)
 	a.mux.HandleFunc("POST /api/v1/podman/updates/apply", a.applyUpdate)
 	a.mux.HandleFunc("GET /api/v1/podman/jobs/{id}", a.jobStatus)
+	if ctx != nil && client != nil {
+		for _, job := range slices.Clone(a.jobs) {
+			if activeUpdate(job.State) {
+				go a.trackUpdate(job)
+			}
+		}
+		go a.scheduleChecks(ctx)
+	}
 	return a.mux
 }
 
+var newPodmanResourceName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+
+func (a *appsAPI) createResource(kind, action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		contextID, _, ok := scopedQuery(r, false)
+		body, err := io.ReadAll(io.LimitReader(r.Body, 513))
+		var input struct {
+			Value string `json:"value"`
+		}
+		if !ok || err != nil || len(body) > 512 || DecodeJSON(bytes.NewReader(body), &input) != nil ||
+			(kind == "images" && (len(input.Value) == 0 || len(input.Value) > 255)) ||
+			(kind != "images" && !newPodmanResourceName.MatchString(input.Value)) {
+			apiError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		a.call(w, r, podman.Request{Operation: "action", Kind: kind, Context: contextID, Action: action, Value: input.Value})
+	}
+}
 func (a *appsAPI) route(operation, kind, action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		contextID, _, ok := scopedQuery(r, false)
@@ -160,7 +209,7 @@ func podmanFailure(err error) (int, string) {
 			return http.StatusNotFound, declared.Code
 		case "conflict":
 			return http.StatusConflict, declared.Code
-		case "podman_not_installed", "context_unavailable", "unavailable":
+		case "podman_not_installed", "context_unavailable", "podman_broker_unavailable", "podman_policy_unavailable", "unavailable":
 			return http.StatusServiceUnavailable, declared.Code
 		}
 	}
@@ -195,6 +244,14 @@ func (a *appsAPI) checkUpdates(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok || !emptyAction(r) {
 		apiError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if id == "" {
+		if !a.beginRegistryCheck(context.WithoutCancel(r.Context()), contextID, true) {
+			apiError(w, http.StatusConflict, "update_in_progress")
+			return
+		}
+		reply(w, http.StatusAccepted, map[string]bool{"accepted": true})
 		return
 	}
 	a.mu.Lock()
@@ -276,12 +333,181 @@ func (a *appsAPI) checkUpdates(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		a.updates[contextID] = updateSnapshot{
 			Items: items, CheckedAtMS: time.Now().UnixMilli(), AllChecked: id == "" && failure == "",
-			target: id, Failure: failure,
+			target: id, Failure: failure, AvailableCount: countAvailable(items),
 		}
 		a.busy = false
 		a.mu.Unlock()
 	}()
 	reply(w, http.StatusAccepted, map[string]bool{"accepted": true})
+}
+
+func (a *appsAPI) scheduleChecks(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		a.checkDueContexts(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (a *appsAPI) checkDueContexts(ctx context.Context) {
+	statusCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	response, err := a.client.Call(statusCtx, podman.Request{Operation: "status"}, nil)
+	cancel()
+	var status podman.Status
+	if err != nil || json.Unmarshal(response, &status) != nil || !status.Installed {
+		return
+	}
+	for _, owner := range status.Contexts {
+		if owner.Rootless && podman.ValidContextID(owner.ID) {
+			a.importRegistryCache(ctx, owner.ID)
+			a.beginRegistryCheck(ctx, owner.ID, false)
+		}
+	}
+}
+
+type registryScanResponse struct {
+	Items     []json.RawMessage `json:"items"`
+	Complete  bool              `json:"complete"`
+	CheckedAt time.Time         `json:"checked_at"`
+}
+
+func validRegistryScan(result registryScanResponse) bool {
+	return result.Items != nil && len(result.Items) <= 512 && !result.CheckedAt.IsZero()
+}
+
+func (a *appsAPI) importRegistryCache(ctx context.Context, owner string) {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	raw, err := a.client.Call(ctx, podman.Request{Operation: "registry_cached", Kind: "containers", Context: owner}, nil)
+	var result registryScanResponse
+	if err != nil || json.Unmarshal(raw, &result) != nil || !validRegistryScan(result) {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	snapshot, exists := a.updates[owner]
+	if (!exists && len(a.updates) >= 8) || a.busy || snapshot.Checking ||
+		result.CheckedAt.UnixMilli() <= snapshot.AttemptedAtMS || time.Since(result.CheckedAt) > 6*time.Hour {
+		return
+	}
+	snapshot.AttemptedAtMS = result.CheckedAt.UnixMilli()
+	a.recordRegistryScan(owner, snapshot, result, true, nil)
+}
+
+func (a *appsAPI) beginRegistryCheck(ctx context.Context, owner string, manual bool) bool {
+	now := time.Now()
+	a.mu.Lock()
+	snapshot := a.updates[owner]
+	interval := 6 * time.Hour
+	if manual {
+		interval = 30 * time.Second
+	} else if snapshot.Stale || snapshot.Failure != "" {
+		interval = 15 * time.Minute
+	}
+	if snapshot.Checking || snapshot.AttemptedAtMS > 0 &&
+		now.Sub(time.UnixMilli(snapshot.AttemptedAtMS)) < interval {
+		a.mu.Unlock()
+		return true
+	}
+	if a.busy {
+		a.mu.Unlock()
+		return false
+	}
+	if _, exists := a.updates[owner]; !exists && len(a.updates) >= 8 {
+		a.mu.Unlock()
+		return false
+	}
+	snapshot.Checking = true
+	snapshot.AttemptedAtMS = now.UnixMilli()
+	a.updates[owner] = snapshot
+	a.mu.Unlock()
+	go a.scanRegistries(ctx, owner)
+	return true
+}
+
+func (a *appsAPI) scanRegistries(ctx context.Context, owner string) {
+	ctx, cancel := context.WithTimeout(ctx, 7*time.Minute)
+	defer cancel()
+	raw, err := a.client.Call(ctx, podman.Request{Operation: "registry_scan", Kind: "containers", Context: owner}, nil)
+	var result registryScanResponse
+	valid := err == nil && json.Unmarshal(raw, &result) == nil && validRegistryScan(result)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.recordRegistryScan(owner, a.updates[owner], result, valid, err)
+}
+
+// recordRegistryScan is called with a.mu held.
+func (a *appsAPI) recordRegistryScan(owner string, snapshot updateSnapshot, result registryScanResponse, valid bool, err error) {
+	snapshot.Checking = false
+	snapshot.AllChecked = valid && result.Complete
+	snapshot.Stale = !snapshot.AllChecked
+	switch {
+	case snapshot.AllChecked:
+		snapshot.CheckedAtMS = result.CheckedAt.UnixMilli()
+		snapshot.Items = result.Items
+		snapshot.Failure = ""
+	case valid:
+		snapshot.Items = retainRegistryItems(result.Items, snapshot.Items)
+		snapshot.Failure = "registry_check_incomplete"
+	default:
+		_, snapshot.Failure = podmanFailure(err)
+		snapshot.Items = slices.Clone(snapshot.Items)
+		for i, raw := range snapshot.Items {
+			var item map[string]any
+			if json.Unmarshal(raw, &item) == nil && item != nil {
+				item["can_apply"] = false
+				item["stale"] = true
+				snapshot.Items[i], _ = json.Marshal(item)
+			}
+		}
+	}
+	snapshot.AvailableCount = countAvailable(snapshot.Items)
+	a.updates[owner] = snapshot
+	_ = a.saveUpdates()
+}
+
+func retainRegistryItems(latest, previous []json.RawMessage) []json.RawMessage {
+	byID := make(map[string]json.RawMessage, len(previous))
+	for _, raw := range previous {
+		var item podman.Update
+		if json.Unmarshal(raw, &item) == nil && item.State == "available" {
+			byID[item.ID] = raw
+		}
+	}
+	for i, raw := range latest {
+		var item podman.Update
+		if json.Unmarshal(raw, &item) != nil || (item.State != "registry_unavailable" && item.State != "unknown") {
+			continue
+		}
+		if prior, ok := byID[item.ID]; ok {
+			var retained map[string]any
+			if json.Unmarshal(prior, &retained) == nil {
+				retained["can_apply"] = false
+				retained["stale"] = true
+				if item.Reason != "" {
+					retained["reason"] = item.Reason
+				}
+				latest[i], _ = json.Marshal(retained)
+			}
+		}
+	}
+	return latest
+}
+
+func countAvailable(items []json.RawMessage) int {
+	count := 0
+	for _, raw := range items {
+		var item podman.Update
+		if json.Unmarshal(raw, &item) == nil && item.State == "available" {
+			count++
+		}
+	}
+	return count
 }
 
 func (a *appsAPI) applyUpdate(w http.ResponseWriter, r *http.Request) {
@@ -298,7 +524,8 @@ func (a *appsAPI) applyUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	snapshot := a.updates[contextID]
 	update, eligible := eligibleUpdate(snapshot.Items, id)
-	if snapshot.CheckedAtMS == 0 || time.Since(time.UnixMilli(snapshot.CheckedAtMS)) > 15*time.Minute || !eligible {
+	if snapshot.Checking || snapshot.Stale || snapshot.CheckedAtMS == 0 ||
+		time.Since(time.UnixMilli(snapshot.CheckedAtMS)) > 6*time.Hour || !eligible {
 		a.mu.Unlock()
 		apiError(w, http.StatusConflict, "check_update_first")
 		return
@@ -318,7 +545,21 @@ func (a *appsAPI) applyUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	a.busy = true
 	a.mu.Unlock()
-	go a.runUpdate(job)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+	raw, err := a.client.Call(ctx, updateJobRequest("update_submit", job), nil)
+	cancel()
+	if err == nil {
+		a.recordBrokerJob(job, raw)
+	} else {
+		// An absent reply can hide an accepted job. Reconcile only this original
+		// ID; never send another mutation automatically.
+		var declared *podman.Error
+		if errors.As(err, &declared) && (declared.Code == "invalid_request" ||
+			declared.Code == "forbidden" || declared.Code == "conflict") {
+			a.finishUpdate(job, "failed", declared.Code)
+		}
+	}
+	go a.trackUpdate(job)
 	reply(w, http.StatusAccepted, job)
 }
 
@@ -338,35 +579,89 @@ func newUpdateID() string {
 	return hex.EncodeToString(data[:])
 }
 
-func (a *appsAPI) runUpdate(job updateJob) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
-	defer cancel()
-	raw, err := a.client.Call(ctx, podman.Request{
-		Operation: "update_apply", Kind: "containers", Context: job.Context, ID: job.ContainerID,
-	}, func(stage string) {
-		if stage == "checking" || stage == "downloading_and_restarting" || stage == "checking_health" {
-			a.mu.Lock()
-			a.setJob(job.ID, stage, "")
-			a.mu.Unlock()
+func updateJobRequest(operation string, job updateJob) podman.Request {
+	return podman.Request{
+		Operation: operation, Kind: "containers", Context: job.Context,
+		ID: job.ContainerID, JobID: job.ID,
+	}
+}
+
+func activeUpdate(state string) bool {
+	return state != "completed" && state != "failed"
+}
+
+func (a *appsAPI) trackUpdate(job updateJob) {
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		a.mu.Lock()
+		index := slices.IndexFunc(a.jobs, func(candidate updateJob) bool { return candidate.ID == job.ID })
+		active := index >= 0 && activeUpdate(a.jobs[index].State)
+		a.mu.Unlock()
+		if !active {
+			return
 		}
-	})
+		pollCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		raw, err := a.client.Call(pollCtx, updateJobRequest("update_status", job), nil)
+		cancel()
+		if err == nil {
+			if a.recordBrokerJob(job, raw) {
+				return
+			}
+		} else if _, code := podmanFailure(err); code == "not_found" {
+			a.finishUpdate(job, "failed", "update_not_verified")
+			return
+		}
+		select {
+		case <-ctx.Done():
+			// Preserve the receipt for a later API restart or reconnect.
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (a *appsAPI) recordBrokerJob(job updateJob, raw json.RawMessage) bool {
+	var status updateJob
+	if json.Unmarshal(raw, &status) != nil || status.ID != job.ID || status.Context != job.Context ||
+		status.ContainerID != job.ContainerID {
+		return false
+	}
+	status.ContainerName = job.ContainerName
+	a.mu.Lock()
+	for i := range a.jobs {
+		cached := a.jobs[i]
+		if cached.ID == job.ID && (cached.State != status.State || cached.UpdatedAtMS != status.UpdatedAtMS) {
+			a.jobs[i] = status
+			_ = a.saveJobs()
+		}
+	}
+	finished := !activeUpdate(status.State)
+	if finished {
+		a.invalidateAfterUpdate(job.Context)
+	}
+	a.mu.Unlock()
+	if finished && a.ctx != nil {
+		a.beginRegistryCheck(a.ctx, job.Context, true)
+	}
+	return finished
+}
+
+func (a *appsAPI) finishUpdate(job updateJob, state, code string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	defer func() { a.busy = false }()
-	var outcome struct {
-		State string `json:"state"`
-	}
-	if err != nil || json.Unmarshal(raw, &outcome) != nil || outcome.State != "up_to_date" {
-		code := "update_not_verified"
-		if err != nil {
-			_, code = podmanFailure(err)
-		}
-		a.setJob(job.ID, "failed", code)
-	} else {
-		a.setJob(job.ID, "completed", "")
-	}
-	// The service may recreate the container with a new immutable ID.
-	delete(a.updates, job.Context)
+	a.setJob(job.ID, state, code)
+	a.invalidateAfterUpdate(job.Context)
+}
+
+func (a *appsAPI) invalidateAfterUpdate(owner string) {
+	a.busy = false
+	delete(a.updates, owner)
+	_ = a.saveUpdates()
 }
 
 func (a *appsAPI) jobStatus(w http.ResponseWriter, r *http.Request) {
@@ -413,25 +708,55 @@ func (a *appsAPI) restoreJobs() {
 	if json.NewDecoder(io.LimitReader(file, 65536)).Decode(&jobs) != nil || len(jobs) > 32 {
 		return
 	}
-	for i := range jobs {
-		if jobs[i].State != "completed" && jobs[i].State != "failed" {
-			jobs[i].State, jobs[i].Error = "failed", "server_restarted_outcome_unverified"
-			jobs[i].UpdatedAtMS = time.Now().UnixMilli()
+	for _, job := range jobs {
+		if activeUpdate(job.State) {
+			a.busy = true
 		}
 	}
 	a.jobs = jobs
 }
 
 func (a *appsAPI) saveJobs() error {
+	return saveAppsSnapshot(a.jobPath, a.jobs)
+}
+
+func (a *appsAPI) restoreUpdates() {
+	if a.jobPath == "" {
+		return
+	}
+	file, err := os.Open(a.jobPath + ".updates")
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	var snapshots map[string]updateSnapshot
+	if json.NewDecoder(io.LimitReader(file, 4<<20)).Decode(&snapshots) == nil && len(snapshots) <= 8 {
+		for owner, snapshot := range snapshots {
+			if podman.ValidContextID(owner) && len(snapshot.Items) <= 512 {
+				snapshot.Checking = false
+				a.updates[owner] = snapshot
+			}
+		}
+	}
+}
+
+func (a *appsAPI) saveUpdates() error {
 	if a.jobPath == "" {
 		return nil
 	}
-	file, err := os.CreateTemp(filepath.Dir(a.jobPath), ".podman-jobs-")
+	return saveAppsSnapshot(a.jobPath+".updates", a.updates)
+}
+
+func saveAppsSnapshot(path string, payload any) error {
+	if path == "" {
+		return nil
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".podman-state-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(file.Name())
-	err = json.NewEncoder(file).Encode(a.jobs)
+	err = json.NewEncoder(file).Encode(payload)
 	if err == nil {
 		err = file.Sync()
 	}
@@ -439,5 +764,5 @@ func (a *appsAPI) saveJobs() error {
 	if err != nil || closeErr != nil {
 		return errors.Join(err, closeErr)
 	}
-	return os.Rename(file.Name(), a.jobPath)
+	return os.Rename(file.Name(), path)
 }

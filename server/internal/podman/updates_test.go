@@ -26,6 +26,7 @@ type updateFixture struct {
 	updated       bool
 	dryChecks     int
 	applyCalls    int
+	lowSpace      bool
 	progress      []string
 }
 
@@ -68,6 +69,15 @@ func (fixture *updateFixture) run(_ context.Context, owner Context, program stri
 		return []byte(fixture.version), nil
 	case program == "podman" && slices.Equal(args, []string{"auto-update", "--help"}):
 		return []byte("--filter --dry-run --rollback --tls-verify"), nil
+	case program == "podman" && slices.Equal(args, []string{"info", "--format", "{{.Store.GraphRoot}}"}):
+		return []byte("/home/alice/.local/share/containers/storage\n"), nil
+	case program == "podman" && slices.Equal(args, []string{"image", "inspect", "--format", "{{.Size}}", "--", fixture.oldImage}):
+		return []byte("104857600\n"), nil
+	case program == "df" && slices.Equal(args, []string{"--block-size=1", "--output=avail", "--", "/home/alice/.local/share/containers/storage"}):
+		if fixture.lowSpace {
+			return []byte("Avail\n1024\n"), nil
+		}
+		return []byte("Avail\n1073741824\n"), nil
 	case program == "podman" && len(args) == 4 && slices.Equal(args[:3], []string{"container", "inspect", "--"}):
 		id, imageID := fixture.oldID, fixture.oldImage
 		if fixture.updated {
@@ -201,6 +211,16 @@ func TestUpdateApplyFailsClosedForSharedTargetsAndUnverifiedRollbacks(t *testing
 	requireRuntimeCode(t, err, "conflict")
 	if failed.applyCalls != 1 || row.State == "up_to_date" || row.ImageID == failed.newImage {
 		t.Fatalf("failed native update was not reported accurately: %+v", row)
+	}
+}
+
+func TestUpdateApplyRequiresSpaceBeforeChangingTheWorkload(t *testing.T) {
+	fixture := newUpdateFixture(t)
+	fixture.lowSpace = true
+	_, err := fixture.invoke("update_apply")
+	requireRuntimeCode(t, err, "conflict")
+	if fixture.applyCalls != 0 {
+		t.Fatal("update reached container replacement without verifying storage capacity")
 	}
 }
 

@@ -350,7 +350,7 @@ internal class PairedAuthRepository(
     }
 
     internal suspend fun podmanRequest(sessionId: String, request: io.nexora.mock.apps.live.PodmanRequest): JSONObject =
-        protectedRequest(sessionId, request.path, if (request.post) JSONObject() else null)
+        protectedRequest(sessionId, request.path, if (request.post) request.body ?: JSONObject() else null)
 
     private suspend fun protectedRequest(sessionId: String, path: String, payload: JSONObject? = null): JSONObject {
         val (epoch, paired, bearer) = mutex.withLock {

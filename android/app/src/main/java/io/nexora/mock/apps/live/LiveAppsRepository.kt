@@ -10,10 +10,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 
 /** Only fixed routes and validated IDs are sent through the verified paired transport. */
-internal class PodmanRequest private constructor(val path: String, val post: Boolean = false) {
+internal class PodmanRequest private constructor(
+    val path: String,
+    val post: Boolean = false,
+    val body: JSONObject? = if (post) JSONObject() else null,
+) {
     companion object {
         fun status() = PodmanRequest("podman/status")
         fun inventory(context: String, kind: PodmanKind) = scoped(context, kind.path)
@@ -24,8 +30,13 @@ internal class PodmanRequest private constructor(val path: String, val post: Boo
             return scoped(context, "${resource(kind, id)}/logs")
         }
         fun action(context: String, kind: PodmanKind, id: String, action: PodmanAction): PodmanRequest {
-            require(kind in setOf(PodmanKind.Containers, PodmanKind.Services, PodmanKind.Pods))
+            require(action.supports(kind))
             return scoped(context, "${resource(kind, id)}/${action.verb}", post = true)
+        }
+        fun resourceInput(context: String, operation: PodmanResourceInput, value: String): PodmanRequest {
+            require(operation.validValue(value))
+            val route = scoped(context, operation.path, post = true)
+            return PodmanRequest(route.path, post = true, body = JSONObject().put("value", value))
         }
         fun updates(context: String) = scoped(context, "updates")
         fun check(context: String, id: String? = null): PodmanRequest {
@@ -69,6 +80,9 @@ internal class LiveAppsRepository(
     private var activeSession: String? = null
     private val cache = LinkedHashMap<Key, CachedPodmanResponse>()
     private val inFlight = mutableMapOf<Key, Deferred<JSONObject>>()
+    private val updateResults = linkedSetOf<String>()
+    private val mutableInventoryRevision = MutableStateFlow(0)
+    val inventoryRevision = mutableInventoryRevision.asStateFlow()
 
     fun retainOnly(sessionId: String?) = synchronized(lock) {
         if (activeSession != sessionId) {
@@ -76,6 +90,7 @@ internal class LiveAppsRepository(
             inFlight.values.toList().forEach { it.cancel() }
             inFlight.clear()
             cache.clear()
+            updateResults.clear()
         }
     }
 
@@ -99,6 +114,16 @@ internal class LiveAppsRepository(
                 val result = transport(sessionId, request)
                 synchronized(lock) {
                     if (activeSession == sessionId && result.toString().length <= 512 * 1024) {
+                        if (request.path.startsWith("podman/updates?context=")) {
+                            val context = request.path.substringAfter("?context=")
+                            val finished = result.optJSONArray("jobs").objects().filter {
+                                it.string("context") == context && it.string("state") in setOf("completed", "failed")
+                            }.mapNotNull { it.string("id") }.map { "$context:$it" }
+                            if (updateResults.addAll(finished)) {
+                                invalidateInventory(sessionId, context)
+                                while (updateResults.size > 512) updateResults.remove(updateResults.first())
+                            }
+                        }
                         cache.remove(key)
                         cache[key] = CachedPodmanResponse(result, System.nanoTime())
                         if (cache.size > 24) cache.remove(cache.keys.first())
@@ -115,18 +140,35 @@ internal class LiveAppsRepository(
         return pending.await()
     }
 
+    private fun invalidateInventory(sessionId: String, context: String) {
+        val paths = PodmanKind.entries.map { "podman/${it.path}" }
+        cache.keys.removeAll { key ->
+            key.session == sessionId && key.path.endsWith("?context=$context") &&
+                paths.any { key.path.startsWith("$it?") || key.path.startsWith("$it/") }
+        }
+        mutableInventoryRevision.value++
+    }
+
     /** Stats and logs are screen-scoped and never retained as cached content. */
     suspend fun transient(sessionId: String, request: PodmanRequest): JSONObject = transport(sessionId, request)
 }
 
 internal fun podmanError(failure: Exception): String {
     if (failure is CancellationException) throw failure
-    return when ((failure as? ApiFailure)?.status) {
+    val api = failure as? ApiFailure
+    return when (api?.status) {
         0, 401 -> "Connection lost. Verify your Nexora session and try again."
         403 -> "The server has not authorized this operation."
-        404 -> "The server does not provide this Podman resource."
+        404 -> "The resource is missing or the server needs the current Podman integration."
         409 -> "The resource changed or another operation is active. Refresh and try again."
         429 -> "The server is busy. Try again in a moment."
+        503 -> when (api.code) {
+            "podman_not_installed" -> "Podman is not installed on the server."
+            "context_unavailable" -> "The configured Podman account is unavailable."
+            "podman_broker_unavailable" -> "The Podman broker is unavailable. Check nexora-podman.socket on the server."
+            "podman_policy_unavailable" -> "The Podman owner policy could not be loaded. Check the authorized rootless account on the server."
+            else -> "The Podman integration is unavailable. Verify the server broker and the authorized rootless account."
+        }
         else -> "Could not complete this Podman request."
     }
 }

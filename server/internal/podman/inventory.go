@@ -26,6 +26,7 @@ type Resource struct {
 	CreatedAt        string   `json:"created_at,omitempty"`
 	StartedAt        string   `json:"started_at,omitempty"`
 	RestartCount     *uint64  `json:"restart_count,omitempty"`
+	RestartPolicy    string   `json:"restart_policy,omitempty"`
 	ExitCode         *int32   `json:"exit_code,omitempty"`
 	StoppedByUser    *bool    `json:"stopped_by_user,omitempty"`
 	UptimeSeconds    *uint64  `json:"uptime_seconds,omitempty"`
@@ -43,6 +44,7 @@ type Resource struct {
 	Tag          string      `json:"tag,omitempty"`
 	Tags         []string    `json:"tags,omitempty"`
 	SizeBytes    *uint64     `json:"size_bytes,omitempty"`
+	InUse        *bool       `json:"in_use,omitempty"`
 	Driver       string      `json:"driver,omitempty"`
 	Mountpoint   string      `json:"mountpoint,omitempty"`
 	Mounts       []Mount     `json:"mounts,omitempty"`
@@ -165,14 +167,28 @@ func containerResource(owner Context, row containerRow, units []serviceUnit, uni
 		}
 		return item
 	}
+	if composeManaged(row.Labels) {
+		return item
+	}
 	unit, suspect := associatedUnit(units, "containers", row.ID, row.name(), row.Labels[systemdLabel])
 	if unit != nil && unitMatchesContext(owner, *unit) {
 		item.Service = unit.ID
 		if serviceAllowed(owner, *unit, false) && !protectedWorkload(item.Name, item.Image) {
 			item.Actions = serviceActions(*unit)
 		}
-	} else if unit == nil && unitsVerified && !suspect && item.PodID == "" && !row.IsInfra && !protectedWorkload(item.Name, item.Image) && slices.Contains(owner.ContainerActions, row.ID) {
+	} else if unit == nil && unitsVerified && !suspect && item.PodID == "" && !row.IsInfra &&
+		!protectedWorkload(item.Name, item.Image) && (slices.Contains(owner.ContainerActions, row.ID) || resourceManagement(owner)) {
 		item.Actions = lifecycleActions(item.State)
+		if resourceManagement(owner) {
+			switch item.State {
+			case "running":
+				item.Actions = append(item.Actions, "pause")
+			case "paused":
+				item.Actions = append(item.Actions, "resume")
+			case "created", "configured", "initialized", "exited", "stopped":
+				item.Actions = append(item.Actions, "remove")
+			}
+		}
 	}
 	return item
 }
@@ -204,8 +220,9 @@ type inspectContainer struct {
 		}
 	}
 	HostConfig struct {
-		Memory     int64
-		AutoRemove bool
+		Memory        int64
+		AutoRemove    bool
+		RestartPolicy struct{ Name string }
 	}
 	NetworkSettings struct {
 		Ports map[string][]struct {
@@ -248,6 +265,10 @@ func (r *Runtime) containerDetail(ctx context.Context, owner Context, id string)
 	item.Digest = imageIdentifier(row.ImageDigest)
 	item.StartedAt = firstTimestamp(row.State.StartedAt)
 	item.RestartCount = row.RestartCount
+	switch row.HostConfig.RestartPolicy.Name {
+	case "no", "on-failure", "always", "unless-stopped", "none":
+		item.RestartPolicy = row.HostConfig.RestartPolicy.Name
+	}
 	item.StoppedByUser = row.State.StoppedByUser
 	if item.State == "exited" || item.State == "stopped" {
 		item.ExitCode = row.State.ExitCode
@@ -423,8 +444,22 @@ func (r *Runtime) containerAction(ctx context.Context, owner Context, req Reques
 	if current.HostConfig.AutoRemove || len(current.Dependencies) != 0 {
 		return Resource{}, denied()
 	}
-	if _, err := r.command(ctx, owner, "podman", "container", req.Action, "--", item.ID); err != nil {
+	verb := req.Action
+	if req.Action == "remove" {
+		verb = "rm"
+	} else if req.Action == "resume" {
+		verb = "unpause"
+	}
+	if _, err := r.command(ctx, owner, "podman", "container", verb, "--", item.ID); err != nil {
 		return Resource{}, conflict()
+	}
+	if req.Action == "remove" {
+		rows, err := r.ps(ctx, owner)
+		if err != nil || slices.ContainsFunc(rows, func(row containerRow) bool { return row.ID == item.ID }) {
+			return Resource{}, conflict()
+		}
+		item.State, item.Actions = "removed", []string{}
+		return item, nil
 	}
 	after, err := r.containerDetail(ctx, owner, item.ID)
 	if err != nil || !verifiesAction(req.Action, after.State) || req.Action == "restart" && after.StartedAt == firstTimestamp(current.State.StartedAt) {
@@ -434,6 +469,9 @@ func (r *Runtime) containerAction(ctx context.Context, owner Context, req Reques
 }
 
 func verifiesAction(action, state string) bool {
+	if action == "pause" {
+		return state == "paused"
+	}
 	if action == "stop" {
 		return state == "stopped" || state == "exited" || state == "inactive"
 	}

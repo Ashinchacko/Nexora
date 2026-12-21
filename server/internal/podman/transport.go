@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -49,10 +50,17 @@ func ValidContextID(id string) bool {
 }
 
 func ValidResourceID(kind, id string) bool {
-	if kind == "services" {
-		return servicePattern.MatchString(id)
+	switch kind {
+	case "services":
+		return servicePattern.MatchString(id) && isConcreteService(id)
+	case "containers", "pods", "networks":
+		return fullIDPattern.MatchString(id)
+	case "images":
+		return imageIdentifier(id) == id && id != ""
+	case "volumes":
+		return resourceName.MatchString(id)
 	}
-	return (kind == "containers" || kind == "pods") && fullIDPattern.MatchString(id)
+	return false
 }
 
 func ReadPolicy(reader io.Reader) (Policy, error) {
@@ -68,6 +76,9 @@ func ReadPolicy(reader io.Reader) (Policy, error) {
 			config.UID < 0 || uint64(config.UID) >= 1<<32-1 || config.UID == 65534 || (config.UID == 0) != (config.Owner == "root") ||
 			config.Owner == "nexora" || contexts[config.ID] || owners[config.UID] {
 			return Policy{}, errors.New("invalid or duplicate Podman owner context")
+		}
+		if config.ManageResources && config.UID == 0 {
+			return Policy{}, errors.New("resource management requires a rootless owner")
 		}
 		for _, ids := range [][]string{config.ContainerActions, config.PodActions} {
 			if !validList(ids, fullIDPattern) {
@@ -132,9 +143,12 @@ func Installed() bool {
 }
 
 func RunCommand(ctx context.Context, owner Context, program string, args ...string) ([]byte, error) {
-	paths := map[string]string{"podman": podmanPath, "systemctl": "/usr/bin/systemctl", "journalctl": "/usr/bin/journalctl"}
+	paths := map[string]string{
+		"podman": podmanPath, "systemctl": "/usr/bin/systemctl", "journalctl": "/usr/bin/journalctl",
+		"skopeo": "/usr/bin/skopeo", "curl": "/usr/bin/curl", "du": "/usr/bin/du", "df": "/usr/bin/df",
+	}
 	path, ok := paths[program]
-	if !ok {
+	if !ok || owner.UID == 0 && (program == "skopeo" || program == "curl" || program == "du" || program == "df") {
 		return nil, errors.New("unknown Podman helper program")
 	}
 	account, err := user.LookupId(strconv.Itoa(owner.UID))
@@ -182,11 +196,26 @@ func RunCommand(ctx context.Context, owner Context, program string, args ...stri
 	}
 	cmd.WaitDelay = 2 * time.Second
 	var output bytes.Buffer
+	var diagnostic bytes.Buffer
 	cmd.Stdout = &limitedOutput{buffer: &output, remaining: maxCLIOutput}
 	if program == "podman" && len(args) >= 2 && args[0] == "container" && args[1] == "logs" {
 		cmd.Stderr = cmd.Stdout
 	}
+	if program == "skopeo" {
+		cmd.Stderr = &limitedOutput{buffer: &diagnostic, remaining: 4096}
+	}
 	if err := cmd.Run(); err != nil {
+		if program == "skopeo" {
+			detail := strings.ToLower(diagnostic.String())
+			switch {
+			case strings.Contains(detail, "unauthorized"), strings.Contains(detail, "authentication required"),
+				strings.Contains(detail, "invalid username/password"), strings.Contains(detail, " 401 "):
+				return nil, &Error{Code: "registry_authentication", Message: "The registry denied authentication."}
+			case strings.Contains(detail, "too many requests"), strings.Contains(detail, " 429 "):
+				return nil, &Error{Code: "registry_rate_limit", Message: "The registry rate limit was reached."}
+			}
+			return nil, &Error{Code: "registry_unavailable", Message: "The registry manifest could not be read."}
+		}
 		return nil, err
 	}
 	return output.Bytes(), nil
@@ -297,7 +326,16 @@ func requestTimeout(request Request) time.Duration {
 	switch request.Operation {
 	case "update_apply":
 		return 5 * time.Minute
-	case "update_check", "action":
+	case "registry_scan":
+		return 3 * time.Minute
+	case "update_submit", "update_status":
+		return 20 * time.Second
+	case "action":
+		if request.Kind == "images" && request.Action == "pull" {
+			return 4*time.Minute + 10*time.Second
+		}
+		return 60 * time.Second
+	case "update_check":
 		return 30 * time.Second
 	default:
 		return 10 * time.Second
@@ -316,13 +354,10 @@ func (client SocketClient) Call(ctx context.Context, request Request, progress f
 	dialer := net.Dialer{Timeout: 2 * time.Second}
 	connection, err := dialer.DialContext(ctx, "unix", path)
 	if err != nil {
-		if request.Operation == "status" && errors.Is(err, os.ErrNotExist) {
-			return json.Marshal(struct {
-				Installed bool     `json:"installed"`
-				Contexts  []string `json:"contexts"`
-			}{Installed(), []string{}})
+		if request.Operation == "status" && errors.Is(err, os.ErrNotExist) && !Installed() {
+			return json.Marshal(Status{Contexts: []RuntimeContext{}})
 		}
-		return nil, &Error{Code: "context_unavailable"}
+		return nil, &Error{Code: "podman_broker_unavailable"}
 	}
 	defer connection.Close()
 	stop := context.AfterFunc(ctx, func() { connection.Close() })
