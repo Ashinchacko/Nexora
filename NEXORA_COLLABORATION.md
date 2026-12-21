@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/ship-ashin-storage | Physical cards, Disk I/O and RAID name reuse (2026-12-21 17:55 UTC) | NEXORA_CONTEXT.md storage sections, docs/storage-provisioning.md, deploy/storage-provision/{engine,mounting}.py, tests/storage-provision/{engine,mounting,decommission-images}-test.py, Android NexoraApp.kt, raid/ui/{StorageCardPresentation,StorageViews,StorageMetrics,LiveStorageProvision}.kt, raid/provision/StorageProvisioning.kt, and corresponding StorageCardPresentationTest.kt and StorageProvisioningTest.kt | ashin | In progress | 2026-12-21 17:55 UTC |
 | Codex/pcheck | Podman Updates and Immich | server/internal/podman and nexora/podman*, Android Apps Updates and live models/tests, deploy/podman and tests/podman, docs/podman.md, deploy/apps Immich update helper and worker.py, tests/apps/test_immich_update.py, server/cmd/nexora/main.go Podman checker only; install.sh, NEXORA_CONTEXT.md and NEXORA_COLLABORATION.md Updates only cleared by owner | codex/podman-check-repair | Active. Supplemental work on codex/podman-digest-recovery covers deploy/podman/install.sh, registry_release.go, registry_test.go and NEXORA_CONTEXT.md while the unpublished worktree is recovered. | 2026-12-21 08:34 UTC |
 
 ## Handle conflicts
