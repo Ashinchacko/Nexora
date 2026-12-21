@@ -60,7 +60,7 @@ if [[ -n $owner ]] && confirm "Enroll $owner for rootless Podman inventory and r
     fi
     systemctl start "user@$uid.service"
     run_owner() {
-        runuser -u "$owner" -- env -i PATH=/usr/bin HOME="$user_home" USER="$owner" LOGNAME="$owner" \
+        runuser -u "$owner" -- env -i -C "$user_home" PATH=/usr/bin HOME="$user_home" USER="$owner" LOGNAME="$owner" \
             XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"
     }
     run_owner /usr/bin/systemctl --user show-environment >/dev/null ||

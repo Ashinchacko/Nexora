@@ -64,6 +64,56 @@ func TestRegistryRejectsSingleManifestForDifferentPlatform(t *testing.T) {
 	}
 }
 
+func TestDigestOnlyImmichUsesVerifiedOCIReleaseMetadata(t *testing.T) {
+	metadata := []byte(`{"os":"linux","architecture":"amd64"}`)
+	config := fmt.Sprintf("sha256:%x", sha256.Sum256(metadata))
+	manifest := fmt.Appendf(nil, `{"schemaVersion":2,"config":{"digest":%q}}`, config)
+	pin := fmt.Sprintf("sha256:%x", sha256.Sum256(manifest))
+	for _, scenario := range []struct {
+		name, remote, state string
+		mismatch            bool
+	}{
+		{name: "current", remote: "v4.0.0", state: "up_to_date"},
+		{name: "candidate", remote: "v4.1.0", state: "available"},
+		{name: "digest mismatch", remote: "v4.0.0", state: "unknown", mismatch: true},
+		{name: "release unavailable", state: "registry_unavailable"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			item := Update{State: "manual_required", Images: []RegistryImage{
+				{Image: immichServerRepo + "@" + pin, CurrentDigest: config},
+			}}
+			r := Runtime{Run: func(_ context.Context, _ Context, program string, args ...string) ([]byte, error) {
+				switch program {
+				case "podman":
+					return fmt.Appendf(nil, `[{"Id":%q,"Os":"linux","Architecture":"amd64","Labels":{"org.opencontainers.image.version":"v4.0.0"}}]`,
+						strings.TrimPrefix(config, "sha256:")), nil
+				case "skopeo":
+					if slices.Contains(args, "--config") {
+						return metadata, nil
+					}
+					if scenario.mismatch {
+						return []byte(`{}`), nil
+					}
+					return manifest, nil
+				case "curl":
+					if scenario.remote == "" {
+						return nil, unavailable()
+					}
+					return fmt.Appendf(nil, `{"tag_name":%q}`, scenario.remote), nil
+				default:
+					t.Fatalf("unexpected command %s %v", program, args)
+					return nil, invalid()
+				}
+			}}
+			ok := r.immichRelease(t.Context(), Context{UID: 1000}, &item)
+			if item.State != scenario.state || ok != (scenario.state == "up_to_date" || scenario.state == "available") ||
+				item.CanApply {
+				t.Fatalf("invalid Immich check: %+v, success %t", item, ok)
+			}
+		})
+	}
+}
+
 func TestRegistryScanGroupsPinnedImmichReleaseAndSurfacesFailedRegistry(t *testing.T) {
 	owner := Context{ID: "media", Owner: "alice", UID: 1000}
 	id := func(char string) string { return strings.Repeat(char, 64) }

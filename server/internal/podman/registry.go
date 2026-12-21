@@ -181,6 +181,10 @@ func (r *Runtime) registryDigest(ctx context.Context, owner Context, reference, 
 func (r *Runtime) registryImage(ctx context.Context, owner Context, row containerRow) RegistryImage {
 	item := RegistryImage{Name: textField(row.name(), 255), Image: safeImage(row.Image),
 		CurrentDigest: configDigest(row.ImageID), State: "manual_required"}
+	if isImmichComposeContainer(row) {
+		item.Reason = "This component follows the official Immich application release."
+		return item
+	}
 	if strings.Contains(item.Image, "@") {
 		item.Reason = "This deployment pins an immutable image digest."
 		return item
@@ -253,6 +257,9 @@ func (r *Runtime) registryScan(ctx context.Context, owner Context) (RegistryScan
 	targets := make([]*sharedImage, len(rows))
 	for index, row := range rows {
 		key := [2]string{row.Image, row.ImageID}
+		if isImmichComposeContainer(row) {
+			key[0] = "nexora:immich:" + row.Image
+		}
 		if checks[key] == nil {
 			checks[key] = &sharedImage{}
 		}
