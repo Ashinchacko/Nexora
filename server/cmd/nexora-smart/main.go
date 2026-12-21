@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -140,9 +139,12 @@ func collect(name string, gid int) error {
 	}
 	path := outputDir + "/" + seq + ".json"
 	if st, err := os.Stat(path); err == nil && time.Since(st.ModTime()) < collectionInterval {
-		return nil
+		if p, err := os.Stat(evidenceDir + "/" + seq + ".json"); err == nil && time.Since(p.ModTime()) < collectionInterval {
+			return nil
+		}
 	}
-	args := []string{"-j", "-H", "-A"}
+	args := []string{"-j", "-H", "-A", "-l", "selftest"}
+	var evidenceData []byte
 	var h *cpu.StorageHealth
 	if strings.HasPrefix(name, "nvme") {
 		controller, _, _ := strings.Cut(strings.TrimPrefix(name, "nvme"), "n")
@@ -169,26 +171,22 @@ func collect(name string, gid int) error {
 			exitCode = cmd.ProcessState.ExitCode()
 		}
 		h = classifyHealth(data, exitCode, err)
+		// Failed commands and unavailable reads are not authoritative for risk.
+		if err == nil || (exitCode >= 0 && exitCode&3 == 0 && exitCode != unsupportedPowerCheckExitCode) {
+			evidenceData = data
+		}
 	}
 	if seq != sequence(name) {
 		return nil
 	}
-	f, err := os.CreateTemp(outputDir, ".health-*")
-	if err != nil {
+	evidence := makeEvidence(name, seq, h, evidenceData, udevProperties(name), time.Now())
+	if seq != sequence(name) {
+		return nil
+	}
+	if err := writeReport(outputDir, seq, h, gid, 0640); err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	if err = json.NewEncoder(f).Encode(h); err != nil {
-		return err
-	}
-	if err = f.Chown(0, gid); err != nil {
-		return err
-	}
-	if err = f.Chmod(0640); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
+	return writeReport(evidenceDir, seq, evidence, 0, 0600)
 }
 
 func run() error {
@@ -219,6 +217,9 @@ func run() error {
 	if err = os.Chmod(outputDir, 0750); err != nil {
 		return err
 	}
+	if err := verifyEvidenceDirectory(); err != nil {
+		return err
+	}
 	entries, err := os.ReadDir("/sys/class/block")
 	if err != nil {
 		return err
@@ -230,10 +231,15 @@ func run() error {
 			}
 		}
 	}
-	files, _ := filepath.Glob(outputDir + "/*.json")
-	for _, path := range files {
-		if st, err := os.Lstat(path); err == nil && time.Since(st.ModTime()) > 15*time.Minute {
-			os.Remove(path)
+	for _, dir := range []string{outputDir, evidenceDir} {
+		files, _ := os.ReadDir(dir)
+		for _, entry := range files {
+			if !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > 15*time.Minute {
+				os.Remove(dir + "/" + entry.Name())
+			}
 		}
 	}
 	return nil

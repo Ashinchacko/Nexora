@@ -1,0 +1,10 @@
+[Unit]
+Description=Dispatch an eligible Drive Protection shutdown on schedule
+
+[Timer]
+OnBootSec=125s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

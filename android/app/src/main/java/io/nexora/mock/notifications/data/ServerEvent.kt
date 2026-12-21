@@ -19,7 +19,7 @@ enum class NotificationDestination(val actionLabel: String) {
     HOME("View server"), STORAGE("View storage"), RAID("View RAID"), SERVICES("View services"),
     SERVICE("View service"), PODMAN("View containers"), APPS("View apps"), DEVICES("View devices"),
     UPDATES("View updates"), APP_UPDATES("View updates"), BACKUP("View backups"), CERTIFICATES("View certificates"),
-    NOTIFICATION_HISTORY("View history"), SYSTEM_LOGS("View logs"),
+    NOTIFICATION_HISTORY("View history"), SYSTEM_LOGS("View logs"), DRIVE_PROTECTION("View drive"),
 }
 
 enum class ServerEventSource { DEMO, ARCH_AGENT, INDEPENDENT_MONITOR }
@@ -59,6 +59,9 @@ enum class ServerEventType(
     RAID_REBUILD_STARTED(NotificationCategory.STORAGE, NotificationSeverity.INFO, NotificationDestination.RAID, "RAID rebuild started"),
     RAID_REBUILD_COMPLETED(NotificationCategory.STORAGE, NotificationSeverity.INFO, NotificationDestination.RAID, "RAID rebuild completed"),
     STORAGE_USAGE_CRITICAL(NotificationCategory.STORAGE, NotificationSeverity.HIGH, NotificationDestination.STORAGE, "Critical storage usage"),
+    DRIVE_PROTECTION_CRITICAL(NotificationCategory.STORAGE, NotificationSeverity.CRITICAL, NotificationDestination.DRIVE_PROTECTION, "Critical drive failure"),
+    DRIVE_PROTECTION_MEDIUM(NotificationCategory.STORAGE, NotificationSeverity.HIGH, NotificationDestination.DRIVE_PROTECTION, "Drive needs attention"),
+    DRIVE_PROTECTION_LOW(NotificationCategory.STORAGE, NotificationSeverity.WARNING, NotificationDestination.DRIVE_PROTECTION, "Drive health warning"),
     STORAGE_DISCONNECTED(NotificationCategory.STORAGE, NotificationSeverity.HIGH, NotificationDestination.STORAGE, "Unexpected storage disconnect"),
     STORAGE_DRIVE_DETECTED(NotificationCategory.STORAGE, NotificationSeverity.INFO, NotificationDestination.STORAGE, "New physical drive detected"),
     STORAGE_PROVISIONED(NotificationCategory.STORAGE, NotificationSeverity.INFO, NotificationDestination.STORAGE, "Storage initialization completed"),

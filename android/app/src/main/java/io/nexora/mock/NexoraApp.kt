@@ -92,6 +92,12 @@ import io.nexora.mock.updates.SystemUpdatesScreen
 import io.nexora.mock.updates.SystemUpdatesState
 import io.nexora.mock.updates.UpdateJobStatus
 import io.nexora.mock.raid.ui.RaidStorageScreen
+import io.nexora.mock.driveprotection.DRIVE_PROTECTION
+import io.nexora.mock.driveprotection.DRIVE_PROTECTION_DEMO
+import io.nexora.mock.driveprotection.DriveProtectionConnection
+import io.nexora.mock.driveprotection.ProtectionDemoScreen
+import io.nexora.mock.driveprotection.ProtectionScreen
+import io.nexora.mock.driveprotection.protectionId
 import io.nexora.mock.raid.provision.StorageProvisioning
 import io.nexora.mock.widgets.WidgetRefresh
 import kotlinx.coroutines.Dispatchers
@@ -176,7 +182,8 @@ private suspend fun readAppUpdatesSummary(repository: LiveAppsRepository, sessio
 
 private fun rootFor(route: String) = when {
     route in sections || route == "Logs" || route == FAILED || route.startsWith("unit:") ||
-        route.startsWith("drive:") || route.startsWith("array:") -> Destination.System
+        route.startsWith("drive:") || route.startsWith("array:") ||
+        route == DRIVE_PROTECTION || route.startsWith("$DRIVE_PROTECTION:") -> Destination.System
     route == "Apps" -> Destination.Apps
     route == "Terminal" -> Destination.Terminal
     route == "Files" -> Destination.Files
@@ -276,6 +283,9 @@ internal fun NexoraApp(
     }
     LaunchedEffect(restored) { if (stack != restored) stack = restored }
     val route = restored.last()
+    val protectionVisible = route == DRIVE_PROTECTION || route.startsWith("$DRIVE_PROTECTION:")
+    val protection = DriveProtectionConnection(connection.pairing, auth.session.id, profile?.id,
+        profile?.name ?: "Nexora server", notifications, allowTerminal, protectionVisible)
     val cpuDetail = route == "metric:Cpu" || route == "metric:Temperature"
     var thermalRefresh by remember { mutableIntStateOf(0) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -540,6 +550,9 @@ internal fun NexoraApp(
             "ram" -> listOf("metric:Ram")
             "network" -> listOf("Network")
             "storage" -> listOf("Storage")
+            "drive-protection" -> listOf("Storage", link.resourceId?.takeIf(protectionId::matches)?.let {
+                "$DRIVE_PROTECTION:$it"
+            } ?: DRIVE_PROTECTION)
             "raid" -> listOfNotNull("Storage", link.resourceId?.let { "array:$it" })
             "services" -> listOf("Services")
             "service" -> listOfNotNull("Services", link.resourceId?.let { "unit:$it" })
@@ -629,6 +642,7 @@ internal fun NexoraApp(
     val isRoot = route in listOf("Home", "Apps", "Files", "Terminal") || isSection
     val inspected = route.substringAfter(':')
     val title = when {
+        protectionVisible -> DRIVE_PROTECTION
         route.startsWith("drive:") -> raid.devices.find { it.id == inspected }?.let { it.model.ifBlank { it.name } } ?: "Drive"
         route.startsWith("array:") -> raid.devices.find { it.id == inspected }?.name ?: "RAID array"
         route.startsWith("unit:") -> inspected
@@ -690,7 +704,8 @@ internal fun NexoraApp(
                         DropdownMenu(expanded = toolsMenu, onDismissRequest = { toolsMenu = false }) {
                             val tools = listOf("Settings" to "Appearance & settings", "Account" to "Server connection",
                                 "Backup" to "Backup", "Updates" to "Updates", "Reference snapshot" to "Bundled snapshot") +
-                                if (development) listOf("Certificates demo" to "Certificates demo") else emptyList()
+                                if (development) listOf("Certificates demo" to "Certificates demo",
+                                    DRIVE_PROTECTION_DEMO to DRIVE_PROTECTION_DEMO) else emptyList()
                             tools.forEach { (next, label) ->
                                 DropdownMenuItem(text = { Text(label) }, onClick = { toolsMenu = false; open(next) })
                             }
@@ -709,7 +724,7 @@ internal fun NexoraApp(
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
             if (route != "Home" && route != "Hardware" && route != "Apps" && !terminalInsetsRoute && route != "Updates" && route != "Backup" && route != "Files" && !cpuDetail && !memoryDetail && !networkDetail &&
-                !storageRoute && !servicesRoute && !certificatesRoute) Text(
+                !storageRoute && !servicesRoute && !certificatesRoute && !protectionVisible && route != DRIVE_PROTECTION_DEMO) Text(
                 "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
@@ -832,24 +847,34 @@ internal fun NexoraApp(
                     servicesRoute -> LiveServicesScreen(services, content,
                         selected = inspected.takeIf { route.startsWith("unit:") }, failedOnly = route == FAILED,
                         onInspect = { open("unit:$it") }, onAction = metrics::serviceAction, onLoadLogs = metrics::serviceLogs)
-                    route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> RaidStorageScreen(
-                        raid, content, inspected.takeIf { route != "Storage" }, ::inspectStorage,
-                        onPerformance = { performance.value = it },
-                        provision = provisionState, provisionAccount = provisionState.account,
-                        refreshProvision = provisioning::refresh,
-                        submitProvision = { plan ->
-                            provisioning.submit(plan).also { if (!it) provisioning.refresh() }
-                        },
-                        requestScrub = { array, cancel ->
-                            if (!provisioning.submitScrub(array, cancel)) provisioning.refresh()
-                        },
-                        onInspectDeletion = provisioning::inspectDeletion,
-                        onDeleteVerified = provisioning::submitVerifiedDeletion,
-                        onClearDeletionInspection = provisioning::clearDeletionInspection,
-                        openInFiles = { path -> filesEntry = path; switchRoot(Destination.Files) },
-                        requestWipe = { drive, confirmation ->
-                            provisioning.submitWipe(drive, confirmation).also { if (!it) provisioning.refresh() }
-                        })
+                    protectionVisible -> ProtectionScreen(protection.report, protection.issue, protection.busy,
+                        protection.canAuthorize, route.substringAfter(':', "").takeIf(protectionId::matches),
+                        protection.refresh, protection.control, content)
+                    route == DRIVE_PROTECTION_DEMO && development -> ProtectionDemoScreen(content)
+                    route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> Column(content) {
+                        if (route == "Storage") Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.End) {
+                            MotionTextButton(onClick = { open(DRIVE_PROTECTION) }) { Text(DRIVE_PROTECTION) }
+                        }
+                        RaidStorageScreen(
+                            raid, Modifier.weight(1f), inspected.takeIf { route != "Storage" }, ::inspectStorage,
+                            onPerformance = { performance.value = it },
+                            provision = provisionState, provisionAccount = provisionState.account,
+                            refreshProvision = provisioning::refresh,
+                            submitProvision = { plan ->
+                                provisioning.submit(plan).also { if (!it) provisioning.refresh() }
+                            },
+                            requestScrub = { array, cancel ->
+                                if (!provisioning.submitScrub(array, cancel)) provisioning.refresh()
+                            },
+                            onInspectDeletion = provisioning::inspectDeletion,
+                            onDeleteVerified = provisioning::submitVerifiedDeletion,
+                            onClearDeletionInspection = provisioning::clearDeletionInspection,
+                            openInFiles = { path -> filesEntry = path; switchRoot(Destination.Files) },
+                            requestWipe = { drive, confirmation ->
+                                provisioning.submitWipe(drive, confirmation).also { if (!it) provisioning.refresh() }
+                            })
+                    }
                     route == "Network" || route.startsWith("metric:") -> ResourceScreen(raid, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
                         prefs.range, network, { range -> model.display { it.copy(range = range) } },
                         { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory,

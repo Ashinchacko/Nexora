@@ -1,0 +1,10 @@
+[Unit]
+Description=Collect and record drive health incidents on schedule
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=20s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

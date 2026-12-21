@@ -1,0 +1,25 @@
+[Unit]
+Description=Collect and record drive health incidents
+After=local-fs.target systemd-logind.service
+
+[Service]
+Type=oneshot
+Group=nexora
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/nexora-drive-protection/drive-protection.py monitor
+TimeoutStartSec=100s
+UMask=0077
+StateDirectory=nexora-drive-protection
+StateDirectoryMode=0700
+RuntimeDirectory=nexora-drive-protection
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_CHOWN
