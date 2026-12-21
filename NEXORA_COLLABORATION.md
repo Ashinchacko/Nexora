@@ -53,6 +53,8 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 
 ## Work log
 
+- 2026-12-21: Codex/ship fast-forwarded GitHub master from 9bdf2a0 to 6b3529c for the local Certificate Manager and strict TLS issuance fix. Verified the remote head and installer syntax. The staged Home-server worker still requires interactive installation and a live route check.
+
 - 2026-12-21: Codex/ship-cert-aki published strict TLS certificate issuance fix 6b3529c to codex/local-certificate-manager. All ten disposable Home-server certificate tests passed with Caddy. Staged the replacement for interactive sudo installation. Live Android route verification pending.
 - 2026-12-21 Codex/rinto published supplemental digest verification and the installer working-directory fix at 6182d95d8317264ecc92466da4ad67120e0dee50 on codex/podman-digest-recovery. Go tests, vet, Bash syntax and the installer fixture passed. The original Podman repair worktree is still unavailable. The original reservation remains active.
 - 2026-12-21 Codex/rinto published the Certificate Manager and Processes removal on codex/local-certificate-manager at eb570078f80d5d06eb9ec950085a8b09f9e8ab86. Android debug build and 236 JVM tests, Go tests and vet, static build, Bash syntax and ten certificate fixtures passed, including disposable Caddy traffic, renewal and scoped removal. Arch rejected the workstation public key, so deployment and live verification are pending. Implementation reservation released.
