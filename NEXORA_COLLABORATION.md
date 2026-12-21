@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto | System Updates repair and source verification (2026-12-21 07:28:39 UTC) | deploy/updates/ and tests/updates/ descendants, install.sh (Updates only), server/internal/nexora/updates*.go and related Go checker wiring, Android updates/ and corresponding tests, NexoraApp.kt and ssh/SshTransport.kt (Updates only), docs/system-updates.md, NEXORA_CONTEXT.md (Updates), NEXORA_COLLABORATION.md | codex/system-updates-repair | In progress | 2026-12-21 07:28:39 UTC |
 
 ## Handle conflicts
 
