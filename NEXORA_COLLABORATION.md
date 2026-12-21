@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto | System Updates repair and source verification (2026-12-21 07:28:39 UTC) | deploy/updates/ and tests/updates/ descendants, deploy/backup/nexora-system-backup (upgrade-only), tests/backup/operations-test.py (upgrade-only), install.sh (Updates only), server/internal/nexora/updates*.go and related checker wiring including server/cmd/nexora/main.go, Android updates/ and corresponding tests, NexoraApp.kt and ssh/SshTransport.kt (Updates only), docs/system-updates.md, NEXORA_CONTEXT.md (Updates), NEXORA_COLLABORATION.md | codex/system-updates-repair | In progress | 2026-12-21 07:28:39 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-21 Codex/rinto published the System Updates repair on codex/system-updates-repair at c6975d8ede3f80e39311afcec12fc0c1ef8b499a. Android build and JVM tests, Go checks, installer fixtures and simulated deployment operations passed. Arch test-server verification remains pending a trusted SSH host key and administrator approval for an actual upgrade. Implementation reservation released.
 - 2026-12-21 Codex/rinto published one-drive Immich installation on codex/immich-install-fix at 158514457d59ecf66f6724943489023d16125411. Android assembly and 197 JVM tests, 46 Linux fixtures and Go checks passed. Automatic approval review blocked live Arch inspection. Actual deployment and private HTTPS, phone and reboot verification are pending. Reservation released.
 - 2026-12-20 20:45 UTC Codex/ship-files-master verified a5c065cbc1c90103d0a2b474d9977d4d2934cea8 on master after c2cfc08. Integrated Files only from f5cabe3 including native browsing, per-operation sudo, persistent jobs, transfers and optional ACL hooks. Preserved RAID 0, wipe and standalone provisioning imports. Debug assembly, 236 JVM tests, 79 Files fixtures, 35 storage tests, 51 provisioning checks and installer fixtures passed. No Go changes, deployment, device tests or live ACL changes. Live sudo and reconnect behavior remain unverified in this integration. Reservation released.
 - 2026-12-20 20:40 UTC Codex/raid-master fast-forwarded master from 386f2cd to c2cfc0869cb55d6d540cc6b2870860a9a46da9b1 at the owner's request. The verified RAID branch includes guarded RAID creation and deletion, standalone removal and wipe, System-only Backup, and its Apps and Discover dependencies. Go tests, vet and build, Android debug assembly and 217 JVM tests, 168 Python tests, installer and TLS fixtures, and disposable storage images passed. Reservation released.
