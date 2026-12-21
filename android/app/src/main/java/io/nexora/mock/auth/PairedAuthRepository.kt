@@ -19,6 +19,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.time.Instant
 import java.io.File
 import java.io.FileNotFoundException
 import java.security.KeyStore
@@ -258,7 +259,12 @@ internal class PairedAuthRepository(
     }
 
     /** Keep the bearer private. The caller can only select a predefined metric. */
-    suspend fun metricRequest(sessionId: String, endpoint: MetricEndpoint, range: MonitorRange? = null, interfaceIndex: Int? = null, deviceId: String? = null): JSONObject {
+    suspend fun metricRequest(
+        sessionId: String, endpoint: MetricEndpoint, range: MonitorRange? = null, interfaceIndex: Int? = null,
+        deviceId: String? = null, end: Instant? = null, since: Instant? = null,
+    ): JSONObject {
+        require(range != null || (end == null && since == null))
+        require(end == null || since == null)
         require((endpoint == MetricEndpoint.Network && range != null) == (interfaceIndex != null))
         require(interfaceIndex == null || interfaceIndex > 0)
         require((endpoint == MetricEndpoint.Storage && range != null) == (deviceId != null))
@@ -267,6 +273,11 @@ internal class PairedAuthRepository(
             append("${endpoint.path}/history?range=${range.label}")
             if (deviceId != null) append("&id=$deviceId")
             if (interfaceIndex != null) append("&interface=$interfaceIndex")
+            if (end != null) {
+                append("&from=${end.minusSeconds(range.seconds).toEpochMilli()}")
+                append("&to=${end.toEpochMilli()}")
+            }
+            if (since != null) append("&since=${since.toEpochMilli()}")
         }
         return protectedRequest(sessionId, path)
     }

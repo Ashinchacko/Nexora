@@ -372,7 +372,7 @@ import io.nexora.mock.R
     val owners = storage.devices.filter { owner ->
         d.id in owner.childIds || owner.raid?.members.orEmpty().any { it.deviceId == d.id }
     }
-    ObservePerformance(d.id.takeUnless { d.isBtrfsPool }, onPerformance)
+    ObservePerformance(d.id, onPerformance)
     LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
         item { DriveCard(d) }
         if (onRemoveStorage != null) item {
@@ -410,7 +410,7 @@ import io.nexora.mock.R
             }
         }
         item { StorageCard { SectionTitle("Capacity"); Capacity(d, true) } }
-        if (!d.isBtrfsPool) item { IoHistory(storage, d) }
+        item { IoHistory(storage, d) }
         item { Logs(storage, d) }
     }
 }

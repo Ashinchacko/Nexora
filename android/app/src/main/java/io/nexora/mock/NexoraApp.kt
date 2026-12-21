@@ -242,6 +242,7 @@ internal fun NexoraApp(
     }
     LaunchedEffect(restored) { if (stack != restored) stack = restored }
     val route = restored.last()
+    val resourcePaging = rememberHistoryPaging(prefs.range, route, linkedNic, prefs.nicId)
     val cpuDetail = route == "metric:Cpu" || route == "metric:Temperature"
     val cpuRange = when {
         cpuDetail -> prefs.range
@@ -402,39 +403,43 @@ internal fun NexoraApp(
     }
     val storageRoute = route == "Storage" || route.startsWith("drive:") || route.startsWith("array:")
     val performance = rememberSaveable(route) { mutableStateOf<String?>(null) }
+    var storageRange by rememberSaveable { mutableStateOf(MonitorRange.FifteenMinutes) }
+    val storagePaging = rememberHistoryPaging(storageRange, route, performance.value)
     if (storageRoute || route == "Home" || route == "Hardware" || route == "metric:Temperature" ||
         route == "Files") {
-        val selection by rememberUpdatedState(performance.value)
+        val selection by rememberUpdatedState(performance.value to storagePaging.request)
         LaunchedEffect(metrics, lifecycle, auth.session.id) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                metrics.observeStorage(snapshotFlow { selection })
+                metrics.observeStorageWindows(snapshotFlow { selection })
             }
         }
     }
     val network by metrics.network.collectAsStateWithLifecycle()
     val networkDetail = route == "Network" || route == "metric:Network"
     if (route == "Home" || networkDetail) {
-        val range = if (networkDetail) prefs.range else MonitorRange.FifteenMinutes
-        val request by rememberUpdatedState(range to (linkedNic ?: prefs.nicId))
+        val window = if (networkDetail) resourcePaging.request else HistoryRequest(MonitorRange.FifteenMinutes)
+        val request by rememberUpdatedState(window to (linkedNic ?: prefs.nicId))
         LaunchedEffect(metrics, lifecycle, auth.session.id) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                metrics.observeNetwork(snapshotFlow { request })
+                metrics.observeNetworkWindow(snapshotFlow { request })
             }
         }
     }
     if (cpuRange != null || route == "Hardware") {
-        val visibleRequest by rememberUpdatedState(cpuRange to if (route == "metric:Temperature") 9_000L else 3_000L)
+        val request = cpuRange?.let { if (cpuDetail) resourcePaging.request else HistoryRequest(it) }
+        val visibleRequest by rememberUpdatedState(request to if (route == "metric:Temperature") 9_000L else 3_000L)
         LaunchedEffect(metrics, lifecycle, auth.session.id) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                metrics.observeCpu(snapshotFlow { visibleRequest })
+                metrics.observeCpuWindow(snapshotFlow { visibleRequest })
             }
         }
     }
     if (memoryRange != null || route == "Hardware") {
-        val visibleRange by rememberUpdatedState(memoryRange)
+        val request = memoryRange?.let { if (memoryDetail) resourcePaging.request else HistoryRequest(it) }
+        val visibleRange by rememberUpdatedState(request)
         LaunchedEffect(metrics, lifecycle, auth.session.id) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                metrics.observeMemory(snapshotFlow { visibleRange })
+                metrics.observeMemoryWindow(snapshotFlow { visibleRange })
             }
         }
     }
@@ -770,26 +775,30 @@ internal fun NexoraApp(
                     servicesRoute -> LiveServicesScreen(services, content,
                         selected = inspected.takeIf { route.startsWith("unit:") }, failedOnly = route == FAILED,
                         onInspect = { open("unit:$it") }, onAction = metrics::serviceAction)
-                    route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> RaidStorageScreen(
-                        raid, content, inspected.takeIf { route != "Storage" }, ::inspectStorage,
-                        onPerformance = { performance.value = it },
-                        provision = provisionState, provisionAccount = provisionState.account,
-                        refreshProvision = provisioning::refresh,
-                        submitProvision = { plan ->
-                            provisioning.submit(plan).also { if (!it) provisioning.refresh() }
-                        },
-                        requestScrub = { array, cancel ->
-                            if (!provisioning.submitScrub(array, cancel)) provisioning.refresh()
-                        },
-                        requestDeletion = { review, name, confirmed ->
-                            provisioning.submitDeletion(review, name, confirmed).also { if (!it) provisioning.refresh() }
-                        },
-                        requestWipe = { drive, confirmation ->
-                            provisioning.submitWipe(drive, confirmation).also { if (!it) provisioning.refresh() }
-                        })
+                    route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> CompositionLocalProvider(
+                        LocalStorageHistoryControls provides StorageHistoryControls(storagePaging) { storageRange = it },
+                    ) {
+                        RaidStorageScreen(
+                            raid, content, inspected.takeIf { route != "Storage" }, ::inspectStorage,
+                            onPerformance = { performance.value = it },
+                            provision = provisionState, provisionAccount = provisionState.account,
+                            refreshProvision = provisioning::refresh,
+                            submitProvision = { plan ->
+                                provisioning.submit(plan).also { if (!it) provisioning.refresh() }
+                            },
+                            requestScrub = { array, cancel ->
+                                if (!provisioning.submitScrub(array, cancel)) provisioning.refresh()
+                            },
+                            requestDeletion = { review, name, confirmed ->
+                                provisioning.submitDeletion(review, name, confirmed).also { if (!it) provisioning.refresh() }
+                            },
+                            requestWipe = { drive, confirmation ->
+                                provisioning.submitWipe(drive, confirmation).also { if (!it) provisioning.refresh() }
+                            })
+                    }
                     route == "Network" || route.startsWith("metric:") -> ResourceScreen(raid, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
                         prefs.range, network, { range -> model.display { it.copy(range = range) } },
-                        { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory)
+                        { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory, paging = resourcePaging)
                     certificatesRoute -> {
                         val pairing = connection.pairing
                         val permitted by rememberUpdatedState(allowTerminal)

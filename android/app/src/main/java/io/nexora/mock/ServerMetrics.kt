@@ -4,6 +4,8 @@ import io.nexora.mock.auth.ApiFailure
 import io.nexora.mock.auth.MetricEndpoint
 import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.auth.Pairing
+import io.nexora.mock.monitoring.HistoryRequest
+import io.nexora.mock.monitoring.HistoryWindow
 import io.nexora.mock.monitoring.MonitorRange
 import io.nexora.mock.system.ServicesUi
 import io.nexora.mock.system.decodeServices
@@ -16,6 +18,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 
@@ -26,6 +29,9 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
     fun forSession(id: String, pairing: Pairing): MetricSession =
         active?.takeIf { it.id == id && it.pairing == pairing } ?: MetricSession(id, pairing,
             fetch = { endpoint, range, index, device -> auth.metricRequest(id, endpoint, range, index, device) },
+            fetchHistory = { endpoint, request, index, device, since ->
+                auth.metricRequest(id, endpoint, request.range, index, device, request.end, since)
+            },
             fetchServices = { auth.serviceInventory(id) },
             sendServiceAction = { unit, action -> auth.serviceAction(id, unit, action) },
         ).also { active = it }
@@ -48,6 +54,8 @@ internal class MetricSession(
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
     private val fetchServices: suspend () -> JSONObject = { error("Services unavailable") },
     private val sendServiceAction: suspend (String, String) -> Unit = { _, _ -> error("Service actions unavailable") },
+    private val fetchHistory: suspend (MetricEndpoint, HistoryRequest, Int?, String?, Instant?) -> JSONObject =
+        { endpoint, request, index, device, _ -> fetch(endpoint, request.range, index, device) },
 ) {
     private val cpuState = MutableStateFlow(CpuUiState())
     val cpu = cpuState.asStateFlow()
@@ -82,10 +90,10 @@ internal class MetricSession(
     private val memoryNow = MetricCache<Unit, MemoryReading>(1, now)
     private val networkNow = MetricCache<Unit, NetworkUiState>(1, now)
     private val storageNow = MetricCache<Unit, StorageUiState>(1, now)
-    private val cpuSeries = MetricCache<MonitorRange, MetricHistory<CpuSample>>(5, now)
-    private val memorySeries = MetricCache<MonitorRange, MetricHistory<MemorySample>>(5, now)
-    private val networkSeries = MetricCache<Triple<String, Int, MonitorRange>, MetricHistory<NetworkSample>>(12, now)
-    private val storageSeries = MetricCache<String, MetricHistory<StorageSample>>(12, now)
+    private val cpuSeries = MetricCache<HistoryRequest, MetricHistory<CpuSample>>(12, now)
+    private val memorySeries = MetricCache<HistoryRequest, MetricHistory<MemorySample>>(12, now)
+    private val networkSeries = MetricCache<Triple<String, Int, HistoryRequest>, MetricHistory<NetworkSample>>(16, now)
+    private val storageSeries = MetricCache<Pair<String, HistoryRequest>, MetricHistory<StorageSample>>(12, now)
 
     fun offlineReadings(): List<OfflineReading> = buildList {
         cpuNow[Unit]?.let { it.usagePercent?.let { used ->
@@ -96,55 +104,63 @@ internal class MetricSession(
         } }
     }
 
-    suspend fun observeCpu(requests: Flow<Pair<MonitorRange?, Long>>) = poll(requests, "CPU") { (range, interval), error ->
-        fun publish(issue: String?) {
-            val current = cpuNow[Unit]
-            val history = range?.let { cpuSeries[it] }
-            cpuState.value = CpuUiState(current, history?.points.orEmpty(), history?.end,
-                loading = current == null && issue == null, error = issue)
-        }
-        publish(error ?: cpuState.value.error ?: cpuNow.stale(Unit, interval, "CPU"))
-        if (error != null) return@poll interval
-        cpuNow.refresh(Unit, interval) { decodeCpu(fetch(MetricEndpoint.Cpu, null, null, null)) }
-        publish(null)
-        if (range != null) history(cpuSeries, range, range, maxOf(interval, HISTORY_INTERVAL), CpuSample::at) {
-            val (end, points) = decodeHistory(fetch(MetricEndpoint.Cpu, it, null, null), it)
-            MetricHistory(end, points)
-        }
-        publish(null)
-        val currentDue = cpuNow.remaining(Unit, interval)
-        if (range == null) currentDue else minOf(currentDue, cpuSeries.remaining(range, maxOf(interval, HISTORY_INTERVAL)))
-    }
+    suspend fun observeCpu(requests: Flow<Pair<MonitorRange?, Long>>) =
+        observeCpuWindow(requests.map { (range, interval) -> range?.let(::HistoryRequest) to interval })
 
-    suspend fun observeMemory(requests: Flow<MonitorRange?>) = poll(requests, "Memory") { range, error ->
+    suspend fun observeCpuWindow(requests: Flow<Pair<HistoryRequest?, Long>>) =
+        poll(requests, "CPU") { (request, interval), error ->
+            fun publish(issue: String?) {
+                val current = cpuNow[Unit]
+                val history = request?.let { cpuSeries[it] }
+                cpuState.value = CpuUiState(current, history?.points.orEmpty(), history?.end,
+                    loading = current == null && issue == null, error = issue, historyWindow = history?.windowFor(request), historyRequest = request)
+            }
+            publish(error ?: cpuState.value.error ?: cpuNow.stale(Unit, interval, "CPU"))
+            if (error != null) return@poll interval
+            cpuNow.refresh(Unit, interval) { decodeCpu(fetch(MetricEndpoint.Cpu, null, null, null)) }
+            publish(null)
+            val period = maxOf(interval, HISTORY_INTERVAL)
+            if (request != null) history(cpuSeries, request, request, period, CpuSample::at) { window, since ->
+                val raw = fetchHistory(MetricEndpoint.Cpu, window, null, null, since)
+                decodeMetricHistory(raw, window, decodeHistory(raw, window.range).second)
+            }
+            publish(null)
+            val currentDue = cpuNow.remaining(Unit, interval)
+            if (request == null) currentDue else minOf(currentDue, cpuSeries.remaining(request, historyTtl(request, period)))
+        }
+
+    suspend fun observeMemoryWindow(requests: Flow<HistoryRequest?>) = poll(requests, "Memory") { request, error ->
         fun publish(issue: String?) {
             val current = memoryNow[Unit]
-            val history = range?.let { memorySeries[it] }
+            val history = request?.let { memorySeries[it] }
             memoryState.value = MemoryUiState(current, history?.points.orEmpty(), history?.end,
-                loading = current == null && issue == null, error = issue)
+                loading = current == null && issue == null, error = issue, historyWindow = history?.windowFor(request), historyRequest = request)
         }
         publish(error ?: memoryState.value.error ?: memoryNow.stale(Unit, CURRENT_INTERVAL, "Memory"))
         if (error != null) return@poll CURRENT_INTERVAL
         memoryNow.refresh(Unit, CURRENT_INTERVAL) { decodeMemory(fetch(MetricEndpoint.Memory, null, null, null)) }
         publish(null)
-        if (range != null) history(memorySeries, range, range, HISTORY_INTERVAL, MemorySample::at) {
-            val (end, points) = decodeMemoryHistory(fetch(MetricEndpoint.Memory, it, null, null), it)
-            MetricHistory(end, points)
+        if (request != null) history(memorySeries, request, request, HISTORY_INTERVAL, MemorySample::at) { window, since ->
+            val raw = fetchHistory(MetricEndpoint.Memory, window, null, null, since)
+            decodeMetricHistory(raw, window, decodeMemoryHistory(raw, window.range).second)
         }
         publish(null)
         val currentDue = memoryNow.remaining(Unit, CURRENT_INTERVAL)
-        if (range == null) currentDue else minOf(currentDue, memorySeries.remaining(range, HISTORY_INTERVAL))
+        if (request == null) currentDue else minOf(currentDue, memorySeries.remaining(request, historyTtl(request, HISTORY_INTERVAL)))
     }
 
-    suspend fun observeNetwork(requests: Flow<Pair<MonitorRange, String>>) = poll(requests, "Network") { (range, name), error ->
+    suspend fun observeNetwork(requests: Flow<Pair<MonitorRange, String>>) =
+        observeNetworkWindow(requests.map { (range, name) -> HistoryRequest(range) to name })
+
+    suspend fun observeNetworkWindow(requests: Flow<Pair<HistoryRequest, String>>) = poll(requests, "Network") { (request, name), error ->
         fun publish(issue: String?): NetworkNic? {
             val raw = networkNow[Unit]
             val selected = raw?.let { state ->
                 if (name.isEmpty()) state.selected else state.interfaces.singleOrNull { it.name == name }
             }
-            val history = selected?.let { networkSeries[Triple(it.name, it.index, range)] }
+            val history = selected?.let { networkSeries[Triple(it.name, it.index, request)] }
             networkState.value = raw?.copy(selected = selected, history = history?.points.orEmpty(),
-                historyEnd = history?.end, error = issue ?: if (selected == null) {
+                historyEnd = history?.end, historyWindow = history?.windowFor(request), historyRequest = request, error = issue ?: if (selected == null) {
                     if (name.isEmpty()) raw.error else "Selected interface unavailable · Choose another interface"
                 } else null)
                 ?: NetworkUiState(loading = issue == null, error = issue)
@@ -154,57 +170,68 @@ internal class MetricSession(
             ?: networkNow.stale(Unit, CURRENT_INTERVAL, "Network"))
         if (error != null) return@poll CURRENT_INTERVAL
         networkNow.refresh(Unit, CURRENT_INTERVAL) { decodeNetwork(fetch(MetricEndpoint.Network, null, null, null), "") }
-        val historyKey = publish(null)?.let { nic -> Triple(nic.name, nic.index, range) }
+        val historyKey = publish(null)?.let { nic -> Triple(nic.name, nic.index, request) }
         if (historyKey != null) {
-            history(networkSeries, historyKey, range, HISTORY_INTERVAL, NetworkSample::at) {
+            history(networkSeries, historyKey, request, HISTORY_INTERVAL, NetworkSample::at) { window, since ->
                 val index = historyKey.second
-                val (end, points) = decodeNetworkHistory(fetch(MetricEndpoint.Network, it, index, null), it, index)
-                val currentAt = requireNotNull(networkNow[Unit]?.at)
-                require(end in currentAt..currentAt.plusSeconds(10))
-                MetricHistory(end, points)
+                val raw = fetchHistory(MetricEndpoint.Network, window, index, null, since)
+                decodeMetricHistory(raw, window, decodeNetworkHistory(raw, window.range, index).second)
             }
         }
         publish(null)
         val currentDue = networkNow.remaining(Unit, CURRENT_INTERVAL)
-        if (historyKey == null) currentDue else minOf(currentDue, networkSeries.remaining(historyKey, HISTORY_INTERVAL))
+        if (historyKey == null) currentDue else minOf(currentDue, networkSeries.remaining(historyKey, historyTtl(request, HISTORY_INTERVAL)))
     }
 
-    suspend fun observeStorage(selections: Flow<String?>) = poll(selections, "Storage") { selection, error ->
-        fun publish(issue: String?): Boolean {
-            val current = storageNow[Unit]
-            val canGraph = selection != null && current?.hasPerformance(selection) == true
-            val history = selection?.takeIf { canGraph }?.let { storageSeries[it] }
-            storageState.value = current?.copy(historyId = selection.takeIf { history != null },
-                history = history?.points.orEmpty(), error = issue) ?: StorageUiState(loading = issue == null, error = issue)
-            return canGraph
-        }
-        publish(error ?: storageState.value.error ?: storageNow.stale(Unit, STORAGE_INTERVAL, "Storage"))
-        if (error != null) return@poll STORAGE_INTERVAL
-        storageNow.refresh(Unit, STORAGE_INTERVAL) { decodeStorage(fetch(MetricEndpoint.Storage, null, null, null)) }
-        if (publish(null) && selection != null) {
-            history(storageSeries, selection, MonitorRange.FifteenMinutes, STORAGE_HISTORY_INTERVAL, StorageSample::at) {
-                val response = fetch(MetricEndpoint.Storage, it, null, selection)
-                MetricHistory(response.timestamp(), decodeStorageHistory(response, it, selection))
+    suspend fun observeStorageWindows(selections: Flow<Pair<String?, HistoryRequest>>) =
+        poll(selections, "Storage") { (selection, request), error ->
+            val key = selection?.let { it to request }
+            fun publish(issue: String?): Boolean {
+                val current = storageNow[Unit]
+                val canGraph = selection != null && current?.hasPerformance(selection) == true
+                val history = key?.takeIf { canGraph }?.let { storageSeries[it] }
+                storageState.value = current?.copy(historyId = selection.takeIf { history != null },
+                    history = history?.points.orEmpty(), error = issue, historyWindow = history?.windowFor(request), historyRequest = request)
+                    ?: StorageUiState(loading = issue == null, error = issue)
+                return canGraph
             }
+            publish(error ?: storageState.value.error ?: storageNow.stale(Unit, STORAGE_INTERVAL, "Storage"))
+            if (error != null) return@poll STORAGE_INTERVAL
+            storageNow.refresh(Unit, STORAGE_INTERVAL) { decodeStorage(fetch(MetricEndpoint.Storage, null, null, null)) }
+            if (publish(null) && key != null) {
+                history(storageSeries, key, request, STORAGE_HISTORY_INTERVAL, StorageSample::at) { window, since ->
+                    val raw = fetchHistory(MetricEndpoint.Storage, window, null, key.first, since)
+                    decodeMetricHistory(raw, window, decodeStorageHistory(raw, window.range, key.first))
+                }
+            }
+            publish(null)
+            val inventoryDue = storageNow.remaining(Unit, STORAGE_INTERVAL)
+            if (key == null || storageNow[Unit]?.hasPerformance(key.first) != true) inventoryDue
+            else minOf(inventoryDue, storageSeries.remaining(key, historyTtl(request, STORAGE_HISTORY_INTERVAL)))
         }
-        publish(null)
-        val inventoryDue = storageNow.remaining(Unit, STORAGE_INTERVAL)
-        if (selection == null || storageNow[Unit]?.hasPerformance(selection) != true) inventoryDue
-        else minOf(inventoryDue, storageSeries.remaining(selection, STORAGE_HISTORY_INTERVAL))
-    }
 
     private suspend fun <K, T> history(
-        cache: MetricCache<K, MetricHistory<T>>, key: K, range: MonitorRange, interval: Long,
-        timestamp: (T) -> Instant, request: suspend (MonitorRange) -> MetricHistory<T>,
+        cache: MetricCache<K, MetricHistory<T>>, key: K, window: HistoryRequest, interval: Long,
+        timestamp: (T) -> Instant, request: suspend (HistoryRequest, Instant?) -> MetricHistory<T>,
     ) {
-        val allowTail = range != MonitorRange.Minute && cache.age(key) in 0..45_000
-        cache.refresh(key, interval) {
+        val refreshRecent = cache.age(key) in 0..45_000
+        cache.refresh(key, historyTtl(window, interval)) {
             val old = cache[key]
-            if (allowTail && old != null && old.points.isNotEmpty()) {
-                appendHistory(old, request(MonitorRange.Minute), range, timestamp) ?: request(range)
-            } else request(range)
+            if (window.end != null || old == null || old.points.isEmpty() || !refreshRecent) {
+                request(window, null)
+            } else if (old.window == null) {
+                if (window.range == MonitorRange.Minute) request(window, null)
+                else appendHistory(old, request(HistoryRequest(MonitorRange.Minute), null), window.range, timestamp)
+                    ?: request(window, null)
+            } else {
+                val since = old.end.minusMillis(old.window.intervalMs * 2)
+                mergeHistory(old, request(window, since), since, timestamp) ?: request(window, null)
+            }
         }
     }
+
+    private fun historyTtl(request: HistoryRequest, interval: Long) =
+        if (request.end == null) interval else HISTORICAL_INTERVAL
 
     private suspend fun <Request> poll(
         requests: Flow<Request>, label: String, update: suspend (Request, String?) -> Long,
@@ -232,6 +259,7 @@ internal class MetricSession(
     private companion object {
         const val CURRENT_INTERVAL = 3_000L
         const val HISTORY_INTERVAL = 6_000L
+        const val HISTORICAL_INTERVAL = 300_000L
         const val SERVICES_INTERVAL = 7_000L
         const val STORAGE_INTERVAL = 30_000L
         const val STORAGE_HISTORY_INTERVAL = 9_000L
@@ -257,7 +285,33 @@ internal class MetricCache<K, V>(private val capacity: Int, private val now: () 
     }
 }
 
-internal data class MetricHistory<T>(val end: Instant, val points: List<T>)
+internal data class MetricHistory<T>(val end: Instant, val points: List<T>, val window: HistoryWindow? = null) {
+    fun windowFor(request: HistoryRequest?): HistoryWindow? = window ?: request?.range?.let { range ->
+        HistoryWindow(end.minusSeconds(range.seconds), end, earliest = null, intervalMs = maxOf(3_000, range.intervalMs))
+    }
+}
+
+private fun <T> decodeMetricHistory(raw: JSONObject, request: HistoryRequest, points: List<T>): MetricHistory<T> {
+    val window = historyWindow(raw, request.range)
+    require(request.end == null || request.end == window.end)
+    return MetricHistory(window.end, points, window.takeIf { raw.has("window_start_ms") })
+}
+
+internal fun <T> mergeHistory(
+    previous: MetricHistory<T>, tail: MetricHistory<T>, since: Instant, at: (T) -> Instant,
+): MetricHistory<T>? {
+    val window = tail.window ?: return null
+    if (tail.end < previous.end || previous.window?.intervalMs != window.intervalMs) return null
+    val earliest = window.earliest ?: return null
+    val interval = window.intervalMs
+    val bucketStart = since.toEpochMilli().let { it - Math.floorMod(it, interval) }
+    val boundary = maxOf(window.start, Instant.ofEpochMilli(bucketStart))
+    // The first tail bucket before the boundary only provides context for gap detection.
+    val retained = previous.points.filter { at(it) in window.bounds && at(it) >= earliest && at(it) < boundary }
+    val replacements = tail.points.filter { at(it) >= boundary }
+    val points = retained + replacements
+    return tail.copy(points = points).takeIf { points.size <= 420 }
+}
 
 /** The overlapping tail proves continuity and supplies original samples, including null gaps. */
 internal fun <T> appendHistory(

@@ -7,8 +7,16 @@ import androidx.compose.ui.Modifier
 import io.nexora.mock.StorageDevice
 import io.nexora.mock.StorageSample
 import io.nexora.mock.StorageUiState
-import io.nexora.mock.monitoring.clockLabel
+import io.nexora.mock.monitoring.HistoryPageButtons
+import io.nexora.mock.monitoring.HistoryRangePicker
+import io.nexora.mock.monitoring.LocalStorageHistoryControls
+import io.nexora.mock.monitoring.MonitorHistory
+import io.nexora.mock.monitoring.MonitorRange
+import io.nexora.mock.monitoring.bounds
 import io.nexora.mock.monitoring.formatRate
+import io.nexora.mock.monitoring.historyLabel
+import io.nexora.mock.monitoring.historyNotice
+import io.nexora.mock.monitoring.rateUnit
 import androidx.compose.ui.unit.dp
 import io.nexora.mock.demo.*
 import io.nexora.mock.design.*
@@ -102,9 +110,22 @@ internal fun ioRate(rate: Double?): String {
     storage: StorageUiState, device: StorageDevice?, members: List<StorageDevice>? = null,
     onSelect: (String) -> Unit = {},
 ) {
-    val samples = storage.historyFor(device?.id)
+    val controls = LocalStorageHistoryControls.current
+    val paging = controls?.paging
+    val range = paging?.request?.range ?: MonitorRange.FifteenMinutes
+    val matchesWindow = storage.historyRequest == null || storage.historyRequest == paging?.request
+    val samples = if (matchesWindow) storage.historyFor(device?.id) else emptyList()
+    val metadata = storage.historyWindow?.takeIf { matchesWindow && storage.historyId == device?.id }
+    val window = metadata?.bounds ?: paging?.request?.end?.let { it.minusSeconds(range.seconds)..it }
+    val primary = MaterialTheme.colorScheme.primary
+    val secondary = MaterialTheme.colorScheme.tertiary
+    val logicalPool = device?.isBtrfsPool == true
     StorageCard {
-        SectionTitle(if (members != null) "Member I/O" else "Disk I/O")
+        SectionTitle(when {
+            members != null -> "Member I/O"
+            logicalPool -> "Storage history"
+            else -> "Disk I/O"
+        })
         if (members != null) {
             var open by remember { mutableStateOf(false) }
             Box {
@@ -119,28 +140,61 @@ internal fun ioRate(rate: Double?): String {
                 }
             }
         }
+        controls?.let { HistoryRangePicker(range, it.onRange) }
         // Partition members have a separate I/O identity and no inventory row.
-        val memberSample = samples.lastOrNull()?.takeIf { members != null && storage.devices.none { it.id == device?.id } }
+        val memberSample = samples.lastOrNull()?.takeIf {
+            paging?.request?.end == null && members != null && storage.devices.none { it.id == device?.id }
+        }
         val readLabel = "Read ${ioRate(device?.read ?: memberSample?.read)}"
         val writeLabel = "Write ${ioRate(device?.write ?: memberSample?.write)}"
-        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        if (!logicalPool) Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Text(readLabel, Modifier.weight(1f), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
             Text(writeLabel, Modifier.weight(1f), color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelMedium)
         }
-        if (samples.none { it.read != null || it.write != null }) {
-            MetricLabel(storage.error ?: "No I/O samples")
-        } else {
-            val read = remember(samples) { samples.map { TelemetryPoint(it.at, it.read) } }
-            val write = remember(samples) { samples.map { TelemetryPoint(it.at, it.write) } }
-            val max = samples.maxOf { maxOf(it.read ?: 0.0, it.write ?: 0.0) }.coerceAtLeast(1.0)
-            TelemetryChart(listOf(TelemetryLine("Read", MaterialTheme.colorScheme.primary, read),
-                TelemetryLine("Write", MaterialTheme.colorScheme.tertiary, write)), 0.0, max,
-                "I/O for ${device?.name}. $readLabel. $writeLabel.", Modifier.fillMaxWidth().height(112.dp),
-                grid = true, windowKey = device?.id, animateSamples = false)
+        val peak = samples.maxOfOrNull { sample ->
+            maxOf(sample.read ?: 0.0, sample.write ?: 0.0,
+                sample.extrema.maximums.take(2).filterNotNull().maxOrNull() ?: 0.0)
+        } ?: 0.0
+        val rate = rateUnit(peak)
+        val read = remember(samples, rate) { samples.map { it.extrema.point(it.at, it.read, 0, rate.divisor) } }
+        val write = remember(samples, rate) { samples.map { it.extrema.point(it.at, it.write, 1, rate.divisor) } }
+        val io = MonitorHistory(listOf(TelemetryLine("Read", primary, read), TelemetryLine("Write", secondary, write)),
+            rate.label, window = window, metadata = metadata)
+        val bounds = io.bounds()
+        if (!logicalPool || read.any { it.value != null } || write.any { it.value != null }) {
+            TelemetryChart(io.lines, bounds.first, bounds.second, "I/O for ${device?.name}. $readLabel. $writeLabel. ${rate.label}",
+                Modifier.fillMaxWidth().height(112.dp), grid = true, windowKey = device?.id to paging?.request,
+                timeWindow = window, maximumGapMs = io.maximumGapMs, animateSamples = false)
+        }
+
+        val usage = TelemetryLine("Utilization", primary, samples.map { it.extrema.point(it.at, it.utilizationPercent, 2) })
+        if (logicalPool || usage.points.any { it.value != null }) {
+            MetricLabel("Storage utilization (%)")
+            TelemetryChart(listOf(usage), 0.0, 100.0,
+                "Storage utilization for ${device?.name}", Modifier.fillMaxWidth().height(70.dp),
+                timeWindow = window, maximumGapMs = metadata?.let { maxOf(120_000, it.intervalMs * 2) }, animateSamples = false)
+        }
+        val thermal = TelemetryLine("Drive temperature", primary, samples.map { it.extrema.point(it.at, it.temperatureC, 3) })
+        if (thermal.points.any { it.value != null }) {
+            MetricLabel("Drive temperature (°C)")
+            val heat = MonitorHistory(listOf(thermal), "°C", window = window)
+            val (min, max) = heat.bounds()
+            TelemetryChart(heat.lines, min, max, "Drive temperature for ${device?.name}",
+                Modifier.fillMaxWidth().height(70.dp), timeWindow = window,
+                maximumGapMs = metadata?.let { maxOf(120_000, it.intervalMs * 2) }, animateSamples = false)
+        }
+        if (window != null) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                MetricLabel(clockLabel.format(samples.first().at))
-                MetricLabel(clockLabel.format(samples.last().at))
+                MetricLabel(historyLabel(window.start, range))
+                MetricLabel(historyLabel(window.endInclusive, range))
             }
         }
+        val notice = storage.error ?: historyNotice(io.copy(lines = io.lines + usage + thermal), range) ?: when {
+            device == null -> "No I/O samples"
+            samples.isEmpty() && metadata == null -> "Loading history…"
+            else -> null
+        }
+        notice?.let { MetricLabel(it) }
+        if (paging != null) HistoryPageButtons(metadata, paging)
     }
 }

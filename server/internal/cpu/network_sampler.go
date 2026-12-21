@@ -15,12 +15,14 @@ type NetworkSnapshot struct {
 }
 
 type NetworkHistory struct {
+	HistoryWindow
 	Index       int             `json:"index"`
 	TimestampMS int64           `json:"timestamp_ms"`
 	Samples     []NetworkSample `json:"samples"`
 }
 
 type NetworkSample struct {
+	SampleAggregation
 	TimestampMS int64    `json:"timestamp_ms"`
 	Download    *float64 `json:"download_bytes_per_second"`
 	Upload      *float64 `json:"upload_bytes_per_second"`
@@ -49,7 +51,7 @@ func (s *Sampler) sampleNetwork(interfaces []NetworkInterface, primary int, err 
 	current := NetworkSnapshot{TimestampMS: nowMS, Interfaces: make([]NetworkInterface, 0, limit)}
 	active := make(map[int]networkInterfaceState, limit)
 	points := make([]networkObservation, 0, limit)
-	contiguous := elapsed > 0 && elapsed <= maxSampleDelay && elapsedMS > 0 && elapsedMS <= maxSampleDelay.Milliseconds() &&
+	contiguous := elapsed > 0 && elapsed <= s.gapLimit() && elapsedMS > 0 && elapsedMS <= s.gapLimit().Milliseconds() &&
 		s.currentNetwork.TimestampMS == nowMS-elapsedMS
 	for _, iface := range interfaces {
 		if len(current.Interfaces) == maxNetworkInterfaces {
@@ -138,7 +140,7 @@ func (s *Sampler) NetworkHistory(index int, rangeName string) (NetworkHistory, b
 	points = downsample(points)
 	samples := make([]NetworkSample, len(points))
 	for i, point := range points {
-		samples[i] = NetworkSample{point.timestampMS, copyValue(point.first), copyValue(point.second)}
+		samples[i] = NetworkSample{TimestampMS: point.timestampMS, Download: copyValue(point.first), Upload: copyValue(point.second)}
 	}
 	return NetworkHistory{Index: index, TimestampMS: endMS, Samples: samples}, true
 }

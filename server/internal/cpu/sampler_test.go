@@ -27,7 +27,7 @@ func TestSamplerDeltasAndTopology(t *testing.T) {
 			8: {50, 10, 15, 50, 50, 2, 2, 2},
 			2: {50, 10, 15, 50, 50, 3, 3, 3},
 		},
-		Temperatures: map[string]float64{"package0": 36, "package1": 48},
+		Temperatures: map[string]float64{"Package id 0": 36, "Package id 1": 48},
 	}
 	s := NewSampler(samplerReader(func() (Reading, error) { return reading, nil }))
 	s.now = func() time.Time { return now }
@@ -87,7 +87,7 @@ func TestSamplerHistoryRecordsFailuresAndSuspend(t *testing.T) {
 	s := NewSampler(samplerReader(func() (Reading, error) {
 		counter++
 		counters := [8]uint64{counter}
-		return Reading{Total: counters, CPUs: map[int][8]uint64{0: counters}, Temperatures: map[string]float64{"package0": 41}}, readErr
+		return Reading{Total: counters, CPUs: map[int][8]uint64{0: counters}, Temperatures: map[string]float64{"Package id 0": 41}}, readErr
 	}))
 	s.now = func() time.Time { return now }
 	s.sample()
@@ -360,4 +360,27 @@ func assertMeasurement(t *testing.T, measured *float64, want float64) {
 	if *measured != want {
 		t.Fatalf("measurement = %v, want %v", *measured, want)
 	}
+}
+
+func TestGenericTemperatureKeepsPackageAndCoreReadingsDistinct(t *testing.T) {
+	reading := Reading{Temperatures: map[string]float64{"Core 0": 45, "Core 3": 52, "Tctl": 80}}
+	s := NewSampler(samplerReader(func() (Reading, error) { return reading, nil }))
+	s.sample()
+	current := s.Current()
+	if current.TemperatureSource != "core" || current.PackageTemperatureCelsius != nil {
+		t.Fatalf("core-only temperature was mislabeled: %+v", current)
+	}
+	assertMeasurement(t, current.TemperatureCelsius, 52)
+	history, _ := s.History("1m")
+	if len(history.Samples) != 1 || history.Samples[0].PackageTemperatureCelsius != nil {
+		t.Fatalf("core-only historical temperature was mislabeled: %+v", history)
+	}
+	assertMeasurement(t, history.Samples[0].TemperatureCelsius, 52)
+
+	reading.Temperatures["Package id 0"] = 49
+	selected, source := cpuTemperatureReading(reading.Temperatures)
+	if source != "package" {
+		t.Fatalf("failed to prefer package temperature, got %s", source)
+	}
+	assertMeasurement(t, selected, 49)
 }

@@ -86,13 +86,13 @@ The inventory response includes `timestamp_ms`, `devices` and up to 64 recent `e
 - Health reports `status`, `temperature_c`, `power_on_hours`, `wear_percent` and `warning` when available. If the fresh SMART summary has no temperature, the server can use the drive's Linux `drivetemp` or NVMe `temp1_input` reading. A temperature alone leaves SMART status unavailable. Drives without either reading have no temperature value.
 - Multi-device Btrfs remains a logical volume. A matching single RAID profile for data and metadata populates the existing `raid` object with a Btrfs-prefixed level. Its capacity is the mounted filesystem total. Member I/O uses each backing device or partition. Kernel devinfo missing flags supply configured, present and missing counts. “All present” describes membership only. No MD slots, spares, scrub results or SMART status are inferred. Mixed profiles remain visible under filesystem details.
 - MD reports `uuid`, `level`, `state`, `health`, `sync_action`, `configured`, `active`, `failed` (degraded slots), `spares`, `progress_percent` and `members`. Each member has `slot`, `device_id`, `io_id`, `name`, `state` and `capacity_bytes`. A partition may use a distinct I/O ID. Events contain `timestamp_ms`, `device_id` and `message` for observed changes since startup. No journal access.
-- History requires one known device or member ID and one CPU range. It returns `id`, `timestamp_ms` and `samples` containing `timestamp_ms` and both byte rates. Every three seconds the sampler divides diskstats sector deltas × 512 by monotonic elapsed seconds. Zero is idle. Null breaks paths on new, reset or interrupted series. Up to 128 series share the volatile 24-hour ring, with 300 points per response. Inventory and filesystem refresh approximately every 15 seconds and on disk changes. MD refreshes about every six seconds.
+- History takes one opaque device or member ID and one monitoring range. Samples include read and write rates, mounted utilization and drive temperature when measured. Rates come from diskstats sector deltas × 512 divided by monotonic elapsed seconds. Inventory and filesystem refresh approximately every 15 seconds and on disk changes. MD refreshes about every six seconds.
 
 ## Network
 
 Current returns `timestamp_ms`, `primary_index` (zero when unknown) and `interfaces`. Each entry has `index`, `name`, `type`, `link_status` (up, down or unknown), `addresses` (IPv4 and IPv6 prefixes), nullable `link_speed_mbps`, `total_received_bytes`, `total_transmitted_bytes`, `download_bytes_per_second` and `upload_bytes_per_second`. Totals last for the current kernel counters and can reset. Physical and overlay traffic can overlap.
 
-History takes exactly one positive decimal interface index and one of the CPU ranges. Use the inventory index for the selected name. It returns `index`, `timestamp_ms` and chronological `samples` containing `timestamp_ms` and both rate fields. Null breaks the corresponding graph. Recreated interfaces start fresh. The shared volatile ring retains 24 hours and returns up to 300 points.
+History takes one positive decimal interface index and one monitoring range. Use the inventory index for the selected name. It returns `index`, window metadata, and chronological samples with both rate fields.
 
 ## Home identity
 
@@ -106,14 +106,24 @@ The authenticated current response uses Unix milliseconds in `timestamp_ms`. Lin
 - `used_bytes` is total minus available. `usage_percent` is 100 times used divided by total.
 - `page_cache_bytes` estimates reclaimable cache as Cached + SReclaimable − Shmem. `applications_kernel_bytes` estimates the remainder after subtracting free, buffers and that cache from total. This separate breakdown includes shared memory in the remainder. Do not add it to used.
 - `swap` contains `total_bytes` (SwapTotal), `free_bytes` (SwapFree) and `used_bytes` (their difference).
-- History follows CPU range and window rules. Each sample carries `timestamp_ms`, `used_bytes` and `swap_used_bytes`. One three-second sampler retains 24 hours in RAM until restart or clock reversal. Responses select up to 300 points including gap markers.
+- History follows the shared range and window rules. It records used bytes and utilization percentages for RAM and swap.
 
 ## CPU monitoring
 
 Both reads require the existing administrator bearer over the paired HTTPS connection. All times are server Unix milliseconds. A missing measurement is JSON null. A true idle reading is zero.
 
 - The current response carries `timestamp_ms`, `utilization_percent`, `package_temperature_celsius`, `processor`, `load_average` and `threads`. Processor fields are `model`, `physical_cores`, `logical_threads`, `base_frequency_mhz` and `current_frequency_mhz`. The load keys `1m`, `5m` and `15m` describe task counts. Each thread has its Linux `id` and nullable `utilization_percent`. IDs need not be contiguous.
-- History accepts one `range` parameter with value `1m`, `5m`, `15m`, `1h` or `24h`. The response has `timestamp_ms` for the window end and a chronological `samples` array. Each sample has `timestamp_ms`, `utilization_percent` and `package_temperature_celsius`. Use the timestamps to position points and break lines at null values. No simulated backfill.
+- History records CPU utilization and `temperature_celsius` in the same window. It prefers a measured package temperature and can use a core or CPU thermal zone when necessary. The separate `package_temperature_celsius` stays null when no package reading is available.
+
+### Monitoring history windows
+
+All four history endpoints accept `range=1m|5m|15m|1h|24h`. A request with only a range uses the latest window. To read an earlier window, send both `from` and `to` as positive UTC Unix millisecond timestamps spanning the requested duration. To refresh a live window incrementally, send `since` without `from` or `to`. Merge overlapping samples by timestamp and prune readings outside the latest window.
+
+The response includes `window_start_ms`, `window_end_ms`, `earliest_timestamp_ms` when that resource has retained history, `interval_ms`, and a chronological `samples` array. The legacy `timestamp_ms` field is the window end. Chart positions use sample timestamps and the full returned window. Missing lanes and recording gaps remain visible as gaps. The absence of history is an empty sample array. A store read failure is HTTP 503 with `history_unavailable`.
+
+The live sample intervals are one second, two seconds, five seconds, 15 seconds and five minutes for the five ranges in order. The most recent 24 hours retain one-second observations, and 15-second aggregates are retained for seven days. Queries use complete, aligned archived buckets where raw samples have expired and report the effective interval. Each sample may contain `sample_counts` for measured coverage, `min_values`, `max_values` and a `gap_before` bitmask. Lane order is CPU utilization, CPU temperature, CPU package temperature for CPU; RAM bytes, swap bytes, RAM percent, swap percent for memory; download, upload for network; and read, write, utilization percent, drive temperature for storage.
+
+The unprivileged `nexora-monitor.service` starts at boot and writes to `/var/lib/nexora-data/monitoring.sqlite`. It works independently of the NetBird API and does not listen for requests. The backend installer verifies a new sample and preserves the database across upgrades. Data collected by the previous in-memory sampler is unavailable after that sampler has been restarted.
 
 ## Power
 

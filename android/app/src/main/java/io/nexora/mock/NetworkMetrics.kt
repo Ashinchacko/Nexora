@@ -1,5 +1,7 @@
 package io.nexora.mock
 
+import io.nexora.mock.monitoring.HistoryRequest
+import io.nexora.mock.monitoring.HistoryWindow
 import io.nexora.mock.monitoring.MonitorRange
 import java.time.Instant
 import org.json.JSONObject
@@ -11,12 +13,16 @@ internal data class NetworkNic(
     val download: Double?, val upload: Double?,
 )
 
-internal data class NetworkSample(val at: Instant, val download: Double?, val upload: Double?)
+internal data class NetworkSample(
+    val at: Instant, val download: Double?, val upload: Double?, val extrema: MetricExtrema = MetricExtrema(),
+)
 
 internal data class NetworkUiState(
     val at: Instant? = null, val interfaces: List<NetworkNic> = emptyList(),
     val selected: NetworkNic? = null, val history: List<NetworkSample> = emptyList(),
     val historyEnd: Instant? = null, val loading: Boolean = true, val error: String? = null,
+    val historyWindow: HistoryWindow? = null,
+    val historyRequest: HistoryRequest? = null,
 )
 
 private fun JSONObject.rate(direction: String) =
@@ -63,6 +69,6 @@ internal fun decodeNetwork(data: JSONObject, preferred: String): NetworkUiState 
 internal fun decodeNetworkHistory(data: JSONObject, range: MonitorRange, index: Int): Pair<Instant, List<NetworkSample>> {
     require(data.getInt("index") == index)
     return recordedHistory(data, range) { at, item ->
-        NetworkSample(at, item.rate("download"), item.rate("upload"))
+        NetworkSample(at, item.rate("download"), item.rate("upload"), item.extrema())
     }
 }

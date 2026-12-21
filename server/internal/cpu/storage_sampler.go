@@ -26,15 +26,19 @@ type StorageEvent struct {
 }
 
 type StorageHistory struct {
+	HistoryWindow
 	ID          string          `json:"id"`
 	TimestampMS int64           `json:"timestamp_ms"`
 	Samples     []StorageSample `json:"samples"`
 }
 
 type StorageSample struct {
-	TimestampMS int64    `json:"timestamp_ms"`
-	Read        *float64 `json:"read_bytes_per_second"`
-	Write       *float64 `json:"write_bytes_per_second"`
+	SampleAggregation
+	TimestampMS        int64    `json:"timestamp_ms"`
+	Read               *float64 `json:"read_bytes_per_second"`
+	Write              *float64 `json:"write_bytes_per_second"`
+	UtilizationPercent *float64 `json:"utilization_percent"`
+	TemperatureCelsius *float64 `json:"temperature_celsius"`
 }
 
 type diskIdentity struct {
@@ -166,7 +170,7 @@ func (s *Sampler) sampleDisks(input storageRead, nowMS, elapsedMS int64, elapsed
 	}
 	live := map[string]diskLife{}
 	points := make([]diskPoint, 0, len(input.devices))
-	contiguous := elapsed > 0 && elapsed <= maxSampleDelay && elapsedMS > 0 && elapsedMS <= maxSampleDelay.Milliseconds() && previous.TimestampMS == nowMS-elapsedMS
+	contiguous := elapsed > 0 && elapsed <= s.gapLimit() && elapsedMS > 0 && elapsedMS <= s.gapLimit().Milliseconds() && previous.TimestampMS == nowMS-elapsedMS
 	add := func(id, name string) diskPoint {
 		p := diskPoint{id: id}
 		if _, exists := live[id]; id == "" || exists || len(live) >= maxDiskSeries {
@@ -337,7 +341,7 @@ func (s *Sampler) StorageHistory(id, rangeName string) (StorageHistory, bool) {
 	points = downsample(points)
 	result := StorageHistory{ID: id, TimestampMS: end, Samples: make([]StorageSample, len(points))}
 	for i, p := range points {
-		result.Samples[i] = StorageSample{p.timestampMS, copyValue(p.first), copyValue(p.second)}
+		result.Samples[i] = StorageSample{TimestampMS: p.timestampMS, Read: copyValue(p.first), Write: copyValue(p.second)}
 	}
 	return result, true
 }

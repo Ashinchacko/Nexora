@@ -177,18 +177,12 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
     val range = MonitorRange.FifteenMinutes
     val history = rememberMonitorHistory(cpu, memory, network, resource, range)
     val lines = history.lines
-    val bounds = remember(history) {
-        history.maximum?.let { return@remember 0.0 to it }
-        val values = lines.flatMap { line -> line.points.mapNotNull { it.value } }
-        val lo = values.minOrNull() ?: 0.0; val hi = values.maxOrNull() ?: 1.0
-        val pad = ((hi - lo) * .12).coerceAtLeast(.02)
-        (lo - pad).coerceAtLeast(0.0) to (hi + pad)
-    }
+    val bounds = remember(history) { history.bounds() }
     val reading = cpu.current
-    val updated = when {
-        resource.usesCpu -> reading?.at
-        resource.usesMemory -> memory.current?.at
-        else -> network.at.takeIf { network.selected != null }
+    val offline = when {
+        resource.usesCpu -> cpu.error != null
+        resource.usesMemory -> memory.error != null
+        else -> network.error != null
     }
     val (value, label) = when (resource) {
         MonitorResource.Cpu -> (reading?.usagePercent?.let(::percent) ?: cpu.missingLabel) to
@@ -201,10 +195,10 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
         MonitorResource.Network -> "↓ ${network.downloadLabel}" to
             ("↑ ${network.uploadLabel}" + (network.selected?.let { " · ${it.name}" } ?: ""))
         MonitorResource.Temperature -> (reading?.temperatureC?.let(::temperature) ?: cpu.missingLabel) to
-            if (isCriticalTemperature(reading?.temperatureC)) "Critical temperature" else "CPU package"
+            if (isCriticalTemperature(reading?.temperatureC)) "Critical temperature" else "CPU temperature"
     }
     Tile(modifier, onClick) {
-        MetricLabel(if (updated != null) "${resource.title} · ${clockLabel.format(updated)}" else resource.title)
+        MetricLabel(resource.title)
         val critical = resource == MonitorResource.Temperature && isCriticalTemperature(reading?.temperatureC)
         MotionValue(value, animate = !critical && !value.contains("Unavailable"), enter = true) { reading ->
             Text(
@@ -214,10 +208,10 @@ private fun ActionGrid(actions: List<Pair<HomeAction, DashGlyph>>, columns: Int,
             )
         }
         val chart = Modifier.fillMaxWidth().height(24.dp)
-        if (lines.first().points.isEmpty()) Spacer(chart)
-        else TelemetryChart(lines, bounds.first, bounds.second, "${resource.title}, last 15 minutes. Current $value.",
+        TelemetryChart(lines, bounds.first, bounds.second, "${resource.title}, last 15 minutes. Current $value.",
             chart, windowKey = if (resource == MonitorResource.Network) network.selectionKey else resource,
-            timeWindow = history.window, animateSamples = false)
+            timeWindow = history.window, animateSamples = false, maximumGapMs = history.maximumGapMs)
+        if (!offline) historyNotice(history, range)?.let { MetricLabel(it) }
         if (critical) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 DashIcon(DashGlyph.Alert, MaterialTheme.colorScheme.error, Modifier.size(14.dp))
