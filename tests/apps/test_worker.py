@@ -121,6 +121,8 @@ class AdmissionTest(Fixture):
 
     def test_admission_is_durable_before_systemd_and_deduplicates(self):
         self.stub(self.worker, "checks", return_value=([], True))
+        self.stub(worker.app_ports, "preview", return_value=2283)
+        self.stub(worker.app_ports, "reserve", return_value=2284)
         calls = []
 
         def dispatch(*args):
@@ -128,11 +130,13 @@ class AdmissionTest(Fixture):
             self.assertEqual(args[-1], self.worker.load()["jobId"])
             calls.append(args)
         self.stub(worker, "run", side_effect=dispatch)
-        response = self.worker.request(dict(action="install", **self.config))
+        response = self.worker.request(dict(action="install", drive=self.root["id"]))
         self.assertEqual(response["state"], "queued")
+        self.assertEqual(response["config"]["port"], 2284)
+        self.assertNotIn("backupEnabled", self.worker.load()["config"])
         self.assertNotIn("files", response)
         with self.assertRaises(Blocked):
-            self.worker.request(dict(action="install", **self.config))
+            self.worker.request(dict(action="install", drive=self.root["id"]))
         with self.assertRaises(Blocked):
             self.worker.request(dict(action="retry", jobId="b" * 32))
         self.assertEqual(len(calls), 1)

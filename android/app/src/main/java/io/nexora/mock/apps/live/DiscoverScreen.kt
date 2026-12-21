@@ -47,7 +47,6 @@ import io.nexora.mock.design.NexoraSegments
 import io.nexora.mock.design.NexoraSearchBar
 import io.nexora.mock.design.PrimaryButton
 import io.nexora.mock.design.shadedSurface
-import io.nexora.mock.files.live.FilesDataSource
 import java.io.IOException
 import java.time.Instant
 import java.time.ZoneId
@@ -77,20 +76,19 @@ private val catalog = listOf(immich)
 private fun stageName(stage: String): String = when (stage) {
     "queued" -> "Waiting for the deployment worker"
     "requirements" -> "Checking system requirements"
-    "storage" -> "Validating selected storage"
-    "release" -> "Downloading and validating the official release configuration"
-    "credentials" -> "Generating credentials"
-    "directories" -> "Creating application directories"
-    "validate" -> "Validating configuration"
-    "pull" -> "Downloading container images"
-    "start" -> "Starting containers"
+    "storage", "directories" -> "Preparing storage"
+    "release" -> "Downloading configuration"
+    "credentials", "validate" -> "Configuring application"
+    "pull" -> "Downloading images"
+    "start" -> "Starting services"
     "stop" -> "Stopping containers"
     "restart" -> "Restarting containers"
-    "health" -> "Verifying application health"
+    "health" -> "Checking application health"
+    "backup" -> "Configuring database backups"
     "autostart" -> "Configuring automatic startup"
     "access" -> "Verifying private HTTPS access"
     "cleanup" -> "Cleaning up temporary files"
-    "ready" -> "Completed"
+    "ready" -> "Installation complete"
     "failed" -> "Failed"
     else -> stage
 }
@@ -103,8 +101,6 @@ internal fun DiscoverScreen(
     serverId: String,
     repository: LiveAppsRepository,
     discover: DiscoverRepository?,
-    files: FilesDataSource?,
-    unlockFiles: (() -> Unit)?,
     onPodman: () -> Unit,
     onMessage: (String) -> Unit,
 ) {
@@ -333,7 +329,10 @@ internal fun DiscoverScreen(
                 val current = snapshot
                 if (current?.state == DiscoverState.Idle) {
                     ImmichSetupScreen(current, verified, busy, validation, submissionIssue, statusHint,
-                        files, unlockFiles, ::back, ::install)
+                        checkDrive = { setup ->
+                            validation = null
+                            requireNotNull(discover).preflight(setup)
+                        }, back = ::back, install = ::install)
                 } else {
                     DiscoverProgress(current, verified, busy, statusHint, submissionIssue, ::back,
                         ::recheckOrRetry, ::open, onPodman)
@@ -353,7 +352,7 @@ internal fun DiscoverScreen(
                 }
                 statusHint?.let { DiscoverSecondary(it) }
                 if (snapshot?.state == DiscoverState.Ready && snapshot?.url != null && verified) {
-                    Text("Immich is ready", style = MaterialTheme.typography.titleMedium)
+                    Text("Installation complete", style = MaterialTheme.typography.titleMedium)
                     Text("Open Immich to create its first administrator account. Use the same address in the official Immich app.")
                     VerifiedAccess(snapshot?.url, ::open, onMessage)
                 } else if (snapshot?.state == DiscoverState.Idle) {
@@ -364,7 +363,7 @@ internal fun DiscoverScreen(
                     PrimaryButton({ show("progress") }) { Text("View installation") }
                 }
                 if (snapshot?.state in setOf(DiscoverState.Ready, DiscoverState.Stopped, DiscoverState.AccessRequired)) {
-                    MotionTextButton(onPodman) { Text("View in Podman") }
+                    MotionTextButton(onPodman) { Text("View containers in Podman") }
                     val current = snapshot
                     if (current != null && verified && current.jobId.isNotBlank()) {
                         DiscoverOperation.entries.filter { it.applicable(current.state) }.forEach { operation ->
@@ -473,12 +472,14 @@ private fun DiscoverProgress(
     DiscoverPage("Immich installation", back) {
         statusHint?.let { DiscoverSecondary(it) }
         Text(when (state) {
-            DiscoverState.Ready -> if (verified && snapshot.url != null) "Immich is ready" else "Installed"
+            DiscoverState.Ready -> if (verified && snapshot.url != null) "Installation complete" else "Installed"
             DiscoverState.AccessRequired -> "Secure access requires configuration"
             else -> state?.label ?: "Checking status"
         }, style = MaterialTheme.typography.titleMedium)
         if (verified && (active || busy)) LinearProgressIndicator(Modifier.fillMaxWidth())
-        snapshot?.stage?.takeIf { it.isNotBlank() }?.let { Text(stageName(it), style = MaterialTheme.typography.bodyMedium) }
+        snapshot?.stage?.takeIf { it.isNotBlank() && state != DiscoverState.Ready }
+            ?.let { Text(stageName(it), style = MaterialTheme.typography.bodyMedium) }
+        snapshot?.port?.let { DiscoverSecondary("Host port · $it") }
         snapshot?.message?.takeIf { it.isNotBlank() }?.let { DiscoverSecondary(it) }
         issue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (active) DiscoverSecondary("Installation continues on the server when you leave this screen.")
@@ -503,7 +504,7 @@ private fun DiscoverProgress(
             DiscoverSecondary("Use Immich’s first-run page to create its administrator account.")
         }
         if (state in setOf(DiscoverState.Ready, DiscoverState.Stopped, DiscoverState.AccessRequired)) {
-            MotionTextButton(onPodman) { Text("View in Podman") }
+            MotionTextButton(onPodman) { Text("View containers in Podman") }
         }
         if (!verified || state in setOf(DiscoverState.Failed, DiscoverState.AccessRequired, DiscoverState.Stopped)) {
             MotionOutlinedButton(recheckOrRetry, enabled = !busy) {

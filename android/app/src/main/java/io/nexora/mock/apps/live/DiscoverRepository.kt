@@ -44,6 +44,8 @@ internal data class DiscoverMount(
     val database: Boolean,
     val raid: String,
     val deviceGroup: String,
+    val installPath: String? = null,
+    val ssd: Boolean? = null,
 )
 
 internal enum class DiscoverOperation(val action: String, val label: String) {
@@ -75,6 +77,8 @@ internal data class DiscoverSnapshot(
     val mlSupported: Boolean?,
     val manualUpdate: Boolean,
     val log: List<DiscoverLog>,
+    val port: Int?,
+    val installPath: String?,
 ) {
     companion object {
         fun decode(value: JSONObject): DiscoverSnapshot {
@@ -101,7 +105,9 @@ internal data class DiscoverSnapshot(
                         mount.optString("filesystem").take(32),
                         mount.optLong("availableBytes", -1).takeIf { it >= 0 },
                         mount.optBoolean("database"), mount.optString("raid").take(32),
-                        mount.optString("deviceGroup").take(128))
+                        mount.optString("deviceGroup").take(128),
+                        mount.optString("installPath").takeIf(::absoluteDiscoverPath),
+                        mount.opt("ssd") as? Boolean)
                 }.distinctBy(DiscoverMount::id),
                 value.optString("defaultTimezone").takeIf { it in ZoneId.getAvailableZoneIds() } ?: "Etc/UTC",
                 if (value.has("mlSupported") && !value.isNull("mlSupported")) value.optBoolean("mlSupported") else null,
@@ -110,38 +116,25 @@ internal data class DiscoverSnapshot(
                     DiscoverLog(log.optString("stage").take(80), log.optString("message").take(300),
                         log.optLong("updatedAt", 0).takeIf { it in 1..253_402_300_799 })
                 }.filter { it.stage.isNotBlank() || it.message.isNotBlank() },
+                value.optJSONObject("config")?.optInt("port")?.takeIf { it in 1024..65535 },
+                value.optString("installPath").takeIf(::absoluteDiscoverPath)
+                    ?: value.optJSONObject("config")?.optString("installPath")?.takeIf(::absoluteDiscoverPath),
             )
         }
     }
 }
 
-internal data class ImmichSetup(
-    val media: String,
-    val database: String,
-    val mediaPath: String = "",
-    val databasePath: String = "",
-    val timezone: String = "Etc/UTC",
-    val ml: Boolean = false,
-    val port: Int = 2283,
-) {
-    fun encode(action: String): JSONObject = JSONObject()
-        .put("action", action)
-        .put("media", media)
-        .put("database", database)
-        .put("mediaPath", mediaPath)
-        .put("databasePath", databasePath)
-        .put("timezone", timezone)
-        .put("ml", ml)
-        .put("port", port)
-
-    fun validFor(mounts: List<DiscoverMount>): Boolean {
-        val targets = mounts.associateBy(DiscoverMount::id)
-        val mediaMount = targets[media] ?: return false
-        val dbMount = targets[database]?.takeIf(DiscoverMount::database) ?: return false
-        if (!validDiscoverFolder(mediaMount.path, mediaPath) || !validDiscoverFolder(dbMount.path, databasePath)) return false
-
-        return port in 1024..65535 && timezone in ZoneId.getAvailableZoneIds()
+internal data class ImmichSetup(val drive: String) {
+    fun encode(action: String): JSONObject {
+        require(action == "preflight" || action == "install")
+        require(drive.matches(driveId))
+        return JSONObject().put("action", action).put("drive", drive)
     }
+
+    fun validFor(mounts: List<DiscoverMount>): Boolean =
+        drive.matches(driveId) && mounts.any { it.id == drive && it.database }
+
+    private companion object { val driveId = Regex("[0-9a-f]{64}") }
 }
 
 /** One repository per verified account and pairing. A missing response never replays an install request. */
@@ -184,10 +177,6 @@ private fun absoluteDiscoverPath(path: String): Boolean = path.length in 1..1024
     (path == "/" || path.substring(1).split('/').all { part ->
         part.isNotEmpty() && part != "." && part != ".." && part.none { it.isISOControl() }
     })
-
-internal fun validDiscoverFolder(mount: String, path: String): Boolean =
-    path.isEmpty() || (absoluteDiscoverPath(path) &&
-        (path == mount || path.startsWith(mount.trimEnd('/') + "/")))
 
 private fun JSONArray?.objects(limit: Int): List<JSONObject> {
     if (this == null) return emptyList()

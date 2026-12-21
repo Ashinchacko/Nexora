@@ -88,8 +88,17 @@ def containers(job_id=""):
 
 
 def compose(project, *args):
-    run(PODMAN, "compose", "-p", immich.PROJECT_NAME, "-f", "compose.yaml", *args,
-        timeout=3600, cwd=project, output=subprocess.DEVNULL)
+    try:
+        run(PODMAN, "compose", "-p", immich.PROJECT_NAME, "-f", "compose.yaml", *args,
+            timeout=3600, cwd=project, output=subprocess.DEVNULL)
+    except Blocked:
+        messages = {
+            "config": "The installed Podman Compose provider rejected the reviewed configuration.",
+            "pull": "The required images could not be downloaded. Check registry access and free image storage.",
+            "up": "Podman could not start the stack. Check the port, rootless networking and directory access.",
+            "stop": "Podman could not stop the recorded Immich stack.",
+        }
+        raise Blocked(messages.get(args[0], "Podman Compose did not complete the requested stage.")) from None
 
 
 def ping(conn):
@@ -133,7 +142,28 @@ def wait_healthy(job):
         if healthy(job, current):
             return current
         time.sleep(3)
-    raise Blocked("Immich did not pass every container health check and the local ping. Review Podman.")
+    current = containers(job["jobId"])
+    database = current.get(immich.CONTAINERS["database"])
+    if database and run(PODMAN, "inspect", "--type", "container", "--format",
+                        "{{.State.Health.Status}}", database) != "healthy":
+        raise Blocked("PostgreSQL did not become healthy. Check database directory access and the Podman account's UID mappings.")
+    raise Blocked("Immich did not pass the container health and loopback checks. Review the server and cache containers in Podman.")
+
+
+def verify_binds(config, current, paths):
+    targets = {"immich-server": ("/data", paths["media"]),
+               "database": ("/var/lib/postgresql/data", paths["database"])}
+    if config["ml"]:
+        targets["immich-machine-learning"] = ("/cache", paths["model_cache"])
+    for service, (target, source) in targets.items():
+        output = run(PODMAN, "inspect", "--type", "container", "--format",
+                     "{{json .Mounts}}", current[immich.CONTAINERS[service]])
+        mounts = json.loads(output)
+        require(isinstance(mounts, list) and sum(
+            item.get("Type") == "bind" and item.get("Source") == str(source)
+            and item.get("Destination") == target and item.get("RW") is True
+            for item in mounts
+        ) == 1, "Immich's persistent container storage did not match the selected drive.")
 
 
 def access(policy):

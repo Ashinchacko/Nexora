@@ -114,7 +114,10 @@ def replace_once(text: str, old: str, new: str) -> str:
     return text.replace(old, new, 1)
 
 
-def render_compose(upstream: str, images: dict, port: int, machine_learning: bool, installation: str) -> bytes:
+def render_compose(
+    upstream: str, images: dict, port: int, machine_learning: bool, installation: str,
+    *, model_cache: Path | None = None,
+) -> bytes:
     enabled = services(machine_learning)
     compose = replace_once(upstream, "name: immich\n", f"name: {PROJECT_NAME}\n")
     compose = replace_once(compose, "      - '2283:2283'\n", f"      - '127.0.0.1:{port}:2283'\n")
@@ -128,6 +131,13 @@ def render_compose(upstream: str, images: dict, port: int, machine_learning: boo
         if not separator or not redis_header:
             raise ValueError("Unexpected Immich service layout")
         compose = replace_once(compose + redis_header + remaining, "\nvolumes:\n  model-cache:\n", "")
+    elif model_cache is not None:
+        compose = replace_once(compose, "      - model-cache:/cache\n",
+            "      - type: bind\n"
+            "        source: ${MODEL_CACHE_LOCATION}\n"
+            "        target: /cache\n"
+            "        bind:\n          create_host_path: false\n")
+        compose = replace_once(compose, "\nvolumes:\n  model-cache:\n", "")
 
     compose = replace_once(
         compose,
@@ -177,6 +187,7 @@ def render_compose(upstream: str, images: dict, port: int, machine_learning: boo
 
 def render_env(
     upstream: str, media_path: Path, database_path: Path, machine_learning: bool, timezone: str,
+    *, model_cache: Path | None = None,
 ) -> bytes:
     env = upstream
     for old, new in (
@@ -192,6 +203,8 @@ def render_env(
         ),
     ):
         env = replace_once(env, old, new)
+    if model_cache is not None and machine_learning:
+        env += f"MODEL_CACHE_LOCATION='{model_cache}'\n"
     if not machine_learning:
         env += "IMMICH_CONFIG_MACHINE_LEARNING_ENABLED=false\n"
     return env.encode("utf-8")
@@ -262,16 +275,23 @@ def validate_options(media_path: Path, database_path: Path, port: int, timezone:
 def prepare_release(
     catalog_dir: Path, project_dir: Path, media_path: Path, database_path: Path,
     port: int, machine_learning: bool, timezone: str, installation: str, progress=None,
+    *, model_cache: Path | None = None,
 ) -> None:
     """Prepare immutable project inputs inside the worker's locked project directory."""
     validate_options(media_path, database_path, port, timezone, installation)
+    if model_cache is not None:
+        validate_options(media_path, model_cache, port, timezone, installation)
+        validate_options(database_path, model_cache, port, timezone, installation)
+        if model_cache == project_dir or project_dir in model_cache.parents or model_cache in project_dir.parents:
+            raise ValueError("Immich requires separate configuration and model cache directories")
     info = project_dir.lstat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
             or stat.S_IMODE(info.st_mode) != 0o700):
         raise ValueError("Immich project directory must be private")
     catalog = load_catalog(catalog_dir)
     upstream_compose, upstream_env = (download_asset(catalog["assets"][name]) for name in ASSETS)
-    compose = render_compose(upstream_compose, catalog["images"], port, machine_learning, installation)
+    compose = render_compose(upstream_compose, catalog["images"], port, machine_learning, installation,
+                             model_cache=model_cache)
 
     cleanup_preparation(project_dir, installation)
     env_path, compose_path, password_path = (project_dir / name for name in PROJECT_FILES)
@@ -285,7 +305,7 @@ def prepare_release(
     if existing_password is not None and not re.fullmatch(rb"[0-9a-f]{48}", existing_password):
         raise ValueError("Immich database secret is invalid")
 
-    env = render_env(upstream_env, media_path, database_path, machine_learning, timezone)
+    env = render_env(upstream_env, media_path, database_path, machine_learning, timezone, model_cache=model_cache)
     if existing_env is not None and existing_env != env:
         raise ValueError("Immich project settings unexpectedly changed")
 

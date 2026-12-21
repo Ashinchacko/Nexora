@@ -73,6 +73,25 @@ class FlowTest(Fixture):
         self.assertNotIn("backup", reply["config"])
         self.assertEqual(dump.read_bytes(), b"existing archive")
 
+    def test_one_drive_job_uses_new_layout_and_waits_for_private_access(self):
+        self.job["config"] = worker.options(dict(media=self.root["id"], database=self.root["id"],
+            timezone="Etc/UTC", ml=True, port=2284, layout=2))
+        save(self.worker.job_file, self.job)
+        self.stub(worker.app_ports, "check")
+        verified = self.stub(runtime, "verify_binds")
+        local = self.execute()
+        self.assertEqual(local["state"], "access_required")
+        self.assertEqual(local["config"]["port"], 2284)
+        paths = verified.call_args.args[2]
+        base = self.home / "Applications/Immich"
+        self.assertEqual(paths["config"], base / "config")
+        self.assertEqual(paths["media"], base / "library")
+        self.assertEqual(paths["database"], base / "database")
+        self.assertTrue((paths["config"] / ".env").is_file())
+        self.assertNotIn((paths["config"] / ".db-password").read_text().strip(), json.dumps(local))
+        runtime.access.return_value = "https://immich.example.test"
+        self.assertEqual(self.worker.status(self.worker.load())["state"], "ready")
+
     def test_no_up_after_mount_changes_while_pulling(self):
         def change(project, *args):
             self.calls.append(args)
