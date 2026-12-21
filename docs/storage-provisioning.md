@@ -20,24 +20,22 @@ After acceptance, the systemd worker owns the operation separately from the SSH 
 
 Mounted Btrfs arrays with matching RAID profiles under `/Storage` display the last scrub status, progress, result and reported device error counters. Start and cancel are separately authorized through SSH and sudo. A start runs independently of the phone and uses Btrfs scrub with repair disabled. The filesystem must remain mounted while scrubbing. [Btrfs scrub behavior](https://btrfs.readthedocs.io/en/latest/btrfs-scrub.html)
 
-## Remove standalone storage
-
-Open **System → Storage → Physical Drives** and choose **Remove standalone storage** from the drive menu or details. Review the mount, drive identity, and dependencies. Type the exact storage name and authorize with sudo. The persistent job backs up fstab, unmounts the reviewed storage normally, and removes only its matching UUID-based startup mount entries.
-
-This works for supported whole-drive standalone Btrfs volumes mounted directly under `/Storage`. Active consumers, backup and Snapper configurations, and custom or ambiguous mounts must be resolved before admission. The operation preserves the filesystem, its files and snapshots, and the mount directory. After verification, the drive can be reused through the separate **Wipe drive** action.
-
 ## Wipe an unused physical drive
 
 Under **Physical Drives**, choose **Wipe drive** for an eligible drive with existing signatures. Review the device path, serial number, and detected signatures. Type the exact device path and authorize using the existing sudo dialog. The persistent job clears filesystem signatures on the reviewed partitions before clearing the whole-drive signatures and partition table. Wipe completes without creating a replacement filesystem or mount.
 
 The operation makes existing files inaccessible and clears only signatures. It does not overwrite the full drive for secure disposal. Mounted drives, protected partitions, registered backup disks and existing RAID members remain blocked. If a wipe stops after the first write, the drive stays reserved for administrator review. [wipefs manual](https://man.archlinux.org/man/wipefs.8.en)
 
-## Delete a Btrfs RAID array
+## Delete a RAID array or standalone storage
 
-In **System → Storage → RAID Arrays**, open an array’s menu and choose **Delete RAID array** to request a fresh review. The review shows the mounted filesystem, UUID, capacity, member devices, local snapshots and known dependencies. Eligibility requires a supported whole-drive Btrfs RAID 0, RAID 1, or RAID 10 mounted directly under `/Storage` with matching data and metadata profiles and all members present, including supported one-drive RAID 0 and odd-count RAID 10 arrays. Stop or move the listed consumers and resolve any backup repository, custom mount configuration or active maintenance before proceeding. Review blockers are displayed even when the server cannot issue an authorization fingerprint.
+Open **System → Storage** and choose **Delete RAID** or **Delete storage** from the relevant card. Select **Check storage** and authenticate with the administrator password. The dedicated SSH helper performs a read-only check from the host mount namespace. It checks whole-drive device identities, mount and bind use, running processes, rootless Podman definitions, systemd mounts, backup jobs, and Snapper. Protected, active, ambiguous, or unverified storage stays blocked.
 
-Type the exact array name and acknowledge data loss in Android. Authorize with the Linux sudo dialog on the Storage screen. The request binds the exact-name confirmation to this array and review. The worker validates the fresh proof and jobs under the shared locks. It records recovery copies of the mount and local backup configuration, retires the reviewed schedules and mount entries, and removes the Btrfs signatures from the verified members. Mounts are unmounted normally, and the member operation uses an exclusive lock without a force option. Physical sanitization is a separate operation. [Filesystem signature removal](https://github.com/util-linux/util-linux/blob/master/misc-utils/wipefs.8.adoc) · [Btrfs device handling](https://btrfs.readthedocs.io/en/latest/btrfs-device.html)
+Review the verified summary and choose the destructive action to submit the job. The second authorization uses the same pinned SSH and sudo mechanism. The first check only issues a short-lived, boot-bound inspection ticket for the enrolled account and exact filesystem proof. It does not submit a job. A new confirmation is required after the review expires or the storage changes.
 
-The accepted job survives SSH disconnects. Storage shows its completed stages and separately lists drives whose signatures were verified clear. A partial or interrupted job requires administrator review of its saved records and the affected drives. Restoring mount configuration alone cannot recover removed signatures or restore data. The one-time job is never replayed.
+The worker takes the existing storage and backup locks, rechecks dependencies and exact device identities, then retires the applicable startup mounts and local Snapper configuration. It unmounts normally and removes only the verified Btrfs signatures. Deletion makes existing files and snapshots inaccessible. It does not securely erase the physical data.
+
+An accepted job survives SSH disconnects and app closure. Returning to Storage resumes the original operation by ID. Failed or interrupted jobs remain available for review. Android refreshes storage inventory after a successful operation. A partial job is never replayed. The root-owned records and mount configuration backups remain in `/var/lib/nexora-storage-provision`.
+
+Run the standalone installer command above again with the same enrolled account to upgrade an existing installation. Fresh installations can select the optional storage management setup in the main installer. The standalone installer replaces the same helper modules and units, refreshes the report, and does not change the HTTPS service or sudo policy. Older clients can still use their existing mount-only standalone removal operation.
 
 Non-destructive import of existing formatted drives remains pending. The standalone helper supports immediate children of `/Storage` with required boot mounts. Newly created volumes are available through the live Files mount inventory and the recorded writable path.

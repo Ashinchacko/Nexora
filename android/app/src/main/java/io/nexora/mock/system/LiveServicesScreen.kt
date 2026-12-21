@@ -12,17 +12,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import io.nexora.mock.R
 import io.nexora.mock.auth.ApiFailure
 import io.nexora.mock.design.*
 import io.nexora.mock.home.DashGlyph
 import io.nexora.mock.home.DashIcon
-import java.time.Duration
 import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -32,6 +29,7 @@ internal data class ServicesUi(val units: List<LiveUnit> = emptyList(), val load
 internal data class LiveUnit(
     val id: String, val description: String, val load: String, val active: String, val sub: String,
     val file: String, val status: String, val pid: Long?, val since: Instant?, val actions: List<String>,
+    val completed: Boolean, val logsAvailable: Boolean,
 )
 
 internal fun decodeServices(data: JSONObject): List<LiveUnit> {
@@ -45,11 +43,12 @@ internal fun decodeServices(data: JSONObject): List<LiveUnit> {
             row.getString("status"), row.optLong("main_pid").takeIf { it > 0 },
             row.optLong("activated_at").takeIf { it > 0 }?.let(Instant::ofEpochSecond),
             List(actions?.length() ?: 0) { actions!!.getString(it) }.filter { it in commands },
+            row.optBoolean("completed"), row.optBoolean("logs_available"),
         )
     }.also { require(it.distinctBy(LiveUnit::id).size == it.size) }
 }
 
-private val commands = setOf("start", "stop", "restart", "reload")
+private val commands = setOf("start", "stop", "restart")
 private val filters = listOf("All", "Running", "Failed", "Stopped")
 private val sorts = listOf("Name ↑", "Name ↓", "Status")
 private val transitional = setOf("activating", "deactivating", "reloading", "refreshing")
@@ -69,8 +68,12 @@ internal fun serviceResults(units: List<LiveUnit>, filter: String, query: String
 @Composable
 internal fun LiveServicesScreen(
     state: ServicesUi, modifier: Modifier, selected: String?, failedOnly: Boolean,
-    onInspect: (String) -> Unit, onAction: suspend (String, String) -> Unit,
+    onInspect: (String) -> Unit, onAction: suspend (String, String) -> Unit, onLoadLogs: suspend (String) -> JSONObject,
 ) {
+    if (selected != null) {
+        ServiceLogsScreen(selected, onLoadLogs, modifier)
+        return
+    }
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(if (failedOnly) "Failed" else "All") }
     var sort by rememberSaveable { mutableStateOf(sorts.first()) }
@@ -117,17 +120,15 @@ internal fun LiveServicesScreen(
     LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         if (result.isNotEmpty()) item { MetricLabel(result) }
-        if (selected == null) {
-            item { Text("Services", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) }
-            item { NexoraSegments(filters, filters.indexOf(filter), { filter = filters[it] }) }
-            item { NexoraSearchBar(query, { query = it }, prompt = "Search services") }
-            item {
-                Box {
-                    MotionOutlinedButton(onClick = { sortOpen = true }) { Text("Sort: $sort ▾") }
-                    DropdownMenu(sortOpen, { sortOpen = false }) {
-                        sorts.forEach { option ->
-                            DropdownMenuItem(text = { Text(option) }, onClick = { sort = option; sortOpen = false })
-                        }
+        item { Text("Services", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) }
+        item { NexoraSegments(filters, filters.indexOf(filter), { filter = filters[it] }) }
+        item { NexoraSearchBar(query, { query = it }, prompt = "Search services") }
+        item {
+            Box {
+                MotionOutlinedButton(onClick = { sortOpen = true }) { Text("Sort: $sort ▾") }
+                DropdownMenu(sortOpen, { sortOpen = false }) {
+                    sorts.forEach { option ->
+                        DropdownMenuItem(text = { Text(option) }, onClick = { sort = option; sortOpen = false })
                     }
                 }
             }
@@ -135,10 +136,7 @@ internal fun LiveServicesScreen(
         val problem = state.error ?: if (state.loading) "Loading services…" else null
         if (problem != null) {
             item { Text(problem) }
-        } else if (selected != null) {
-            val unit = state.units.find { it.id == selected }
-            if (unit == null) item { Text("Service unavailable") }
-            else item { UnitDetails(unit, busy, request) }
+
         } else {
             val units = serviceResults(state.units, filter, query, sort)
             item { Text("${units.size} shown", style = MaterialTheme.typography.labelMedium) }
@@ -154,7 +152,7 @@ internal fun LiveServicesScreen(
     unit: LiveUnit, busy: Boolean, modifier: Modifier, onInspect: (String) -> Unit, onAction: (String, String) -> Unit,
 ) {
     var menu by remember(unit.id) { mutableStateOf(false) }
-    ShadedCard(onClick = { onInspect(unit.id) }, modifier = modifier.fillMaxWidth()) {
+    ShadedCard(modifier.fillMaxWidth()) {
         Row(Modifier.padding(start = 10.dp, top = 8.dp, end = 2.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
             Box(Modifier.size(36.dp).shadedSurface(RoundedCornerShape(10.dp), elevated = true),
@@ -163,21 +161,24 @@ internal fun LiveServicesScreen(
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(unit.id, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Text(unit.description.ifBlank { "Description unavailable" }, style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 UnitStatus(unit)
+                when (unit.file) {
+                    "enabled", "enabled-runtime" -> MetricLabel("Starts at boot".takeIf { unit.file == "enabled" } ?: "Enabled for this session")
+                    "disabled" -> MetricLabel("Startup disabled")
+                    "masked", "masked-runtime" -> MetricLabel("Startup blocked")
+                }
             }
             Box {
-                MotionIconButton(enabled = !busy, onClick = { menu = true }) {
+                MotionIconButton(enabled = !busy && (unit.actions.isNotEmpty() || unit.logsAvailable), onClick = { menu = true }) {
                     Icon(painterResource(R.drawable.ic_more), "Actions for ${unit.id}", Modifier.size(18.dp).graphicsLayer { rotationZ = 90f })
                 }
                 DropdownMenu(menu, { menu = false }) {
-                    DropdownMenuItem(text = { Text("View details") }, onClick = { menu = false; onInspect(unit.id) })
                     unit.actions.forEach { action ->
                         DropdownMenuItem(text = { Text(action.replaceFirstChar(Char::uppercaseChar)) },
                             onClick = { menu = false; onAction(unit.id, action) })
                     }
-                    if (unit.actions.isEmpty()) DropdownMenuItem(text = { Text("Read only") }, enabled = false, onClick = {})
+                    if (unit.logsAvailable) DropdownMenuItem(text = { Text("View logs") },
+                        onClick = { menu = false; onInspect(unit.id) })
                 }
             }
         }
@@ -185,11 +186,11 @@ internal fun LiveServicesScreen(
 }
 
 @Composable private fun UnitStatus(unit: LiveUnit) {
-    val label = when (unit.status) {
+    val label = if (unit.completed) "Completed" else when (unit.status) {
         "running" -> "● Running"
         "stopped" -> "○ Stopped"
         "failed" -> "! Failed"
-        "active_exited" -> "Active (exited)"
+        "active_exited" -> "Active"
         else -> unit.status.replaceFirstChar(Char::uppercaseChar)
     }
     val color = when (unit.status) {
@@ -203,35 +204,48 @@ internal fun LiveServicesScreen(
     }
 }
 
-@Composable private fun UnitDetails(unit: LiveUnit, busy: Boolean, onAction: (String, String) -> Unit) {
-    var tab by rememberSaveable(unit.id) { mutableIntStateOf(0) }
-    Text(unit.id, style = MaterialTheme.typography.titleLarge)
-    UnitStatus(unit)
-    NexoraSegments(listOf("Overview", "Logs"), tab, { tab = it })
-    if (tab == 1) {
-        Text("Service logs unavailable. The server does not expose journal access.")
-        return
-    }
-    ShadedCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(unit.description.ifBlank { "Description unavailable" })
-            MetricLabel("Load state · ${unit.load.ifBlank { "Unavailable" }}")
-            MetricLabel("Active state · ${unit.active.ifBlank { "Unavailable" }}")
-            MetricLabel("Substate · ${unit.sub.ifBlank { "Unavailable" }}")
-            MetricLabel("Startup · ${unit.file.ifBlank { "Unavailable" }}")
-            MetricLabel("PID · ${unit.pid ?: "Unavailable"}")
-            val stamp = unit.since?.let {
-                DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault()).format(it)
-            }
-            MetricLabel("Activated · ${stamp ?: "Unavailable"}")
-            val minutes = unit.since?.let { Duration.between(it, Instant.now()).toMinutes().coerceAtLeast(0) }
-            MetricLabel("Runtime · ${minutes?.let { "${it / 60}h ${it % 60}m" } ?: "Unavailable"}")
+@Composable
+private fun ServiceLogsScreen(id: String, onLoad: suspend (String) -> JSONObject, modifier: Modifier) {
+    var request by rememberSaveable(id) { mutableIntStateOf(0) }
+    var lines by remember(id) { mutableStateOf<List<String>?>(null) }
+    var error by remember(id) { mutableStateOf<String?>(null) }
+    var truncated by remember(id) { mutableStateOf(false) }
+    var loading by remember(id) { mutableStateOf(true) }
+    LaunchedEffect(id, request) {
+        loading = true
+        error = null
+        try {
+            val response = onLoad(id)
+            lines = response.getString("text").takeIf(String::isNotBlank)?.lines().orEmpty()
+            truncated = response.optBoolean("truncated")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            lines = null
+            truncated = false
+            error = "Logs are unavailable for this service."
+        } finally {
+            loading = false
         }
     }
-    if (unit.actions.isEmpty()) MetricLabel("Runtime management unavailable for this unit")
-    unit.actions.forEach { action ->
-        MotionOutlinedButton(onClick = { onAction(unit.id, action) }, enabled = !busy) {
-            Text(action.replaceFirstChar(Char::uppercaseChar))
+    LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Service logs", style = MaterialTheme.typography.headlineSmall)
+                    MetricLabel(id)
+                }
+                MotionTextButton(enabled = !loading, onClick = { request++ }) { Text("Refresh") }
+            }
+        }
+        if (loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        error?.let { message -> item { Text(message) } }
+        if (truncated) item { MetricLabel("Showing recent entries") }
+        lines?.let { log ->
+            if (log.isEmpty()) item { MetricLabel("No log entries") }
+            items(log) { line ->
+                Text(line, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 }

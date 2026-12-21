@@ -1,3 +1,5 @@
+@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+
 package io.nexora.mock.terminal
 
 import androidx.compose.foundation.background
@@ -33,7 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.connectbot.terminal.ModifierManager
 import org.connectbot.terminal.SelectionController
-import org.connectbot.terminal.Terminal
+import org.connectbot.terminal.TerminalWithAccessibility
 import org.connectbot.terminal.TerminalEmulator
 import org.connectbot.terminal.TerminalEmulatorFactory
 import org.connectbot.terminal.VTermKey
@@ -55,6 +57,7 @@ internal class TerminalBuffer(
         private set
 
     internal var selection: SelectionController? = null
+    internal var clipboardSelection by mutableStateOf<TerminalRange?>(null)
 
     fun append(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset) {
         if (length > 0 && !closed) emulator?.writeInput(bytes, offset, length)
@@ -65,18 +68,11 @@ internal class TerminalBuffer(
         if (!closed) emulator?.writeInput(byteArrayOf(27, 91, 51, 74))
     }
 
-    fun copySelection(): Boolean = !closed && selection?.copySelection()?.isNotEmpty() == true
-
-    /** Paste through libvterm so shells that request bracketed paste receive correct framing. */
+    /** Only editable input is sent. Clipboard bytes cannot submit a line or send a control key. */
     fun paste(text: String): Boolean {
-        if (text.isEmpty() || text.length > 65_536 || text.any { it.isISOControl() && it !in "\t\r\n" }) {
-            return false
-        }
+        if (text.isEmpty() || text.any(Char::isISOControl)) return false
         val active = emulator?.takeUnless { closed } ?: return false
-        // Leave final submission to the user, including when bracketed paste is inactive.
-        val content = text.replace("\r\n", "\n").replace('\r', '\n').trimEnd('\n')
-        if (content.isEmpty()) return false
-        active.pasteText(content)
+        active.pasteText(text)
         return true
     }
 
@@ -87,6 +83,7 @@ internal class TerminalBuffer(
     override fun close() {
         closed = true
         selection = null
+        clipboardSelection = null
         emulator = null
     }
 }
@@ -135,21 +132,24 @@ internal fun TerminalSurface(
     }
     Column(modifier.background(Color.Black)) {
         Box(Modifier.weight(1f).fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = 4.dp)) {
-            Terminal(
-                terminalEmulator = emulator,
-                modifier = Modifier.fillMaxSize(),
-                initialFontSize = 12.sp,
-                backgroundColor = Color.Black,
-                foregroundColor = Color(0xFFF4F4F4),
-                selectionBackgroundColor = Color(0xFFBDBDBD),
-                selectionForegroundColor = Color.Black,
-                keyboardEnabled = enabled,
-                showSoftKeyboard = false,
-                onTerminalTap = { if (enabled) keyboard.show() },
-                modifierManager = modifiers,
-                onSelectionControllerAvailable = { buffer.selection = it },
-                onPasteRequest = { if (enabled) onPasteRequest() },
-            )
+            SelectableTerminal(buffer, enabled, onPasteRequest) { viewport, receiveScroll ->
+                TerminalWithAccessibility(
+                    terminalEmulator = emulator,
+                    modifier = viewport,
+                    initialFontSize = 12.sp,
+                    minFontSize = 12.sp,
+                    maxFontSize = 12.sp,
+                    backgroundColor = Color.Black,
+                    foregroundColor = Color(0xFFF4F4F4),
+                    keyboardEnabled = enabled,
+                    showSoftKeyboard = false,
+                    onTerminalTap = { if (enabled) keyboard.show() },
+                    modifierManager = modifiers,
+                    onSelectionControllerAvailable = { buffer.selection = it },
+                    onScrollControllerAvailable = receiveScroll,
+                    onPasteRequest = { if (enabled) onPasteRequest() },
+                )
+            }
         }
         BoxWithConstraints(Modifier.fillMaxWidth().background(Color(0xFF101010))) {
             val keyWidth = (maxWidth / 8).coerceAtLeast(48.dp)

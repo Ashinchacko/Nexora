@@ -3,6 +3,7 @@ package nexora
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -78,11 +79,48 @@ func TestServiceActionConstraints(t *testing.T) {
 func TestServiceEndpointsRequireAuthentication(t *testing.T) {
 	a := &api{}
 	handler := a.routes()
-	for method, path := range map[string]string{"GET": "/api/v1/services", "POST": "/api/v1/services/local-test-worker.service/actions"} {
+	for _, route := range [][2]string{{"GET", "/api/v1/services"}, {"GET", "/api/v1/services/local-test-worker.service/logs"}, {"POST", "/api/v1/services/local-test-worker.service/actions"}} {
+		method, path := route[0], route[1]
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, httptest.NewRequest(method, path, nil))
 		if w.Code != 401 {
 			t.Fatalf("%s %s returned %d", method, path, w.Code)
 		}
+	}
+}
+
+func TestCompletedOneshotRequiresSuccessfulExecution(t *testing.T) {
+	for _, tc := range []struct {
+		kind, active, sub, result, exit string
+		completed                       bool
+	}{
+		{"oneshot", "inactive", "dead", "success", "512", true},
+		{"oneshot", "active", "exited", "success", "512", true},
+		{"oneshot", "inactive", "dead", "success", "0", false},
+		{"oneshot", "failed", "failed", "exit-code", "512", false},
+		{"simple", "inactive", "dead", "success", "512", false},
+	} {
+		u := unitFields(serviceUnit{}, map[string]string{
+			"Type": tc.kind, "ActiveState": tc.active, "SubState": tc.sub,
+			"Result": tc.result, "ExecMainExitTimestampMonotonic": tc.exit,
+		})
+		if u.Completed != tc.completed {
+			t.Errorf("%+v: got completed = %v", tc, u.Completed)
+		}
+	}
+}
+
+func TestServiceLogReadIsBounded(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "service-log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err = file.WriteString(strings.Repeat("x", maxServiceLog) + "\nlatest\x00 line\n"); err != nil {
+		t.Fatal(err)
+	}
+	got, truncated, err := readServiceLog(file)
+	if err != nil || !truncated || got != "latest line\n" {
+		t.Fatalf("unexpected log tail: %q, %v, %v", got, truncated, err)
 	}
 }

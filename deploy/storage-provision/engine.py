@@ -37,6 +37,7 @@ DEVICE = re.compile(r"/dev/(?:sd[a-z]+|hd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+|xvd[a
 PURPOSES = {"general", "temporary", "application", "media", "backup", "custom"}
 PROFILE = {"single": "dup", "raid0": "raid0", "raid1": "raid1", "raid10": "raid10"}
 ACTIVE = {"queued", "running"}
+DELETION_REVIEW_TTL = 180_000
 
 
 def require(condition, description):
@@ -207,6 +208,14 @@ def unfinished_wipe_drives(jobs):
             and job["status"] != "succeeded" and job.get("erase_started")}
 
 
+def public_deletion_review(review):
+    fields = ("uuid", "name", "profile", "mount", "mounts", "total_bytes", "used_bytes",
+              "subvolume_count", "snapshot_count", "dependencies", "blockers", "review_id", "fstab_mounts")
+    return {**{key: review[key] for key in fields if key in review},
+            "members": [{key: member[key] for key in ("path", "model", "serial", "size_bytes")}
+                        for member in review.get("members", [])]}
+
+
 def publish(*, scan=False):
     group = grp.getgrnam("nexora-storage-provision").gr_gid
     safe_directory(RUNTIME, 0o750, group)
@@ -230,15 +239,7 @@ def publish(*, scan=False):
             try:
                 from decommission_inventory import review_arrays
                 candidates = review_arrays()
-                # Worker-only proofs remain in the root-owned job record.
-                fields = ("uuid", "name", "profile", "mount", "mounts", "total_bytes", "used_bytes",
-                          "subvolume_count", "snapshot_count", "dependencies", "blockers", "review_id")
-                data["deletion_candidates"] = [
-                    {**{key: candidate[key] for key in fields if key in candidate},
-                      "members": [{key: member[key] for key in ("path", "model", "serial", "size_bytes")}
-                                 for member in candidate.get("members", [])]}
-                    for candidate in candidates
-                ]
+                data["deletion_candidates"] = [public_deletion_review(candidate) for candidate in candidates]
             except (StorageError, OSError, ValueError, LookupError, subprocess.SubprocessError):
                 data["deletion_candidates"] = []
         except (StorageError, OSError, ValueError, KeyError) as exc:
@@ -258,6 +259,7 @@ def publish(*, scan=False):
         if drive["id"] in uncertain_wipes:
             drive["reasons"] = [*drive["reasons"][:15], "An unfinished drive wipe requires administrator review."]
     data.update(version=1, account=account().pw_name, auth_background=True, wipe_drive=True, remove_standalone=True,
+                deletion_preflight=True,
                 unavailable_names=sorted(unavailable_names, key=lambda value: (value.casefold(), value))[:256],
                 jobs=[{key: job[key] for key in visible if key in job} for job in jobs[:24]])
     atomic(RUNTIME / "status.json", data, group=group, mode=0o640)
@@ -426,7 +428,11 @@ def submit(payload, *, background=False):
     require(sys.stdin.isatty() != background and os.environ.get("SUDO_USER") == user.pw_name
             and os.environ.get("SUDO_UID") == str(user.pw_uid), "Authorize with interactive sudo as the enrolled account.")
     request = decode_request(payload)
-    if isinstance(request, dict) and ("delete" in request or "remove" in request):
+    if isinstance(request, dict) and "inspect_delete" in request:
+        require(background, "Storage inspection requires dedicated SSH authorization.")
+        inspect_deletion(request, user.pw_name)
+        return
+    if isinstance(request, dict) and ("delete" in request or "remove" in request or "delete_storage" in request):
         submit_delete(request, user.pw_name, background=background)
         return
     if isinstance(request, dict) and "scrub" in request:
@@ -540,10 +546,62 @@ def work_wipe(job, progress, save):
     return 0 if job["status"] == "succeeded" else 1
 
 
+def require_host_mount_namespace():
+    own = os.stat("/proc/self/ns/mnt")
+    host = os.stat("/proc/1/ns/mnt")
+    require((own.st_dev, own.st_ino) == (host.st_dev, host.st_ino),
+            "The storage helper cannot see the host mount namespace.")
+
+
+def deletion_ticket_path(token):
+    return STATE / f"{token}.review"
+
+
+def inspect_deletion(request, username):
+    from decommission_inventory import inspect_array
+    from pool import _uuid
+
+    require(request.keys() == {"inspect_delete"}, "Invalid storage inspection request.")
+    fsid = _uuid(request["inspect_delete"])
+    require_host_mount_namespace()
+    token = uuid.uuid4().hex
+    with acquire(LOCK):
+        require(not any(job["status"] in ACTIVE for job in map(observed_status, existing_jobs())),
+                "Wait for the active storage operation to finish.")
+        try:
+            review = inspect_array(fsid, delete_standalone=True)
+        except (StorageError, OSError, ValueError, LookupError, subprocess.SubprocessError) as exc:
+            print("Storage inspection failed: " + clean(exc, 350), file=sys.stderr)
+            review = {"uuid": fsid, "blockers": [clean(exc, 200)]}
+        if not review["blockers"]:
+            now = stamp()
+            entries = list(STATE.glob("*.review"))
+            for path in entries:
+                if path.is_file() and now - int(path.stat().st_mtime * 1000) > DELETION_REVIEW_TTL:
+                    path.unlink()
+            require(sum(path.exists() for path in entries) < 64, "Too many pending storage reviews.")
+            atomic(deletion_ticket_path(token), {"account": username, "uuid": fsid,
+                   "review_id": review["review_id"], "boot": boot_id(), "at": now}, replace=False)
+        else:
+            token = None
+    print(json.dumps({"ticket": token, "review": public_deletion_review(review)}, separators=(",", ":")))
+
+
+def delete_action(request):
+    if "delete_storage" in request:
+        return "delete_storage"
+    return "remove" if "remove" in request else "delete"
+
+
 def validate_delete_request(request, *, background=False):
-    action = "remove" if "remove" in request else "delete"
+    action = delete_action(request)
     fields = {"id", action, "review", "reviewed_at"}
-    require((action == "delete" or background) and request.keys() == (fields | {"confirm"} if background else fields),
+    allowed = fields | {"confirm"} if background else fields
+    if action == "delete_storage":
+        allowed |= {"ticket"}
+        require(background and isinstance(request.get("ticket"), str) and ID.fullmatch(request["ticket"]),
+                "A fresh administrator inspection is required.")
+    require((action == "delete" or background) and request.keys() == allowed,
             "Invalid storage removal request.")
     identifier, fsid, token = request["id"], request[action], request["review"]
     require(isinstance(identifier, str) and ID.fullmatch(identifier)
@@ -559,28 +617,50 @@ def submit_delete(request, username, *, background=False):
 
     identifier, fsid, token = validate_delete_request(request, background=background)
     require(not state_path(identifier).exists(), "This operation was already submitted. Read its original status.")
-    operation = "remove" if "remove" in request else "delete"
-    review = inspect_array(fsid)
-    require((operation == "remove") == (review["profile"] == "single"),
-            "This operation does not match the reviewed Btrfs profile.")
-    require(review.get("review_id") == token and not review.get("blockers"),
-            "The storage volume or its dependencies changed. Return to Storage for a fresh review.")
-    if background:
-        require(request["confirm"] == review["name"], "Type the exact reviewed array name to confirm deletion.")
-    else:
-        print(f"Delete {clean(review['name'])} · {clean(review['profile'])} · {clean(review['mount'])} · {fsid}")
-        for member in review["members"]:
-            print(f"  {member['path']} · {clean(member['model'])} · serial {clean(member['serial'])}")
-        print(f"Files, subvolumes and local snapshots will lose normal access. "
-              f"{review.get('snapshot_count', 0)} local snapshot(s) recorded.")
-        print("This removes Btrfs signatures. It does not securely erase the physical data.")
-        for dependency in review.get("dependencies", []):
-            print("  " + clean(dependency))
-        require(input(f"Type {clean(review['name'])} to authorize this deletion: ") == review["name"],
-                "RAID deletion was cancelled.")
+    action = delete_action(request)
+    operation = "delete" if action == "delete_storage" else action
+    verified_delete = action == "delete_storage"
+    if verified_delete:
+        require_host_mount_namespace()
+
+    def inspect():
+        if verified_delete:
+            return inspect_array(fsid, delete_standalone=True)
+        return inspect_array(fsid)
+
+    review = None
+    if not verified_delete:
+        review = inspect()
+        require((operation == "remove") == (review["profile"] == "single"),
+                "This operation does not match the reviewed Btrfs profile.")
+        require(review.get("review_id") == token and not review.get("blockers"),
+                "The storage volume or its dependencies changed. Return to Storage for a fresh review.")
+        if background:
+            require(request["confirm"] == review["name"], "Type the exact reviewed array name to confirm deletion.")
+        else:
+            print(f"Delete {clean(review['name'])} · {clean(review['profile'])} · {clean(review['mount'])} · {fsid}")
+            for member in review["members"]:
+                print(f"  {member['path']} · {clean(member['model'])} · serial {clean(member['serial'])}")
+            print(f"Files, subvolumes and local snapshots will lose normal access. "
+                  f"{review.get('snapshot_count', 0)} local snapshot(s) recorded.")
+            print("This removes Btrfs signatures. It does not securely erase the physical data.")
+            for dependency in review.get("dependencies", []):
+                print("  " + clean(dependency))
+            require(input(f"Type {clean(review['name'])} to authorize this deletion: ") == review["name"],
+                    "RAID deletion was cancelled.")
     with acquire(LOCK):
         validate_delete_request(request, background=background)
         require(not state_path(identifier).exists(), "This operation was already submitted. Read its original status.")
+        ticket_path = None
+        if action == "delete_storage":
+            ticket_path = deletion_ticket_path(request["ticket"])
+            try:
+                ticket = json.loads(read_root_file(ticket_path, 4096))
+            except FileNotFoundError as exc:
+                raise StorageError("The administrator inspection expired or was already used.") from exc
+            require(ticket["account"] == username and ticket["uuid"] == fsid and ticket["review_id"] == token
+                    and ticket["boot"] == boot_id() and 0 <= stamp() - ticket["at"] <= DELETION_REVIEW_TTL,
+                    "The administrator inspection expired or does not match this storage.")
         for existing in map(observed_status, existing_jobs()):
             require(existing["status"] not in ACTIVE, "Wait for the active storage operation to finish.")
             prior_operation = existing.get("operation")
@@ -588,15 +668,19 @@ def submit_delete(request, username, *, background=False):
                 prior_operation == "remove" and existing["status"] != "succeeded")
             require(not (prior_change_pending and existing.get("uuid") == fsid and existing.get("change_started")),
                     "An earlier operation changed this storage. Review its record before continuing.")
-        reviewed = inspect_array(fsid)
-        require(reviewed.get("review_id") == token and reviewed["profile"] == review["profile"]
-                and reviewed["name"] == review["name"] and not reviewed.get("blockers"),
+        reviewed = inspect()
+        require(reviewed.get("review_id") == token and not reviewed.get("blockers") and
+                (review is None or reviewed["profile"] == review["profile"] and reviewed["name"] == review["name"]),
                 "The storage volume or its dependencies changed before admission.")
+        if verified_delete:
+            require(request["confirm"] == reviewed["name"], "Confirm the exact reviewed storage.")
         record = {"id": identifier, "operation": operation, "uuid": fsid, "fsid": fsid, "account": username,
                   "name": reviewed["name"], "target": reviewed["mount"], "profile": reviewed["profile"],
-                  "review": reviewed, "status": "queued", "stage": "validation", "completed": [], "released": [],
+                  "review": reviewed, "verified_delete": action == "delete_storage", "status": "queued", "stage": "validation", "completed": [], "released": [],
                   "boot": boot_id(), "created": stamp(), "updated": stamp(), "change_started": False, "erase_started": False}
         require(len(json.dumps(record, ensure_ascii=True)) < 26_000, "The RAID review exceeds the durable job limit.")
+        if ticket_path is not None:
+            ticket_path.unlink()
         queue_job(record)
     announce_job(identifier, background, "Storage removal job" if operation == "remove" else "RAID deletion job")
 
@@ -606,6 +690,8 @@ def work_delete(job, progress, save):
 
     try:
         require(account().pw_name == job["account"], "Storage provisioning enrollment changed.")
+        if job.get("verified_delete"):
+            require_host_mount_namespace()
         run_job(job, progress, save)
         require(job["released"] == [member["path"] for member in job["review"]["members"]],
                 "The deletion did not verify every reviewed member.")

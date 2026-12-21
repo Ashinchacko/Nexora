@@ -39,7 +39,7 @@ class DecommissionImages(unittest.TestCase):
             root = Path(scratch).resolve()
             members = [scratch_member(root, f"member-{number}.img") for number in range(count)]
             independent = scratch_member(root, "independent-backup.img")
-            command(MKFS, "-K", "-d", profile, "-m", profile, "-L", "Removal_Fixture", "--", *members)
+            command(MKFS, "-K", "-d", profile, "-m", "dup" if profile == "single" else profile, "-L", "Removal_Fixture", "--", *members)
             command(MKFS, "-K", "-d", "single", "-m", "dup", "-L", "Independent_Fixture", "--", independent)
             independent_uuid = filesystem_uuid(independent)
             old_uuid = filesystem_uuid(members[0])
@@ -65,15 +65,18 @@ class DecommissionImages(unittest.TestCase):
             self.assertEqual(filesystem_uuid(independent), independent_uuid)
 
             # Reinitialize without force to verify the signatures no longer block formatting.
-            command(MKFS, "-K", "-d", profile, "-m", profile, "-L", "Reused_Fixture", "--", *members)
+            command(MKFS, "-K", "-d", profile, "-m", "dup" if profile == "single" else profile, "-L", "Reused_Fixture", "--", *members)
             new_uuid = filesystem_uuid(members[0])
             self.assertTrue(new_uuid)
             self.assertNotEqual(new_uuid, old_uuid)
             for path in members:
                 self.assertEqual(filesystem_uuid(path), new_uuid)
             tree = command(BTRFS, "inspect-internal", "dump-tree", "--noscan", "-t", "chunk", *members).stdout
-            self.assertRegex(tree, r"type\s+DATA\|" + re.escape(profile.upper()) + r"\s")
+            self.assertRegex(tree, r"type\s+DATA\|" + re.escape(profile if profile == "single" else profile.upper()) + r"\s")
             self.assertEqual(filesystem_uuid(independent), independent_uuid)
+
+    def test_standalone_signature_removal_leaves_unrelated_image(self):
+        self.check_retirement("single", 1)
 
     def test_release_and_reinitialize_raid0(self):
         for count in (1, 2):

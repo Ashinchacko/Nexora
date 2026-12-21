@@ -52,7 +52,8 @@ internal data class RaidDeletionReview(
     val uuid: String, val name: String, val profile: String, val mount: String, val mounts: List<String>,
     val members: List<RaidDeletionMember>, val totalBytes: Long?, val usedBytes: Long?, val snapshotCount: Long?,
     val dependencies: List<String>, val blockers: List<String>, val reviewId: String,
-    val subvolumeCount: Long? = null,
+    val subvolumeCount: Long? = null, val inspectionTicket: String? = null,
+    val startupMounts: List<String> = emptyList(),
 ) {
     val standalone get() = profile == "single"
     val ready get() = revisionPattern.matches(reviewId) && blockers.isEmpty() && mount in mounts &&
@@ -65,10 +66,11 @@ internal data class RaidDeletionReview(
 
     fun encode(id: String, serverAt: Long): String {
         require(ready) { "A verified, unblocked deletion review is required." }
-        val action = if (standalone) "remove" else "delete"
+        val action = if (inspectionTicket != null) "delete_storage" else if (standalone) "remove" else "delete"
         val body = JSONObject().put("id", id).put(action, uuid).put("review", reviewId)
-            .put("reviewed_at", serverAt).put("confirm", name).toString()
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(body.toByteArray(Charsets.UTF_8))
+            .put("reviewed_at", serverAt).put("confirm", name)
+        inspectionTicket?.let { body.put("ticket", it) }
+        return encodeStorageRequest(body)
     }
 }
 
@@ -112,6 +114,9 @@ internal data class ProvisionState(
     val fresh: Boolean = false, val loading: Boolean = false, val error: String? = null,
     val loaded: Boolean = false, val authBackground: Boolean = false, val wipeDrive: Boolean = false,
     val removeStandalone: Boolean = false,
+    val deletionPreflightAvailable: Boolean = false,
+    val verifiedDeletion: RaidDeletionReview? = null, val inspectingDeletion: Boolean = false,
+    val deletionError: String? = null,
     val account: String? = null, val serverAt: Long = 0L,
     val arrays: List<ProvisionArrayHealth> = emptyList(),
     val deletionReviews: List<RaidDeletionReview> = emptyList(),
@@ -142,6 +147,9 @@ private fun JSONObject.values(key: String, max: Int): List<String> {
     return List(array.length()) { i -> array.getString(i) }
 }
 
+private fun encodeStorageRequest(body: JSONObject): String =
+    Base64.getUrlEncoder().withoutPadding().encodeToString(body.toString().toByteArray(Charsets.UTF_8))
+
 private fun JSONObject.deletionReview(): RaidDeletionReview {
     val members = getJSONArray("members")
     require(members.length() <= 32)
@@ -158,7 +166,8 @@ private fun JSONObject.deletionReview(): RaidDeletionReview {
         getString("name").also { require(it.isNotBlank() && it.length <= 256) },
         optString("profile"), getString("mount").also { require(mountPattern.matches(it)) }, values("mounts", 32),
         drives, number("total_bytes"), number("used_bytes"), number("snapshot_count"),
-        values("dependencies", 64), blockers, fingerprint, number("subvolume_count"))
+        values("dependencies", 64), blockers, fingerprint, number("subvolume_count"),
+        startupMounts = if (has("fstab_mounts")) values("fstab_mounts", 32) else emptyList())
 }
 
 internal fun decodeProvisionReport(body: JSONObject, username: String): ProvisionState {
@@ -198,6 +207,7 @@ internal fun decodeProvisionReport(body: JSONObject, username: String): Provisio
         authBackground = body.opt("auth_background") == true,
         wipeDrive = body.opt("wipe_drive") == true,
         removeStandalone = body.opt("remove_standalone") == true,
+        deletionPreflightAvailable = body.opt("deletion_preflight") == true,
         unavailableNames = body.optJSONArray("unavailable_names")?.takeIf { it.length() <= 512 }?.let { values ->
             List(values.length()) { values.optString(it) }.filter(storageNamePattern::matches).toSet()
         }.orEmpty(),
@@ -239,6 +249,7 @@ internal class StorageProvisioning(
     @Volatile private var authorization: Authorization? = null
     private var lastReport = 0L
     private var advancedAt = 0L
+    private var inspectedAt = 0L
 
     fun submit(plan: ProvisionPlan): Boolean {
         val current = state.value
@@ -248,13 +259,62 @@ internal class StorageProvisioning(
         return authorize(Receipt(id, current.serverAt), plan.encode(id, current.serverAt))
     }
 
-    fun submitDeletion(review: RaidDeletionReview, nameEntry: String, acknowledged: Boolean): Boolean {
+    fun clearDeletionInspection() {
+        if (state.value.inspectingDeletion) leaveStorage()
+        mutable.update { it.copy(verifiedDeletion = null, deletionError = null) }
+    }
+
+    fun inspectDeletion(preliminary: RaidDeletionReview) {
         val current = state.value
-        if (!ready(current) || (review.standalone && !current.removeStandalone) ||
-            !review.confirmed(nameEntry, acknowledged) ||
-            current.deletionReviews.singleOrNull { it.uuid == review.uuid } != review) return false
+        if (!ready(current) || !current.deletionPreflightAvailable ||
+            !uuidPattern.matches(preliminary.uuid) || !mountPattern.matches(preliminary.mount) ||
+            authorization != null) return
+        val exchange = Authorization()
+        authorization = exchange
+        mutable.update { it.copy(authorizing = true, inspectingDeletion = true, verifiedDeletion = null, deletionError = null) }
+        scope.launch {
+            try {
+                val payload = encodeStorageRequest(JSONObject().put("inspect_delete", preliminary.uuid))
+                val response = JSONObject(exchangeWithServer(payload, exchange))
+                val row = response.getJSONObject("review")
+                require(row.getString("uuid") == preliminary.uuid)
+                val proof = if (row.has("mount")) row.deletionReview() else preliminary.copy(
+                    blockers = row.values("blockers", 64), reviewId = "",
+                )
+                require(proof.standalone == preliminary.standalone && proof.mount == preliminary.mount)
+                val ticket = response.text("ticket")?.also { require(idPattern.matches(it)) }
+                require((ticket != null) == proof.ready)
+                if (authorization === exchange) {
+                    inspectedAt = SystemClock.elapsedRealtime()
+                    mutable.update { it.copy(verifiedDeletion = proof.copy(inspectionTicket = ticket)) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (authorization === exchange) {
+                    val message = if ((failure as? SshBackupAuthorizationFailure)?.kind ==
+                        SshBackupAuthorizationFailure.Kind.CANCELLED) "Inspection cancelled."
+                    else "Nexora could not verify whether this storage is safe to remove. Please retry."
+                    mutable.update { it.copy(deletionError = message) }
+                }
+            } finally {
+                closeAuthorization(exchange)
+            }
+        }
+    }
+
+    fun submitVerifiedDeletion(review: RaidDeletionReview) {
+        val current = state.value
+        if (!ready(current) || !current.deletionPreflightAvailable || !review.ready ||
+            review.inspectionTicket == null || review != current.verifiedDeletion ||
+            SystemClock.elapsedRealtime() - inspectedAt >= 170_000L) {
+            mutable.update { it.copy(verifiedDeletion = null, deletionError = "The inspection expired or storage changed. Check it again.") }
+            return
+        }
         val id = newId()
-        return authorize(Receipt(id, current.serverAt), review.encode(id, current.serverAt))
+        if (authorize(Receipt(id, current.serverAt), review.encode(id, current.serverAt))) {
+            mutable.update { it.copy(verifiedDeletion = null) }
+        }
     }
 
     fun submitWipe(drive: ProvisionDrive, confirmation: String): Boolean {
@@ -305,22 +365,7 @@ internal class StorageProvisioning(
                 }
                 receipt = request
                 mutable.update { it.copy(awaitingReceipt = true) }
-                val active = { authorization === exchange && allowed() }
-                if (!active()) return@launch
-                val body = withContext(Dispatchers.IO) {
-                    SshTransport(app).storageProvisionSubmit(pairing, payload, exchange.attempt, active) {
-                        if (!active()) null else {
-                            mutable.update { it.copy(awaitingPassword = true) }
-                            try {
-                                runBlocking {
-                                    withTimeoutOrNull(75_000) { exchange.credentials.receiveCatching().getOrNull() }
-                                }
-                            } finally {
-                                mutable.update { it.copy(awaitingPassword = false) }
-                            }
-                        }
-                    }
-                }
+                val body = exchangeWithServer(payload, exchange)
                 val response = JSONObject(body)
                 require(response.getString("id") == request.id && response.getString("status") in
                     setOf("queued", "running", "succeeded", "failed", "interrupted", "partial"))
@@ -335,16 +380,37 @@ internal class StorageProvisioning(
                     else -> "The submission is unconfirmed. Checking the saved operation ID."
                 }
             } finally {
-                exchange.credentials.cancel()
-                exchange.attempt.close()
-                if (authorization === exchange) {
-                    authorization = null
-                    mutable.update { it.copy(authorizing = false, awaitingPassword = false, authorizationNotice = notice) }
-                }
+                closeAuthorization(exchange, notice)
             }
             refresh()
         }
         return true
+    }
+
+    private suspend fun exchangeWithServer(payload: String, exchange: Authorization): String {
+        val active = { authorization === exchange && allowed() }
+        return withContext(Dispatchers.IO) {
+            SshTransport(app).storageProvisionSubmit(pairing, payload, exchange.attempt, active) {
+                if (!active()) null else {
+                    mutable.update { it.copy(awaitingPassword = true) }
+                    try {
+                        runBlocking { withTimeoutOrNull(75_000) { exchange.credentials.receiveCatching().getOrNull() } }
+                    } finally {
+                        if (authorization === exchange) mutable.update { it.copy(awaitingPassword = false) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun closeAuthorization(exchange: Authorization, notice: String? = null) {
+        exchange.credentials.cancel()
+        exchange.attempt.close()
+        if (authorization === exchange) {
+            authorization = null
+            mutable.update { it.copy(authorizing = false, awaitingPassword = false, inspectingDeletion = false,
+                authorizationNotice = notice ?: it.authorizationNotice) }
+        }
     }
 
     fun providePassword(password: CharArray?) {
@@ -359,7 +425,8 @@ internal class StorageProvisioning(
         authorization = null
         exchange.credentials.cancel()
         exchange.attempt.close()
-        mutable.update { it.copy(authorizing = false, awaitingPassword = false) }
+        mutable.update { it.copy(authorizing = false, awaitingPassword = false, inspectingDeletion = false,
+            verifiedDeletion = null) }
     }
 
     private suspend fun loadReceipt() {
@@ -419,6 +486,8 @@ internal class StorageProvisioning(
             mutable.update { previous ->
                 report.copy(fresh = report.fresh && elapsed - advancedAt <= 40_000,
                     authorizing = previous.authorizing, awaitingPassword = previous.awaitingPassword,
+                    verifiedDeletion = previous.verifiedDeletion, inspectingDeletion = previous.inspectingDeletion,
+                    deletionError = previous.deletionError,
                     awaitingReceipt = receipt != null && tracked == null, trackedJobId = previous.trackedJobId,
                     authorizationNotice = when {
                         tracked != null -> null

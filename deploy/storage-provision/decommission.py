@@ -285,10 +285,16 @@ def run_job(job, progress, save):
 
     review = job["review"]
     standalone = job.get("operation") == "remove"
-    require(standalone == (review["profile"] == "single"),
+    verified_delete = job.get("verified_delete") is True and job.get("operation") == "delete"
+    require(verified_delete or standalone == (review["profile"] == "single"),
             "The operation does not match the reviewed Btrfs profile.")
     require(not job.get("released") and not job.get("change_started") and not job.get("erase_started"),
             "A deletion must never resume after changes have started.")
+    def inspect():
+        if verified_delete:
+            return inspect_array(review["uuid"], delete_standalone=True)
+        return inspect_array(review["uuid"])
+
     artifacts = STATE / f"{job['id']}.decommission"
     safe_directory(artifacts, 0o700)
     with ExitStack() as locks:
@@ -296,7 +302,7 @@ def run_job(job, progress, save):
             locks.enter_context(acquire(BACKUP_STATE / "operation.lock"))
         if BACKUP_POLICY.exists():
             locks.enter_context(acquire(BACKUP_POLICY.with_name(".nexora-provision-snapshots.lock")))
-        current = inspect_array(review["uuid"])
+        current = inspect()
         require(same_authorization(review, current), "The RAID review or its dependencies changed. Review it again.")
 
         progress("fstab_backup")
@@ -306,7 +312,7 @@ def run_job(job, progress, save):
             job["change_started"] = True
             save()
             retire_schedules(review)
-        current = inspect_array(review["uuid"])
+        current = inspect()
         require(same_authorization(review, current, allow_schedule_changes=not standalone),
                 "Storage identity or dependencies changed before unmount.")
         refuse_changed_mounts(review)

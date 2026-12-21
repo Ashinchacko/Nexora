@@ -25,6 +25,12 @@ polkit.addRule(function(action, subject) {
 
 The app still asks for confirmation. A stale or rejected action refreshes inventory. Protection rejects known critical service roles, aliases, conflicts and reverse dependencies outside standard boot targets. Operators must review the behavior of each explicitly approved unit and its own dependencies. Remove its allowlist entry and policy rule to revoke permission.
 
-Startup configuration remains visible through systemd's unit-file state. Enable and disable are unavailable in Nexora because systemd's unit-file authorization is broader than a single unit. Service logs are unavailable because the journal can contain credentials and there is no separately approved per-unit export. Use local administration for both tasks.
+Startup configuration remains visible through systemd's unit-file state. Perform enable and disable locally because systemd's unit-file authorization is broader than a single unit. Android shows Start, Stop and Restart only when the existing service policy supports the action. The legacy runtime API still accepts Reload for authorized older clients. Successfully completed one-shot services can appear as Completed in the Android list.
+
+## Optional service log exports
+
+The administrator may publish sanitized text for individually approved noncritical units. Create /var/log/nexora-services as root, owned by root with group nexora and mode 0750. Publish each reviewed export as a plain regular file named for the exact unit plus .log, for example local-test-worker.service.log. Set the owner to root, group to nexora, and mode to 0640. Refresh exports from a trusted local process by atomically replacing the file. Review the contents for credentials, tokens and personal information before making any log available. Do not add the API account to journal-reading groups.
+
+Nexora reads up to the last 24 KiB through the authenticated, read-only service logs endpoint. The dedicated screen can refresh the published snapshot. Removing the file revokes access. For unsupported units the log action is omitted from the Android menu.
 
 Systemd documents the distinct runtime and unit-file privilege checks. [Systemd D-Bus API](https://www.freedesktop.org/software/systemd/man/261/org.freedesktop.systemd1.html)

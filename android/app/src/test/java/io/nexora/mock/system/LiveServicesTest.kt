@@ -27,4 +27,15 @@ class LiveServicesTest {
         assertEquals(listOf("active_exited", "failed", "stopped"),
             serviceResults(units, "All", "backup", "Status").map { it.status })
     }
+    @Test fun inventoryKeepsCompletionAndScopedLogsSeparateFromRuntimeActions() {
+        val unit = decodeServices(JSONObject("""{"services":[{
+            "id":"snapshot.service","status":"stopped","completed":true,
+            "logs_available":true,"allowed_actions":["start","reload","enable"]
+        }]}""")).single()
+
+        assertEquals("stopped", unit.status)
+        assertEquals(true, unit.completed)
+        assertEquals(true, unit.logsAvailable)
+        assertEquals(listOf("start"), unit.actions)
+    }
 }

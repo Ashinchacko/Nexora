@@ -137,11 +137,11 @@ def _inside(value, roots):
     return any(value == root or value.startswith(root + "/") for root in roots)
 
 
-def _read(path, maximum=MAX_EVIDENCE):
+def _read(path, maximum=MAX_EVIDENCE, *, filesystem_names=False):
     with path.open("rb") as stream:
         data = stream.read(maximum + 1)
     _require(len(data) <= maximum, "Storage dependency information exceeds its review limit.")
-    return data.decode("utf-8", errors="strict")
+    return os.fsdecode(data) if filesystem_names else data.decode("utf-8", errors="strict")
 
 
 def _root_file(path, *, private=False):
@@ -157,10 +157,10 @@ def _root_file(path, *, private=False):
 
 def _mountinfo(path):
     mounts = []
-    for line in _read(path, 2 * 1024 * 1024).splitlines():
+    for line in _read(path, 2 * 1024 * 1024, filesystem_names=True).rstrip("\n").split("\n"):
         before, after = line.split(" - ", 1)
-        fields = before.split()
-        fs, source, options = after.split(maxsplit=2)
+        fields = before.split(" ")
+        fs, source, options = after.split(" ", 2)
         propagation = {name: value for name, _, value in
                        (item.partition(":") for item in fields[6:]) if name in {"shared", "master"}}
         mounts.append({"id": int(fields[0]), "dev_t": fields[2], "root": _unescape(fields[3]),
@@ -241,7 +241,7 @@ def _link_targets(paths):
     return "(?:" + "|".join(re.escape(path) for path in paths) + r")(?=/|$|[\s,;:\x22\x27])"
 
 
-def _consumer_inventory(review, *, allow_propagated=False):
+def _consumer_inventory(review, *, allow_propagated=False, proc=Path("/proc")):
     """Inspect open resources and distinct kernel mount namespaces, without reading user data."""
     mount_records = review["mount_records"]
     roots = [review["mount"]]
@@ -250,7 +250,7 @@ def _consumer_inventory(review, *, allow_propagated=False):
     mount_devices = {row["dev_t"] for row in mount_records}
     block_devices = {member["dev_t"] for member in review["members"]}
     all_devices = mount_devices | block_devices
-    own_namespace = os.stat("/proc/self/ns/mnt").st_ino
+    own_namespace = (proc / "self/ns/mnt").stat().st_ino
     namespaces = {own_namespace}
     source_refs = re.compile(_link_targets(paths))
     source_uuid = {f"UUID={review['uuid']}".casefold(), f"/dev/disk/by-uuid/{review['uuid']}".casefold()}
@@ -273,7 +273,7 @@ def _consumer_inventory(review, *, allow_propagated=False):
 
     deadline = time.monotonic() + 8
     deps = []
-    tasks = [entry for entry in Path("/proc").iterdir() if entry.name.isdecimal()]
+    tasks = [entry for entry in proc.iterdir() if entry.name.isdecimal()]
     _require(len(tasks) <= 8192, "Too many processes to verify filesystem use safely.")
     self_task = str(os.getpid())
     for task in tasks:
@@ -288,7 +288,7 @@ def _consumer_inventory(review, *, allow_propagated=False):
         except PermissionError as exc:
             raise StorageError("A process mount namespace could not be inspected.") from exc
         try:
-            name = _text(_read(task / "comm", 1024).strip(), 40)
+            name = _text(_read(task / "comm", 1024, filesystem_names=True).strip(), 40)
             if namespace not in namespaces:
                 rows = _mountinfo(task / "mountinfo")
                 namespaces.add(namespace)
@@ -313,7 +313,7 @@ def _consumer_inventory(review, *, allow_propagated=False):
                     used = True
                     break
             if not used:
-                for line in _read(task / "maps", 2 * 1024 * 1024).splitlines():
+                for line in _read(task / "maps", 2 * 1024 * 1024, filesystem_names=True).split("\n"):
                     fields = line.split(maxsplit=5)
                     if len(fields) >= 5 and fields[4] != "0":
                         major, minor = (int(part, 16) for part in fields[3].split(":"))
@@ -328,7 +328,9 @@ def _consumer_inventory(review, *, allow_propagated=False):
             # Exited during the scan. A final scan and a regular unmount catch new activity.
             continue
         except (OSError, ValueError, UnicodeError) as exc:
-            raise StorageError("Process or mount namespace dependencies could not be verified.") from exc
+            # Record the failed evidence class without paths, command lines, or mapped file names.
+            detail = f"errno {exc.errno}" if isinstance(exc, OSError) else type(exc).__name__
+            raise StorageError(f"Could not verify storage use by a process (PID {task.name}, {detail}).") from exc
     return sorted(set(deps))
 
 
@@ -478,7 +480,7 @@ def _subvolumes(raw):
     return rows
 
 
-def inspect_array(fsid):
+def inspect_array(fsid, *, delete_standalone=False):
     """Return a fresh immutable identity proof and currently observed dependencies."""
     fsid = _uuid(fsid)
     mount, records = _host_mounts(fsid)
@@ -515,7 +517,7 @@ def inspect_array(fsid):
     deps, blockers, jobs = _backup_inventory(fsid, mounts)
     configs, config_blockers = _snapshot_inventory(mounts, {r["dev_t"] for r in records})
     blockers.extend(config_blockers)
-    if profile == "single":
+    if profile == "single" and not delete_standalone:
         blockers.extend(f"Resolve backup job {job['id']} before removal." for job in jobs)
         blockers.extend(f"Resolve Snapper configuration {name} before removal." for name in configs)
     deps.extend(f"Snapper configuration {name}" for name in configs)
@@ -558,7 +560,7 @@ def review_arrays():
             current = inspect_array(fsid)
             public = {key: current[key] for key in ("uuid", "name", "profile", "mount", "mounts",
                       "total_bytes", "used_bytes", "subvolume_count", "snapshot_count",
-                      "dependencies", "blockers", "review_id")}
+                      "dependencies", "blockers", "review_id", "fstab_mounts")}
             public["members"] = [{key: member[key] for key in ("path", "model", "serial", "size_bytes")}
                                  for member in current["members"]]
         except (StorageError, OSError, ValueError, TypeError, LookupError) as exc:

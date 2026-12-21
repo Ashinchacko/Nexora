@@ -266,6 +266,7 @@ internal fun NexoraApp(
     var appTab by rememberSaveable(appsServerId) { mutableIntStateOf(0) }
     var appsShortcut by rememberSaveable(appsServerId) { mutableIntStateOf(0) }
     var appMessage by remember { mutableStateOf("") }
+    var filesEntry by rememberSaveable(auth.session.id) { mutableStateOf<String?>(null) }
     val appSnackbar = remember(profile?.id) { SnackbarHostState() }
     val restored = remember(stack, raid.devices, raid.loading, raid.error) {
         // Preserve a pending route until the authenticated inventory is available.
@@ -319,7 +320,7 @@ internal fun NexoraApp(
         }
     }
     if (provisionVisible && provisionState.awaitingPassword) {
-        BackupAdministratorDialog(provisionState.account, provisioning::providePassword, purpose = "storage operation")
+        BackupAdministratorDialog(provisionState.account, provisioning::providePassword, purpose = if (provisionState.inspectingDeletion) "storage safety check" else "storage operation")
     }
     val observedPhysicalIds = remember(provisioning) { mutableSetOf<String>() }
     var physicalBaseline by remember(provisioning) { mutableStateOf(false) }
@@ -373,7 +374,7 @@ internal fun NexoraApp(
         val deletedFilesystems = provisionState.jobs
             .filter { it.isDeletion && it.status == "succeeded" }.mapNotNull { it.fsid }.toSet()
         for (job in provisionState.jobs) {
-            if (job.isDeletion || job.isScrub) continue
+            if (job.isScrub) continue
             val type = when (job.status) {
                 "succeeded" -> ServerEventType.STORAGE_PROVISIONED
                 "failed", "partial", "interrupted" -> ServerEventType.STORAGE_PROVISION_FAILED
@@ -381,7 +382,8 @@ internal fun NexoraApp(
             }
             storageEvent("job:${job.id}", type, job.finished ?: provisionState.serverAt,
                 "${job.name} · ${job.error ?: job.target}")
-            if (job.status == "succeeded" && storageReading.error == null && !storageReading.loading && storageAt != null) {
+            if (!job.isDeletion && !job.isStorageRemoval && !job.isWipe &&
+                job.status == "succeeded" && storageReading.error == null && !storageReading.loading && storageAt != null) {
                 val ongoing = "provision-mount:$fingerprint:${job.id}"
                 if (job.fsid in deletedFilesystems) {
                     observedMounts.remove(job.id)
@@ -397,6 +399,17 @@ internal fun NexoraApp(
                         storageAt.toEpochMilli(), "${job.target} is unavailable.", ongoing)
                 }
             }
+        }
+    }
+    val changedJob = provisionState.jobs.firstOrNull { it.id == provisionState.trackedJobId && it.status == "succeeded" }
+    val announcedJobs = remember(provisioning) { mutableSetOf<String>() }
+    LaunchedEffect(provisionState.fresh, changedJob?.id) {
+        if (provisionState.fresh && changedJob != null && announcedJobs.add(changedJob.id)) {
+            metrics.invalidateStorage()
+            thermalRefresh++
+            appMessage = if (changedJob.isDeletion || changedJob.isStorageRemoval) {
+                changedJob.name + " removed"
+            } else "Storage operation completed"
         }
     }
     val completedRaidDeletions = provisionState.jobs.filter { it.isDeletion && it.status == "succeeded" }.map { it.id }
@@ -818,7 +831,7 @@ internal fun NexoraApp(
                     )
                     servicesRoute -> LiveServicesScreen(services, content,
                         selected = inspected.takeIf { route.startsWith("unit:") }, failedOnly = route == FAILED,
-                        onInspect = { open("unit:$it") }, onAction = metrics::serviceAction)
+                        onInspect = { open("unit:$it") }, onAction = metrics::serviceAction, onLoadLogs = metrics::serviceLogs)
                     route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> RaidStorageScreen(
                         raid, content, inspected.takeIf { route != "Storage" }, ::inspectStorage,
                         onPerformance = { performance.value = it },
@@ -830,9 +843,10 @@ internal fun NexoraApp(
                         requestScrub = { array, cancel ->
                             if (!provisioning.submitScrub(array, cancel)) provisioning.refresh()
                         },
-                        requestDeletion = { review, name, confirmed ->
-                            provisioning.submitDeletion(review, name, confirmed).also { if (!it) provisioning.refresh() }
-                        },
+                        onInspectDeletion = provisioning::inspectDeletion,
+                        onDeleteVerified = provisioning::submitVerifiedDeletion,
+                        onClearDeletionInspection = provisioning::clearDeletionInspection,
+                        openInFiles = { path -> filesEntry = path; switchRoot(Destination.Files) },
                         requestWipe = { drive, confirmation ->
                             provisioning.submitWipe(drive, confirmation).also { if (!it) provisioning.refresh() }
                         })
@@ -889,7 +903,8 @@ internal fun NexoraApp(
                         if (active != null) {
                             FilesScreen(active, history, profile.name, content,
                                 beginDocumentPicker = { sftp.beginDocumentPicker(active) },
-                                endDocumentPicker = { sftp.endDocumentPicker(active) })
+                                endDocumentPicker = { sftp.endDocumentPicker(active) },
+                                initialStoragePath = filesEntry, onStoragePathConsumed = { filesEntry = null })
                         } else {
                             Column(content.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 SectionTitle("Files")

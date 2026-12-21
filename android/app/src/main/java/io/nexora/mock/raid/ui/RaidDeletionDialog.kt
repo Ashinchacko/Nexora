@@ -2,26 +2,18 @@ package io.nexora.mock.raid.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
@@ -31,91 +23,95 @@ import io.nexora.mock.raid.provision.RaidDeletionReview
 
 @Composable
 internal fun RaidDeletionDialog(
-    review: RaidDeletionReview?, canAuthorize: Boolean, loading: Boolean, error: String?,
-    standalone: Boolean, onRefresh: () -> Unit, onDismiss: () -> Unit,
-    onAuthorize: (RaidDeletionReview, String, Boolean) -> Unit,
+    preliminary: RaidDeletionReview,
+    verified: RaidDeletionReview?,
+    loading: Boolean,
+    error: String?,
+    canInspect: Boolean,
+    onInspect: () -> Unit,
+    onDismiss: () -> Unit,
+    onDelete: () -> Unit,
+    onOpenFiles: (() -> Unit)? = null,
 ) {
-    var name by remember(review?.reviewId) { mutableStateOf("") }
-    var confirmed by remember(review?.reviewId) { mutableStateOf(false) }
-    val ready = canAuthorize && review?.ready == true
-    val errorColor = MaterialTheme.colorScheme.error
+    val review = verified ?: preliminary
+    val confirmed = verified?.inspectionTicket != null && verified.ready
+    var advanced by remember(preliminary.uuid) { mutableStateOf(false) }
+    val danger = MaterialTheme.colorScheme.error
+    val type = when (review.profile) {
+        "single" -> "Standalone storage"
+        "raid0" -> "RAID 0"
+        "raid1" -> "RAID 1"
+        "raid10" -> "RAID 10"
+        else -> "Btrfs storage"
+    }
+    val drives = review.members.size.takeIf { it > 0 }?.let { "$it " + if (it == 1) "drive" else "drives" }
+    val applications = verified?.blockers.orEmpty().filter { it.startsWith("Podman or service definition") }
     NexoraDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (standalone) "Remove standalone storage" else "Delete RAID array") },
+        title = { Text("Delete ${review.name}?") },
         text = {
-            Column(
-                Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (review == null) {
-                    Text(error ?: if (loading) "Checking the storage volume…" else
-                        "The server has no verified removal review for this volume.")
-                    MotionTextButton(onClick = onRefresh, enabled = !loading) { Text("Refresh review") }
-                } else {
-                    Field(if (standalone) "Storage name" else "Array name", review.name)
-                    Field(if (standalone) "Filesystem profile" else "RAID profile", when (review.profile.lowercase()) {
-                        "single" -> "Standalone Btrfs"
-                        "raid0" -> "Btrfs RAID 0"
-                        "raid1" -> "Btrfs RAID 1"
-                        "raid10" -> "Btrfs RAID 10"
-                        else -> review.profile.ifBlank { "Unavailable" }
-                    })
-                    Field("Mount points", review.mounts.ifEmpty { listOf(review.mount) }.joinToString("\n"))
-                    Field("Filesystem UUID", review.uuid)
-                    Field("Total capacity", formatBytes(review.totalBytes))
-                    Field("Used capacity", formatBytes(review.usedBytes))
-                    Field("Local snapshots", review.snapshotCount?.toString() ?: "Unavailable")
-                    review.subvolumeCount?.let { Field("Subvolumes", it.toString()) }
-                    review.members.forEach { member ->
-                        val detail = listOfNotNull(member.model.ifBlank { "Unknown drive" },
-                            member.serial.ifBlank { "Serial unavailable" }, member.sizeBytes?.let(::formatBytes))
-                        Field(member.path, detail.joinToString(" · "))
-                    }
-                    Field("Applications and backups", review.dependencies.joinToString("\n").ifBlank { "None reported" })
-                    if (review.blockers.isNotEmpty()) {
-                        Text(if (standalone) "Resolve before removal" else "Resolve before deletion",
-                            color = errorColor, style = MaterialTheme.typography.titleSmall)
-                        review.blockers.forEach { Text(it, color = errorColor) }
-                    }
-                    if (review.ready && standalone) {
-                        Text("This unmounts the volume and removes its startup mount entry. Files and snapshots stay on the drive.")
-                        Text("Use Wipe drive separately if you want to clear the filesystem signatures.")
-                    } else if (review.ready) {
-                        Text("Deleting this array destroys normal access to its files, subvolumes, and local snapshots.",
-                            color = errorColor, style = MaterialTheme.typography.titleSmall)
-                        Text("The worker removes filesystem signatures. Secure physical erasure is a separate operation.")
-                    }
-                    if (ready) {
-                        OutlinedTextField(
-                            value = name, onValueChange = { if (it.length <= review.name.length) name = it },
-                            modifier = Modifier.fillMaxWidth(), singleLine = true,
-                            label = { Text(if (standalone) "Type the exact storage name" else "Type the exact array name") },
-                        )
-                        Row(
-                            Modifier.fillMaxWidth().toggleable(confirmed, role = Role.Checkbox) { confirmed = it }
-                                .padding(vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Checkbox(confirmed, onCheckedChange = null)
-                            Text(if (standalone) "I confirm removal of this storage mount."
-                                else "I confirm deletion of this RAID array.")
+            Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(listOfNotNull(type, drives).joinToString(" · "))
+                val used = review.usedBytes
+                val total = review.totalBytes
+                if (used != null && total != null && used <= total) {
+                    Text("${formatBytes(used)} of ${formatBytes(total)} used")
+                }
+                Text("Deleting this storage removes its filesystem. All files and snapshots on it will be lost.",
+                    color = danger)
+                when {
+                    loading -> Text("Checking storage…")
+                    error != null -> Text(error, color = danger)
+                    verified == null && !canInspect -> Text("Connect to a server with the updated storage helper to check this volume.")
+                    verified == null -> Text("Administrator authentication is required to check whether this storage is in use.")
+                    confirmed -> Text("The safety check found no active applications or other blocking dependencies. This action cannot be undone.")
+                    else -> {
+                        verified.blockers.map(::deletionBlockerMessage).distinct().forEach { Text(it, color = danger) }
+                        if (applications.isEmpty() && onOpenFiles != null &&
+                            verified.blockers.any { it.startsWith("SSH transfer") || it.startsWith("Process:") }) {
+                            MotionTextButton(onClick = { onDismiss(); onOpenFiles() }) { Text("Open in Files") }
                         }
-                    } else if (review.ready) {
-                        Text(error ?: if (loading) "Updating the review…" else
-                            "A fresh review and an idle storage worker are required.")
                     }
-                    if (!ready) MotionTextButton(onClick = onRefresh, enabled = !loading) { Text("Refresh review") }
+                }
+                MotionTextButton(onClick = { advanced = !advanced }) {
+                    Text(if (advanced) "Hide advanced details" else "Advanced details")
+                }
+                if (advanced) {
+                    Field("Filesystem UUID", review.uuid)
+                    Field("Mount points", review.mounts.ifEmpty { listOf(review.mount) }.joinToString("\n"))
+                    review.members.forEach { Field(it.path, listOf(it.model, it.serial).filter(String::isNotBlank).joinToString(" · ")) }
+                    if (review.startupMounts.isNotEmpty()) Field("fstab mount entries", review.startupMounts.joinToString("\n"))
+                    if (review.dependencies.isNotEmpty()) Field("Mount dependencies", review.dependencies.joinToString("\n"))
+                    verified?.blockers.orEmpty().forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
             }
         },
         dismissButton = { MotionTextButton(onClick = onDismiss) { Text("Cancel") } },
         confirmButton = {
-            PrimaryButton(
-                onClick = { review?.let { onAuthorize(it, name, confirmed) } },
-                enabled = ready && !loading && review.confirmed(name, confirmed),
-                colors = ButtonDefaults.buttonColors(containerColor = errorColor, contentColor = MaterialTheme.colorScheme.onError),
-            ) { Text("Authorize") }
+            if (confirmed) {
+                PrimaryButton(onClick = onDelete, enabled = !loading && canInspect,
+                    colors = ButtonDefaults.buttonColors(containerColor = danger, contentColor = MaterialTheme.colorScheme.onError)) {
+                    Text(if (review.standalone) "Delete storage" else "Delete RAID")
+                }
+            } else {
+                PrimaryButton(onClick = onInspect, enabled = canInspect && !loading) {
+                    Text(if (verified != null || error != null) "Check again" else "Check storage")
+                }
+            }
         },
     )
+}
+
+private fun deletionBlockerMessage(blocker: String): String = when {
+    blocker.startsWith("SSH transfer") -> "A file operation or SSH session is using this storage. Close it and check again."
+    blocker.startsWith("Podman or service definition") ->
+        "${blocker.substringAfterLast(": ").removeSuffix(".container").removeSuffix(".service")} is configured to use this storage. Relocate it before deleting the storage."
+    blocker.startsWith("Process:") || blocker.startsWith("Mount namespace") ->
+        "A running application is using this storage. Close it and check again."
+    blocker.contains("Snapper", true) || blocker.contains("Backup", true) ->
+        "A backup or snapshot configuration uses this storage and must be resolved first."
+    blocker.contains("protected", true) || blocker.contains("boot", true) ->
+        "A protected drive cannot be deleted."
+    else -> "Nexora could not verify whether this storage is safe to remove. Please retry."
 }

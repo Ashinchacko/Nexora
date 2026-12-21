@@ -58,7 +58,7 @@ import io.nexora.mock.R
             DropdownMenuItem(text = { Text("Details") }, onClick = { opened = false; details() })
             if (remove != null) {
                 HorizontalDivider()
-                DropdownMenuItem(text = { Text("Remove standalone storage") },
+                DropdownMenuItem(text = { Text("Delete storage") },
                     onClick = { opened = false; remove() })
             }
             if (delete != null) {
@@ -156,7 +156,10 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
     refreshProvision: () -> Unit = {},
     submitProvision: (ProvisionPlan) -> Boolean = { false },
     requestScrub: (ProvisionArrayHealth, Boolean) -> Unit = { _, _ -> },
-    requestDeletion: (RaidDeletionReview, String, Boolean) -> Boolean = { _, _, _ -> false },
+    onInspectDeletion: (RaidDeletionReview) -> Unit = {},
+    onDeleteVerified: (RaidDeletionReview) -> Unit = {},
+    onClearDeletionInspection: () -> Unit = {},
+    openInFiles: (String) -> Unit = {},
     requestWipe: (ProvisionDrive, String) -> Boolean = { _, _ -> false },
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -183,18 +186,55 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
     val driveSelection = wizard
     (removingStandalone ?: deletingArray)?.let { uuid ->
         val standalone = removingStandalone != null
-        val review = provision.deletionReviews.singleOrNull {
+        val reported = provision.deletionReviews.singleOrNull {
             it.uuid == uuid && (it.standalone == standalone || it.profile.isBlank())
         }
+        val arrayDevice = storage.devices.singleOrNull { it.raid?.uuid.equals(uuid, ignoreCase = true) }
+        val profile = if (standalone) "single" else when (arrayDevice?.raid?.level?.lowercase()) {
+            "btrfs raid 0" -> "raid0"
+            "btrfs raid 1" -> "raid1"
+            "btrfs raid 10" -> "raid10"
+            else -> ""
+        }
+        val primary = arrayDevice?.filesystems?.singleOrNull { fs ->
+            fs.type == "btrfs" && fs.mounts.any { mount ->
+                mount.startsWith("/Storage/") && '/' !in mount.removePrefix("/Storage/")
+            }
+        }
+        val mount = primary?.mounts?.singleOrNull { it.startsWith("/Storage/") && '/' !in it.removePrefix("/Storage/") }
+        val preliminary = if (reported != null) reported.copy(profile = reported.profile.ifBlank { profile })
+        else if (arrayDevice != null && primary != null && mount != null && profile.isNotBlank()) {
+            RaidDeletionReview(uuid.lowercase(), arrayDevice.displayName, profile, mount, primary.mounts,
+                emptyList(), primary.totalBytes, primary.usedBytes, null, emptyList(), emptyList(), "")
+        } else null
         fun closeReview() {
             removingStandalone = null
             deletingArray = null
+            onClearDeletionInspection()
         }
-        RaidDeletionDialog(review, canProvision, provision.loading, provision.error, standalone,
-            onRefresh = refreshProvision, onDismiss = ::closeReview,
-            onAuthorize = { reviewed, name, confirmed ->
-                if (requestDeletion(reviewed, name, confirmed)) closeReview()
-            })
+        if (preliminary != null) {
+            val verified = provision.verifiedDeletion?.takeIf {
+                it.uuid.equals(preliminary.uuid, true) && it.mount == preliminary.mount && it.profile == preliminary.profile
+            }
+            RaidDeletionDialog(preliminary, verified, provision.inspectingDeletion || provision.authorizing,
+                provision.deletionError, canInspect = canProvision && provision.deletionPreflightAvailable,
+                onInspect = { onInspectDeletion(preliminary) }, onDismiss = ::closeReview,
+                onDelete = {
+                    if (verified != null) {
+                        onDeleteVerified(verified)
+                        removingStandalone = null
+                        deletingArray = null
+                    }
+                },
+                onOpenFiles = { openInFiles(preliminary.mount) })
+        } else {
+            NexoraDialog(
+                onDismissRequest = ::closeReview,
+                title = { Text("Check storage") },
+                text = { Text("The selected volume could not be identified. Refresh storage and try again.") },
+                confirmButton = { MotionTextButton(onClick = ::closeReview) { Text("Close") } },
+            )
+        }
     }
     fun removeAction(device: StorageDevice): (() -> Unit)? {
         if (!provision.removeStandalone) return null
@@ -207,6 +247,7 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
             it.mount in mounts && (it.standalone || it.profile.isBlank())
         } ?: return null
         return {
+            onClearDeletionInspection()
             removingStandalone = review.uuid
             refreshProvision()
         }
@@ -346,7 +387,7 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
                                         }) "Maintenance" else a.statusLabel
                                         Badge(status, statusTint(status))
                                         val deletion = if (arrayInfo.level.lowercase() in setOf("btrfs raid 0", "btrfs raid 1", "btrfs raid 10")) {
-                                            { deletingArray = arrayInfo.uuid; refreshProvision() }
+                                            { onClearDeletionInspection(); deletingArray = arrayInfo.uuid; refreshProvision() }
                                         } else null
                                         StorageMenu(a, delete = deletion) { onInspect(a.id) }
                                     }
@@ -396,7 +437,7 @@ private fun driveMembership(device: StorageDevice, arrays: List<StorageDevice>):
         item { IoHistory(storage, d.takeUnless { it.isBtrfsPool }) }
         item { DriveInformation(d) }
         if (onRemoveStorage != null) item {
-            MotionTextButton(onClick = onRemoveStorage) { Text("Remove standalone storage") }
+            MotionTextButton(onClick = onRemoveStorage) { Text("Delete storage") }
         }
         if (provisioningDrive != null) item {
             StorageCard {

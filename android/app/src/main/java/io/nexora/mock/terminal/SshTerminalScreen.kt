@@ -52,7 +52,7 @@ internal fun SshTerminalScreen(
     var menu by remember { mutableStateOf(false) }
     var showKey by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
-    var paste by remember { mutableStateOf<String?>(null) }
+    var paste by remember { mutableStateOf<TerminalPaste?>(null) }
     var clipboardFeedback by remember { mutableStateOf<String?>(null) }
     val access by rememberUpdatedState(allowed)
 
@@ -67,12 +67,13 @@ internal fun SshTerminalScreen(
         if (!enabled || !access()) return
         val clipboard = context.getSystemService(ClipboardManager::class.java)
         val value = clipboard.primaryClip?.let { if (it.itemCount == 1) it.getItemAt(0).text?.toString() else null }
-        when {
-            value.isNullOrEmpty() -> clipboardFeedback = "Clipboard has no text."
-            value.length > 16_384 -> clipboardFeedback = "Clipboard text exceeds the paste limit."
-            value.any { it == '\n' || it == '\r' } -> paste = value
-            buffer?.paste(value) != true -> clipboardFeedback = "Clipboard text could not be pasted."
-            else -> clipboardFeedback = null
+        when (val proposed = prepareTerminalPaste(value)) {
+            TerminalPaste.Empty -> clipboardFeedback = "Clipboard has no text."
+            TerminalPaste.TooLong -> clipboardFeedback = "Clipboard text exceeds the paste limit."
+            TerminalPaste.Unsafe, is TerminalPaste.Review -> paste = proposed
+            is TerminalPaste.Ready -> {
+                clipboardFeedback = if (buffer?.paste(proposed.text) == true) null else "Clipboard text could not be pasted."
+            }
         }
     }
 
@@ -112,8 +113,6 @@ internal fun SshTerminalScreen(
                     }
                     DropdownMenuItem(text = { Text("Clear scrollback") }, enabled = buffer != null,
                         onClick = { run { buffer?.clearScrollback() } })
-                    DropdownMenuItem(text = { Text("Copy") }, enabled = buffer != null,
-                        onClick = { run { if (buffer?.copySelection() != true) clipboardFeedback = "Select terminal text to copy." } })
                     DropdownMenuItem(text = { Text("Paste") }, enabled = enabled, onClick = { run(::requestPaste) })
                     DropdownMenuItem(text = { Text("SSH connection settings") }, onClick = { run { showSettings = true } })
                     DropdownMenuItem(text = { Text("View device public key") }, onClick = { run { showKey = true } })
@@ -152,21 +151,28 @@ internal fun SshTerminalScreen(
         terminal.clear()
         saveSshTarget(it)
     })
-    if (paste != null) NexoraDialog(
-        onDismissRequest = { paste = null },
-        title = { Text("Paste multiple lines?") },
-        text = { Text("The terminal may execute commands when pasted text contains line breaks.") },
-        dismissButton = { MotionTextButton(onClick = { paste = null }) { Text("Cancel") } },
-        confirmButton = {
-            MotionTextButton(onClick = {
-                val value = paste
-                paste = null
-                if (enabled && access() && value != null && buffer?.paste(value) != true) {
-                    clipboardFeedback = "Clipboard text could not be pasted."
-                }
-            }) { Text("Paste") }
-        },
-    )
+    paste?.let { pending ->
+        NexoraDialog(
+            onDismissRequest = { paste = null },
+            title = { Text(if (pending is TerminalPaste.Review) "Review multiline paste" else "Clipboard contains control characters") },
+            text = {
+                Text(if (pending is TerminalPaste.Review)
+                    "Line breaks and tabs will be replaced with spaces so you can review the input before pressing Enter."
+                else "Remove the control characters before trying to paste again.")
+            },
+            dismissButton = {
+                if (pending is TerminalPaste.Review) MotionTextButton(onClick = { paste = null }) { Text("Cancel") }
+            },
+            confirmButton = {
+                MotionTextButton(onClick = {
+                    paste = null
+                    if (pending is TerminalPaste.Review && enabled && access()) {
+                        clipboardFeedback = if (buffer?.paste(pending.text) == true) null else "Clipboard text could not be pasted."
+                    }
+                }) { Text(if (pending is TerminalPaste.Review) "Paste as one line" else "OK") }
+            },
+        )
+    }
 }
 
 @Composable

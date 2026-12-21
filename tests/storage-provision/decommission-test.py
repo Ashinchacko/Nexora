@@ -61,6 +61,52 @@ class FstabTests(unittest.TestCase):
 
 
 class WorkerAdmissionTests(unittest.TestCase):
+    def test_expired_or_mismatched_inspection_cannot_queue_deletion(self):
+        now = 1_000_000
+        request = {"id": "c" * 32, "delete_storage": ARRAY_UUID, "review": "a" * 64,
+                   "ticket": "d" * 32, "reviewed_at": now, "confirm": "Archive"}
+        valid = {"account": "owner", "uuid": ARRAY_UUID, "review_id": "a" * 64,
+                 "boot": "now", "at": now}
+        for ticket in ({**valid, "account": "other"}, {**valid, "uuid": BACKUP_UUID},
+                       {**valid, "at": now - engine.DELETION_REVIEW_TTL - 1}, {**valid, "boot": "old"}):
+            with (self.subTest(ticket=ticket),
+                  patch.object(engine, "require_host_mount_namespace"),
+                  patch.object(engine, "acquire", return_value=contextlib.nullcontext()),
+                  patch.object(engine, "state_path", return_value=Mock(**{"exists.return_value": False})),
+                  patch.object(engine, "read_root_file", return_value=json.dumps(ticket)),
+                  patch.object(engine, "boot_id", return_value="now"),
+                  patch.object(engine, "stamp", return_value=now),
+                  patch("decommission_inventory.inspect_array", return_value=review()),
+                  patch.object(engine, "queue_job") as queue):
+                with self.assertRaisesRegex(StorageError, "inspection expired or does not match"):
+                    engine.submit_delete(request, "owner", background=True)
+                queue.assert_not_called()
+
+    def test_verified_standalone_submission_consumes_ticket_and_queues_exact_review(self):
+        now = 1_000_000
+        request = {"id": "c" * 32, "delete_storage": ARRAY_UUID, "review": "a" * 64,
+                   "ticket": "d" * 32, "reviewed_at": now, "confirm": "Archive"}
+        ticket = {"account": "owner", "uuid": ARRAY_UUID, "review_id": "a" * 64,
+                  "boot": "now", "at": now}
+        reviewed = review(profile="single", members=[{"path": "/dev/test-drive"}])
+        with (patch.object(engine, "require_host_mount_namespace"),
+              patch.object(engine, "acquire", return_value=contextlib.nullcontext()),
+              patch.object(engine, "state_path", return_value=Mock(**{"exists.return_value": False})),
+              patch.object(engine, "deletion_ticket_path") as ticket_path,
+              patch.object(engine, "read_root_file", return_value=json.dumps(ticket)),
+              patch.object(engine, "existing_jobs", return_value=[]),
+              patch.object(engine, "boot_id", return_value="now"),
+              patch.object(engine, "stamp", return_value=now),
+              patch("decommission_inventory.inspect_array", return_value=reviewed),
+              patch.object(engine, "announce_job"),
+              patch.object(engine, "queue_job") as queue):
+            engine.submit_delete(request, "owner", background=True)
+            record = queue.call_args.args[0]
+            self.assertEqual((record["id"], record["review"]), (request["id"], reviewed))
+            self.assertTrue(record["verified_delete"])
+            self.assertEqual(record["operation"], "delete")
+            ticket_path.return_value.unlink.assert_called_once_with()
+
     def test_used_and_rebooted_requests_cannot_enter_decommission(self):
         for state, boot in (("running", "now"), ("succeeded", "now"), ("queued", "old")):
             job = {
@@ -121,6 +167,14 @@ class WorkerExecutionTests(unittest.TestCase):
         self.assertEqual([entry.get("erasing_member") for entry in checkpoints if "erasing_member" in entry], paths)
         self.assertEqual([entry.args[0]["path"] for entry in mocked["remove_member_signature"].call_args_list], paths)
         mocked["final_verification"].assert_called_once_with(reviewed)
+
+    def test_verified_standalone_deletion_erases_only_reviewed_member(self):
+        reviewed = review(profile="single", members=[{"path": "/dev/test-drive"}])
+        job = {**job_for(reviewed), "operation": "delete", "verified_delete": True}
+        with mock_workflow(reviewed) as mocked:
+            decommission.run_job(job, Mock(), Mock())
+            mocked["remove_member_signature"].assert_called_once_with(reviewed["members"][0], ARRAY_UUID)
+            mocked["final_verification"].assert_called_once_with(reviewed)
 
     def test_standalone_removal_retires_the_mount_and_preserves_disk_and_policy(self):
         reviewed = review(profile="single", members=[{"path": "/dev/test-drive"}])

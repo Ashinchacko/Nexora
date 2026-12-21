@@ -58,6 +58,8 @@ internal fun FilesScreen(
     modifier: Modifier = Modifier,
     beginDocumentPicker: () -> Boolean = { false },
     endDocumentPicker: () -> Boolean = { false },
+    initialStoragePath: String? = null,
+    onStoragePathConsumed: () -> Unit = {},
 ) {
     val localHistory by history.state.collectAsStateWithLifecycle()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -145,6 +147,15 @@ internal fun FilesScreen(
         ) -1 else 1
         pendingRecent = candidate
         stack = (stack + candidate).takeLast(48)
+    }
+
+    LaunchedEffect(initialStoragePath, catalog) {
+        val path = initialStoragePath ?: return@LaunchedEffect
+        if (catalog == null) return@LaunchedEffect
+        val location = locations.singleOrNull { it.mountPath.trimEnd('/') == path.trimEnd('/') }
+        if (location != null) open(FileTarget(location.id))
+        else notice("This storage location is unavailable in Files.")
+        onStoragePathConsumed()
     }
 
     fun back() {

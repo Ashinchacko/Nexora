@@ -27,6 +27,7 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
         active?.takeIf { it.id == id && it.pairing == pairing } ?: MetricSession(id, pairing,
             fetch = { endpoint, range, index, device -> auth.metricRequest(id, endpoint, range, index, device) },
             fetchServices = { auth.serviceInventory(id) },
+            fetchServiceLogs = { unit -> auth.serviceLogs(id, unit) },
             sendServiceAction = { unit, action -> auth.serviceAction(id, unit, action) },
         ).also { active = it }
 
@@ -47,6 +48,7 @@ internal class MetricSession(
     private val fetch: suspend (MetricEndpoint, MonitorRange?, Int?, String?) -> JSONObject,
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
     private val fetchServices: suspend () -> JSONObject = { error("Services unavailable") },
+    private val fetchServiceLogs: suspend (String) -> JSONObject = { error("Service logs unavailable") },
     private val sendServiceAction: suspend (String, String) -> Unit = { _, _ -> error("Service actions unavailable") },
 ) {
     private val cpuState = MutableStateFlow(CpuUiState())
@@ -69,6 +71,8 @@ internal class MetricSession(
         } else ServicesUi(loading = false, error = error)
         SERVICES_INTERVAL
     }
+
+    suspend fun serviceLogs(unit: String): JSONObject = fetchServiceLogs(unit)
 
     suspend fun serviceAction(unit: String, action: String) {
         try {
@@ -174,6 +178,8 @@ internal class MetricSession(
         val currentDue = networkNow.remaining(Unit, CURRENT_INTERVAL)
         if (historyKey == null) currentDue else minOf(currentDue, networkSeries.remaining(historyKey, HISTORY_INTERVAL))
     }
+
+    fun invalidateStorage() = storageNow.expire(Unit)
 
     suspend fun observeStorage(selections: Flow<String?>) = poll(selections, "Storage") { selection, error ->
         fun publish(issue: String?): Boolean {

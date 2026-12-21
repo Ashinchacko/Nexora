@@ -937,6 +937,17 @@ configure_storage() {
     as_root /usr/bin/python3 -I -B "$source_dir/deploy/storage/stage.py" "${access_options[@]}" <&3 || return 1
 }
 
+configure_storage_provisioning() {
+    [[ -n $pairing_ssh ]] || return 0
+    confirm 'Enable or upgrade storage management for the paired SSH account?' || return 0
+    local source_dir account
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    account=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
+    ensure_arch_packages python3 python btrfs btrfs-progs mkfs.btrfs btrfs-progs \
+        lsblk util-linux wipefs util-linux sudo sudo || return 1
+    as_root bash "$source_dir/deploy/storage-provision/install.sh" "$account" <&3
+}
+
 configure_podman() {
     heading 'Optional Podman integration'
     if ! confirm 'Enable Nexora inventory and authorized management for Podman?'; then
@@ -1151,6 +1162,9 @@ main() {
     configure_system_updates || return 1
     setup_tls defer-qr || return 1
     deploy_backend || return 1
+    if ! configure_storage_provisioning; then
+        error 'Optional storage management setup did not complete. HTTPS remains available.'
+    fi
     configure_backup_infrastructure --initial
     if ! configure_podman; then
         error 'Optional Podman setup did not complete. HTTPS pairing remains available.'

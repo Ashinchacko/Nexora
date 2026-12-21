@@ -304,6 +304,11 @@ internal class PairedAuthRepository(
 
     suspend fun serviceInventory(sessionId: String): JSONObject = protectedRequest(sessionId, "services")
 
+    suspend fun serviceLogs(sessionId: String, id: String): JSONObject {
+        require(Regex("[A-Za-z0-9_:][A-Za-z0-9_:.@-]{0,246}\\.service").matches(id))
+        return protectedRequest(sessionId, "services/$id/logs")
+    }
+
     suspend fun serviceAction(sessionId: String, id: String, action: String) {
         require(Regex("[A-Za-z0-9_:][A-Za-z0-9_:.@-]{0,246}\\.service").matches(id))
         require(action in setOf("start", "stop", "restart", "reload"))

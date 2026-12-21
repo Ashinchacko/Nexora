@@ -25,21 +25,24 @@ var discoveredServiceID = regexp.MustCompile(`^(?:[a-zA-Z0-9_:.@-]|\\x[0-9a-fA-F
 var serviceID = regexp.MustCompile(`^[a-zA-Z0-9_:][a-zA-Z0-9_:.@-]{0,246}\.service$`)
 
 type serviceUnit struct {
-	ID          string   `json:"id"`
-	Description string   `json:"description"`
-	Load        string   `json:"load_state"`
-	Active      string   `json:"active_state"`
-	Sub         string   `json:"sub_state"`
-	File        string   `json:"unit_file_state"`
-	Status      string   `json:"status"`
-	Enabled     *bool    `json:"enabled"`
-	Masked      bool     `json:"masked"`
-	CanStart    bool     `json:"can_start"`
-	CanStop     bool     `json:"can_stop"`
-	CanReload   bool     `json:"can_reload"`
-	PID         uint64   `json:"main_pid,omitempty"`
-	Since       int64    `json:"activated_at,omitempty"`
-	Actions     []string `json:"allowed_actions"`
+	Type          string   `json:"type,omitempty"`
+	Completed     bool     `json:"completed,omitempty"`
+	LogsAvailable bool     `json:"logs_available,omitempty"`
+	ID            string   `json:"id"`
+	Description   string   `json:"description"`
+	Load          string   `json:"load_state"`
+	Active        string   `json:"active_state"`
+	Sub           string   `json:"sub_state"`
+	File          string   `json:"unit_file_state"`
+	Status        string   `json:"status"`
+	Enabled       *bool    `json:"enabled"`
+	Masked        bool     `json:"masked"`
+	CanStart      bool     `json:"can_start"`
+	CanStop       bool     `json:"can_stop"`
+	CanReload     bool     `json:"can_reload"`
+	PID           uint64   `json:"main_pid,omitempty"`
+	Since         int64    `json:"activated_at,omitempty"`
+	Actions       []string `json:"allowed_actions"`
 }
 
 type serviceMonitor struct {
@@ -91,6 +94,10 @@ func properties(data []byte) map[string]string {
 
 func unitFields(u serviceUnit, p map[string]string) serviceUnit {
 	u.Description = p["Description"]
+	u.Type = p["Type"]
+	exit, _ := strconv.ParseUint(p["ExecMainExitTimestampMonotonic"], 10, 64)
+	u.Completed = u.Type == "oneshot" && p["Result"] == "success" && exit > 0 &&
+		(p["ActiveState"] == "inactive" || p["ActiveState"] == "active" && p["SubState"] == "exited")
 	u.Load, u.Active, u.Sub = p["LoadState"], p["ActiveState"], p["SubState"]
 	if p["UnitFileState"] != "" {
 		u.File = p["UnitFileState"]
@@ -98,7 +105,7 @@ func unitFields(u serviceUnit, p map[string]string) serviceUnit {
 	u.CanStart, u.CanStop, u.CanReload = p["CanStart"] == "yes", p["CanStop"] == "yes", p["CanReload"] == "yes"
 	u.PID, _ = strconv.ParseUint(p["MainPID"], 10, 64)
 	if u.Active == "active" || u.Active == "reloading" {
-		if t, err := time.Parse("Mon 2006-01-02 15:04:05 MST", p["ActiveEnterTimestamp,Names"]); err == nil {
+		if t, err := time.Parse("Mon 2006-01-02 15:04:05 MST", p["ActiveEnterTimestamp"]); err == nil {
 			u.Since = t.Unix()
 		}
 	}
@@ -122,7 +129,7 @@ func (m *serviceMonitor) inventory(ctx context.Context, fresh bool) ([]serviceUn
 		Unit  string `json:"unit_file"`
 		State string
 	}
-	const cols = "Id,Description,LoadState,ActiveState,SubState,UnitFileState,CanStart,CanStop,CanReload,MainPID,ActiveEnterTimestamp"
+	const cols = "Id,Description,LoadState,ActiveState,SubState,UnitFileState,CanStart,CanStop,CanReload,MainPID,ActiveEnterTimestamp,Names,Type,Result,ExecMainExitTimestampMonotonic"
 	for _, q := range []struct {
 		args []string
 		out  any
@@ -191,6 +198,7 @@ func (m *serviceMonitor) inventory(ctx context.Context, fresh bool) ([]serviceUn
 			u.Enabled = &x
 		}
 		u.Actions = []string{}
+		u.LogsAvailable = serviceLogAvailable(u.ID)
 		if validConcrete(u.ID) && !criticalUnit(u.ID+" "+u.Description) {
 			for _, action := range policy[u.ID] {
 				if applicable(u, action) {
@@ -293,6 +301,24 @@ func (a *api) serviceRoutes(mux *http.ServeMux) {
 			return
 		}
 		reply(w, 200, map[string]any{"services": units})
+	}))
+	mux.HandleFunc("GET /api/v1/services/{id}/logs", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
+		file, err := openServiceLog(serviceLogDirectory, r.PathValue("id"))
+		if err != nil {
+			if serviceLogMissing(err) {
+				apiError(w, 404, "service_logs_unavailable")
+			} else {
+				apiError(w, 503, "service_logs_unavailable")
+			}
+			return
+		}
+		defer file.Close()
+		log, truncated, err := readServiceLog(file)
+		if err != nil {
+			apiError(w, 503, "service_logs_unavailable")
+			return
+		}
+		reply(w, 200, map[string]any{"text": log, "truncated": truncated})
 	}))
 	mux.HandleFunc("POST /api/v1/services/{id}/actions", a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, _ []byte) {
 		id := r.PathValue("id")
