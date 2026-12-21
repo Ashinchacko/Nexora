@@ -20,7 +20,7 @@ import uuid
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE / "storage" if (HERE / "storage").is_dir() else HERE.parent / "storage")]
 from common import StorageError, run
-from inventory import discover
+from inventory import _unescape, discover
 from stage import validate_profile, verify_device
 
 STATE = Path("/var/lib/nexora-storage-provision")
@@ -185,14 +185,55 @@ def unit(identifier):
 
 
 def reserved_job_plans(jobs):
-    deleted = {job.get("uuid") for job in jobs
-               if job.get("operation") in ("delete", "remove") and job["status"] == "succeeded"}
+    deleted = {job["uuid"] for job in jobs if job.get("uuid")
+               and job.get("operation") in ("delete", "remove") and job["status"] == "succeeded"}
     for job in jobs:
         if job.get("operation") not in {None, "create"}:
             continue
         uncertain = job["status"] in {"failed", "partial", "interrupted"} and job.get("format_started")
-        if uncertain or job["status"] == "succeeded" and job.get("fsid") not in deleted:
+        if (uncertain or job["status"] == "succeeded") and job.get("fsid") not in deleted:
             yield job["plan"], bool(uncertain)
+
+
+def retired_raid_targets(jobs):
+    latest = {}
+    for job in sorted(jobs, key=lambda item: item.get("created", 0)):
+        operation = job.get("operation") or "create"
+        if operation in {"create", "delete", "remove"} and (
+            job["status"] == "succeeded" or job.get("format_started") or job.get("change_started")
+        ) and job.get("target"):
+            latest[job["target"]] = job
+    return {target: job for target, job in latest.items()
+            if job.get("operation") == "delete" and job["status"] == "succeeded"}
+
+
+def installer_name_conflicts(jobs):
+    released = {value.casefold() for job in jobs
+                if job.get("operation") == "delete" and job["status"] == "succeeded"
+                for value in (Path(job["target"]).name, job["name"])}
+    return {name.casefold(): "reserved" for name in RESERVED_NAMES if name.casefold() not in released}
+
+
+def job_name_conflicts(jobs):
+    conflicts = {}
+
+    def record(job, reason):
+        for value in (job.get("name", ""), job.get("label", ""), Path(job.get("target", "")).name):
+            if STORAGE_NAME.fullmatch(value):
+                conflicts[value.casefold()] = reason
+
+    for plan, uncertain in reserved_job_plans(jobs):
+        record(plan, "recovery" if uncertain else "registered")
+    for job in jobs:
+        if job["status"] in ACTIVE:
+            record(job, "pending")
+        elif job.get("operation") in {"delete", "remove"} and job.get("change_started") and job["status"] != "succeeded":
+            record(job, "recovery")
+    return conflicts
+
+
+def signature_labels(disks):
+    return {probe[3] for disk in disks for _, _, _, probes in disk.identity[4] for probe in probes if probe[3]}
 
 
 def unfinished_decommission_members(jobs):
@@ -210,19 +251,25 @@ def unfinished_wipe_drives(jobs):
 def publish(*, scan=False):
     group = grp.getgrnam("nexora-storage-provision").gr_gid
     safe_directory(RUNTIME, 0o750, group)
+    jobs = sorted(map(observed_status, existing_jobs()), key=lambda job: job["created"], reverse=True)
+    retired = retired_raid_targets(jobs)
+    changed_at = max((job.get("finished") or 0 for job in jobs
+                      if job.get("operation") != "scrub" and job["status"] in {"succeeded", "partial"}), default=0)
     inventory = RUNTIME / "inventory.json"
     try:
         data = json.loads(read_root_file(inventory, 500_000, private=False))
     except FileNotFoundError:
         data = {"drives": [], "at": 0, "error": "Waiting for storage inventory."}
-    if scan and stamp() - data["at"] >= 25_000:
+    if scan and (stamp() - data["at"] >= 25_000 or data.get("storage_changed_at") != changed_at):
         try:
             from maintenance import inspect_arrays
-            from mounting import unavailable_names
+            from mounting import name_conflicts
             disks = discover_disks()
             require(len(disks) <= 64, "Too many drives for bounded provisioning inventory.")
+            names = name_conflicts(retired, labels=signature_labels(disks))
             data = {"drives": [public_drive(disk) for disk in disks], "at": stamp(), "error": None,
-                    "unavailable_names": sorted(unavailable_names())[:256]}
+                    "storage_changed_at": changed_at,
+                    "name_conflicts": dict(sorted(names.items())[:256])}
             try:
                 data["arrays"] = inspect_arrays()
             except (StorageError, OSError, ValueError, LookupError, subprocess.SubprocessError):
@@ -244,12 +291,15 @@ def publish(*, scan=False):
         except (StorageError, OSError, ValueError, KeyError) as exc:
             data = {"drives": [], "at": stamp(), "error": clean(exc)}
         atomic(inventory, data, group=group, mode=0o640)
-    jobs = sorted(map(observed_status, existing_jobs()), key=lambda job: job["created"], reverse=True)
     visible = ("id", "name", "target", "profile", "purpose", "stage", "status", "error", "finished",
                "fsid", "total", "available", "data_path", "completed", "format_started",
                "operation", "uuid", "released", "erasing_member", "change_started", "erase_started")
-    unavailable_names = set(data.get("unavailable_names", [])) | RESERVED_NAMES
-    unavailable_names.update(plan["name"] for plan, _ in reserved_job_plans(jobs))
+    conflicts = {name.casefold(): "occupied" for name in data.get("unavailable_names", [])}
+    conflicts.update(data.get("name_conflicts", {}))
+    conflicts.update(job_name_conflicts(jobs))
+    for name, reason in installer_name_conflicts(jobs).items():
+        conflicts.setdefault(name, reason)
+    conflicts = dict(sorted(conflicts.items())[:256])
     uncertain_members = unfinished_decommission_members(jobs)
     uncertain_wipes = unfinished_wipe_drives(jobs)
     for drive in data["drives"]:
@@ -258,7 +308,7 @@ def publish(*, scan=False):
         if drive["id"] in uncertain_wipes:
             drive["reasons"] = [*drive["reasons"][:15], "An unfinished drive wipe requires administrator review."]
     data.update(version=1, account=account().pw_name, auth_background=True, wipe_drive=True, remove_standalone=True,
-                unavailable_names=sorted(unavailable_names, key=lambda value: (value.casefold(), value))[:256],
+                unavailable_names=list(conflicts), name_conflicts=conflicts,
                 jobs=[{key: job[key] for key in visible if key in job} for job in jobs[:24]])
     atomic(RUNTIME / "status.json", data, group=group, mode=0o640)
 
@@ -292,8 +342,6 @@ def parse_request(payload, *, compact_only=False):
         require(plan["snapshot"] == "skip" and all(plan[key] is None for key in ("calendar", "daily", "weekly", "monthly")),
                 "Data-drive backup and snapshot registration are no longer supported. Refresh the storage helper and app.")
         require(isinstance(plan["purpose"], str) and plan["purpose"] in PURPOSES, "Invalid purpose.")
-    require(not {plan["name"].casefold(), plan["label"].casefold(), plan["target"][9:].casefold()}
-            .intersection(name.casefold() for name in RESERVED_NAMES), "The installer reserves that storage name.")
     require(type(plan["erase"]) is bool, "Invalid signature acknowledgement.")
     require(isinstance(plan["profile"], str) and plan["profile"] in PROFILE, "Invalid RAID profile.")
     check_review_age(plan["reviewed_at"], "The drive review expired. Refresh storage and review the selection again.")
@@ -331,7 +379,7 @@ def selected_disks(plan, disks):
     return chosen
 
 
-def check_other_namespaces(disks):
+def check_other_namespaces(disks, *, target=None):
     numbers = {dict(metadata)["maj:min"] for disk in disks for _, metadata, _, _ in disk.identity[4]}
     names = {"/dev/" + name for disk in disks for name, _, _, _ in disk.identity[4]}
     seen = set()
@@ -350,13 +398,20 @@ def check_other_namespaces(disks):
             key = (process / "ns/mnt").stat().st_ino
             if key in seen:
                 continue
-            rows = (process / "mountinfo").read_text().splitlines()
+            rows = os.fsdecode((process / "mountinfo").read_bytes()).split("\n")
         except (FileNotFoundError, ProcessLookupError):
             continue
         for row in rows:
+            if not row:
+                continue
             left, right = row.split(" - ", 1)
-            source = right.split()[1]
-            require(left.split()[2] not in numbers
+            source = right.split(" ", 2)[1]
+            fields = left.split(" ")
+            if target:
+                mount = _unescape(fields[4]).casefold()
+                require(mount != target and not mount.startswith(target + "/"),
+                        "Storage is already mounted at this location in another mount namespace.")
+            require(fields[2] not in numbers
                     and (not source.startswith("/dev/") or os.path.realpath(source) not in names),
                     "A selected drive is mounted in a host mount namespace.")
         seen.add(key)
@@ -390,7 +445,8 @@ def check_inactive_btrfs(disks):
 
 def preflight(plan, *, current_id=None):
     from mounting import check_target
-    selected = selected_disks(plan, discover_disks())
+    disks = discover_disks()
+    selected = selected_disks(plan, disks)
     keys = {item["id"] for item in plan["devices"]}
     stored = [observed_status(job) for job in existing_jobs() if job["id"] != current_id]
     require(not any(job["status"] in ACTIVE for job in stored), "A storage job is already active.")
@@ -398,17 +454,25 @@ def preflight(plan, *, current_id=None):
             "A selected drive belongs to an unfinished RAID deletion. Review the original job.")
     require(not keys.intersection(unfinished_wipe_drives(stored)),
             "A selected drive has an unfinished wipe. Review the original job.")
+    reusable_targets = retired_raid_targets(stored)
+    conflicts = {**installer_name_conflicts(stored), **job_name_conflicts(stored)}
+    messages = {
+        "reserved": "The installer reserves this storage name.",
+        "recovery": "An earlier storage operation needs review before this name can be reused.",
+        "registered": "An existing storage registration reserves this name or location.",
+    }
+    for name in (plan["name"], plan["label"], Path(plan["target"]).name):
+        reason = conflicts.get(name.casefold())
+        require(reason is None, messages.get(reason, "An active operation reserves this storage name."))
     for other, uncertain in reserved_job_plans(stored):
-        require(not any(plan[key].casefold() == other[key].casefold() for key in ("name", "label", "target")),
-                "This storage name, label or mount path is already reserved.")
         if uncertain:
             require(not keys.intersection(item["id"] for item in other["devices"]),
                     "A drive needs administrator review after earlier formatting began.")
-    check_target(plan)
-    check_other_namespaces(selected)
+    check_target(plan, reusable_targets, labels=signature_labels(disks))
+    check_other_namespaces(selected, target=plan["target"].casefold())
     check_backup_references(selected)
     check_inactive_btrfs(selected)
-    return selected
+    return selected, plan["target"] in reusable_targets
 
 
 def summary(plan, disks):
@@ -736,11 +800,10 @@ def work(identifier):
             require(account().pw_name == plan["account"], "Provisioning enrollment changed.")
             require(plan.get("snapshot", "skip") == "skip",
                     "This legacy request includes an unsupported data-drive snapshot policy. Review a new request.")
-            disks = preflight(plan, current_id=identifier)
+            disks, reuse_target = preflight(plan, current_id=identifier)
             if plan["profile"] != "single":
                 validate_profile(plan["profile"], disks)
-                disks = selected_disks(plan, discover_disks())
-                check_other_namespaces(disks)
+                disks, reuse_target = preflight(plan, current_id=identifier)
             for disk in disks:
                 verify_device(disk)
             job["format_started"] = True
@@ -754,7 +817,7 @@ def work(identifier):
             filesystem, paths = format_filesystem(plan, disks)
             job["fsid"] = filesystem
             save()
-            result = complete_mount(plan, filesystem, paths, progress)
+            result = complete_mount(plan, filesystem, paths, progress, reuse_target=reuse_target)
             job.update(result)
             progress("complete")
             job["status"] = "succeeded"

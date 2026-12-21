@@ -7,12 +7,14 @@ import io
 import json
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy" / "storage-provision"))
 import engine
+import mounting
 from common import StorageError
 from inventory import Disk
 
@@ -55,7 +57,7 @@ class ProvisionPlanTests(unittest.TestCase):
             engine.parse_request(encode(compact_plan(disks[0], profile="raid1")), compact_only=True)
 
     def test_rejects_destructive_request_changes_and_expired_review(self):
-        for fields in ({"target": "/etc"}, {"target": "/Storage/../etc"}, {"label": "General_Storage"},
+        for fields in ({"target": "/etc"}, {"target": "/Storage/../etc"}, {"label": "General/Storage"},
                        {"confirmation": "different"}, {"purpose": ["general"]}, {"reviewed_at": 1}):
             with self.subTest(fields=fields), self.assertRaises(StorageError):
                 engine.parse_request(encode(plan(drive(), **fields)))
@@ -73,8 +75,8 @@ class ProvisionPlanTests(unittest.TestCase):
                                           "subvolume": "volume-" + request["id"], "erase": False,
                                           "reviewed_at": request["reviewed_at"], "devices": request["drives"]})
 
-    def test_compact_request_rejects_reserved_names_overrides_and_old_backups(self):
-        for name in ("GENERAL_STORAGE", "MAIN", "../boot", "Media Storage", "Media.1"):
+    def test_compact_request_rejects_invalid_names_overrides_and_old_backups(self):
+        for name in ("../boot", "Media Storage", "Media.1"):
             with self.subTest(name=name), self.assertRaises(StorageError):
                 engine.parse_request(encode(compact_plan(drive(), name=name, confirm=name)))
         for override in ({"confirm": "different"}, {"target": "/etc"}, {"reviewed_at": 1},
@@ -92,6 +94,91 @@ class ProvisionPlanTests(unittest.TestCase):
         scrub = {"operation": "scrub", "status": "succeeded"}
         self.assertEqual(list(engine.reserved_job_plans([create, scrub, delete])), [])
         self.assertEqual(list(engine.reserved_job_plans([create, scrub])), [(create["plan"], False)])
+        partial = {**create, "status": "partial", "format_started": True}
+        self.assertEqual(list(engine.reserved_job_plans([partial, delete])), [])
+        self.assertEqual(list(engine.reserved_job_plans([partial])), [(create["plan"], True)])
+
+    def test_installer_names_are_released_only_after_successful_deletion(self):
+        old = {"operation": "delete", "status": "partial", "name": "General_Storage",
+               "target": "/Storage/main", "uuid": "old", "created": 1, "change_started": True}
+        completed = {**old, "status": "succeeded"}
+        self.assertEqual(engine.installer_name_conflicts([old]), {"general_storage": "reserved", "main": "reserved"})
+        self.assertEqual(engine.retired_raid_targets([old]), {})
+        self.assertEqual(engine.job_name_conflicts([old]), {"general_storage": "recovery", "main": "recovery"})
+        self.assertEqual(engine.installer_name_conflicts([completed]), {})
+        self.assertEqual(set(engine.retired_raid_targets([completed])), {"/Storage/main"})
+        self.assertEqual(engine.job_name_conflicts([completed]), {})
+        newer = {**old, "created": 2}
+        self.assertEqual(engine.retired_raid_targets([newer, completed]), {})
+
+    def test_raid_and_standalone_admission_reuse_a_verified_retired_location(self):
+        disks = [drive(1), drive(2)]
+        with tempfile.TemporaryDirectory() as temporary, contextlib.ExitStack() as stack:
+            root = Path(temporary)
+            target = root / "Media_Storage"
+            target.mkdir()
+            old = {"id": "b" * 32, "operation": "create", "status": "succeeded", "fsid": "old", "created": 1,
+                   "target": str(target), "plan": {"name": target.name, "target": str(target)}}
+            deleted = {"id": "c" * 32, "operation": "delete", "status": "succeeded", "uuid": "old",
+                       "name": target.name, "target": str(target), "created": 2}
+            jobs = stack.enter_context(patch.object(engine, "existing_jobs", return_value=[old, deleted]))
+            stack.enter_context(patch.object(engine, "discover_disks", return_value=disks))
+            for name in ("check_other_namespaces", "check_backup_references", "check_inactive_btrfs"):
+                stack.enter_context(patch.object(engine, name))
+            stack.enter_context(patch.object(mounting, "STORAGE", root))
+            stack.enter_context(patch.object(mounting, "_local_account"))
+            stack.enter_context(patch.object(mounting, "run"))
+            stack.enter_context(patch.object(mounting.pool, "_read_fstab", return_value=(b"", None)))
+            stack.enter_context(patch.object(mounting.pool, "_mounts", return_value=[]))
+            stack.enter_context(patch.object(mounting.pool, "_inventory", return_value=[]))
+            for profile, selected in (("single", disks[:1]), ("raid1", disks)):
+                request = engine.parse_request(encode(compact_plan(*selected, profile=profile)))
+                request.update(target=str(target), account="owner")
+                self.assertEqual(engine.preflight(request), (selected, True))
+            jobs.return_value = [old]
+            with self.assertRaisesRegex(StorageError, "registration reserves"):
+                engine.preflight(request)
+
+    def test_active_job_blocks_a_second_admission_even_with_different_drives(self):
+        selected = drive(2)
+        current = engine.parse_request(encode(compact_plan(selected)))
+        queued = {"id": "b" * 32, "operation": "create", "status": "queued", "name": "media_storage",
+                  "target": "/Storage/media_storage", "boot": "test", "updated": engine.stamp()}
+        with (patch.object(engine, "discover_disks", return_value=[selected]),
+              patch.object(engine, "existing_jobs", return_value=[queued]),
+              patch.object(engine, "boot_id", return_value="test"),
+              patch("mounting.check_target") as check_target):
+            with self.assertRaisesRegex(StorageError, "job is already active"):
+                engine.preflight(current)
+        check_target.assert_not_called()
+        self.assertEqual(engine.job_name_conflicts([queued]), {"media_storage": "pending"})
+
+    def test_deletion_bypasses_stale_inventory_and_keeps_completed_jobs_in_report(self):
+        now = engine.stamp()
+        create = {"id": "a" * 32, "operation": "create", "status": "succeeded", "fsid": "old",
+                  "target": "/Storage/main", "name": "General_Storage", "created": now - 3000,
+                  "finished": now - 2000, "plan": {"name": "General_Storage"}}
+        delete = {"id": "b" * 32, "operation": "delete", "status": "succeeded", "uuid": "old",
+                  "target": "/Storage/main", "name": "General_Storage", "created": now - 1000, "finished": now}
+        cached = {"drives": [], "at": now - 500, "error": None, "storage_changed_at": now - 2000,
+                  "name_conflicts": {"main": "mount", "general_storage": "label"}}
+        writes = {}
+        with (patch.object(engine.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=123)),
+              patch.object(engine, "safe_directory"),
+              patch.object(engine, "existing_jobs", return_value=[create, delete]),
+              patch.object(engine, "read_root_file", return_value=json.dumps(cached).encode()),
+              patch.object(engine, "discover_disks", return_value=[]),
+              patch.object(engine, "account", return_value=SimpleNamespace(pw_name="owner")),
+              patch.object(engine, "atomic", side_effect=lambda p, value, **_: writes.update({p.name: value})),
+              patch("mounting.name_conflicts", return_value={}) as conflicts,
+              patch("maintenance.inspect_arrays", return_value=[]),
+              patch("decommission_inventory.review_arrays", return_value=[])):
+            engine.publish(scan=True)
+        conflicts.assert_called_once_with({"/Storage/main": delete}, labels=set())
+        status = writes["status.json"]
+        self.assertEqual(status["storage_changed_at"], now)
+        self.assertEqual(status["unavailable_names"], [])
+        self.assertEqual([job["id"] for job in status["jobs"]], [delete["id"], create["id"]])
 
     def test_partial_decommission_protects_unchanged_member_identity(self):
         selected = drive()

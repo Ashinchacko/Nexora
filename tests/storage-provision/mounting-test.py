@@ -92,9 +92,57 @@ class MountVerificationTest(unittest.TestCase):
             live_fstab = fstab.replace(b"/Storage/", f"{root}/".encode())
             stack.enter_context(patch.object(mounting.pool, "_read_fstab", return_value=(live_fstab, None)))
             stack.enter_context(patch.object(mounting, "_local_account"))
-            self.assertEqual(mounting.unavailable_names(), {"mEdia", "Current", "Detected", "Persistent", "Offline"})
-            with self.assertRaisesRegex(StorageError, "already in use"):
+            self.assertEqual(mounting.name_conflicts(), {
+                "media": "directory", "current": "mount", "detected": "label", "persistent": "fstab", "offline": "fstab",
+            })
+            with self.assertRaisesRegex(StorageError, "directory or file"):
                 mounting.check_target({**PLAN, "target": str(root / "Media")})
+
+    def test_reuse_requires_exact_retired_path_and_preserves_existing_data(self):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            root = Path(temp)
+            retired = root / "Media"
+            retired.mkdir(mode=0o700)
+            known = {str(retired)}
+            stack.enter_context(patch.object(mounting, "STORAGE", root))
+            mounts = stack.enter_context(patch.object(mounting.pool, "_mounts", return_value=[]))
+            labels = stack.enter_context(patch.object(mounting.pool, "_inventory", return_value=[]))
+            fstab = stack.enter_context(patch.object(mounting.pool, "_read_fstab", return_value=(b"", None)))
+            stack.enter_context(patch.object(mounting, "_local_account"))
+            stack.enter_context(patch.object(mounting, "run"))
+            plan = {**PLAN, "target": str(retired)}
+
+            with self.assertRaisesRegex(StorageError, "directory or file"):
+                mounting.check_target(plan)
+            with self.assertRaisesRegex(StorageError, "directory or file"):
+                mounting.check_target({**plan, "target": str(root / "media")}, known)
+            mounting.check_target(plan, known)
+            identity = retired.stat().st_ino
+            mounting._ensure_empty_target(retired, reuse=True)
+            self.assertEqual(retired.stat().st_ino, identity)
+            self.assertEqual(retired.stat().st_mode & 0o777, 0)
+            retired.chmod(0o700)
+            with self.assertRaisesRegex(StorageError, "filesystem uses"):
+                mounting.check_target(plan, known, labels={"MEDIA"})
+            labels.return_value = [{"label": "media"}]
+            self.assertEqual(mounting.name_conflicts(known)["media"], "label")
+            labels.return_value = []
+            fstab.return_value = (f"UUID=old {retired} btrfs defaults 0 0\n".encode(), None)
+            self.assertEqual(mounting.name_conflicts(known)["media"], "fstab")
+            fstab.return_value = (b"", None)
+            mounts.return_value = [{"target": str(retired / "nested")}]
+            self.assertEqual(mounting.name_conflicts(known)["media"], "mount")
+            mounts.return_value = []
+            data = retired / "keep.txt"
+            data.write_text("keep")
+            with self.assertRaisesRegex(StorageError, "empty and safe"):
+                mounting.check_target(plan, known)
+            with self.assertRaisesRegex(StorageError, "contains data"):
+                mounting._ensure_empty_target(retired, reuse=True)
+            self.assertEqual(data.read_text(), "keep")
+            linked = root / "Link"
+            linked.symlink_to(retired)
+            self.assertEqual(mounting.name_conflicts({str(linked)})["link"], "unsafe_directory")
 
     def test_persistence_keeps_unrelated_entries_and_verifies_mount(self):
         self._exercise_persistence(fail=False)

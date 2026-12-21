@@ -209,7 +209,7 @@ internal fun ioRate(rate: Double?): String {
         }
         val readLabel = "Read ${ioRate(device?.read ?: memberSample?.read)}"
         val writeLabel = "Write ${ioRate(device?.write ?: memberSample?.write)}"
-        if (!logicalPool) Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Text(readLabel, Modifier.weight(1f), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
             Text(writeLabel, Modifier.weight(1f), color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelMedium)
         }
@@ -225,33 +225,17 @@ internal fun ioRate(rate: Double?): String {
         val bounds = io.bounds()
         if (!logicalPool || read.any { it.value != null } || write.any { it.value != null }) {
             TelemetryChart(io.lines, bounds.first, bounds.second, "I/O for ${device?.name}. $readLabel. $writeLabel. ${rate.label}",
-                Modifier.fillMaxWidth().height(112.dp), grid = true, windowKey = device?.id to paging?.request,
+                Modifier.fillMaxWidth().height(150.dp), grid = true, windowKey = device?.id to paging?.request,
                 timeWindow = window, maximumGapMs = io.maximumGapMs, animateSamples = false)
         }
 
-        val usage = TelemetryLine("Utilization", primary, samples.map { it.extrema.point(it.at, it.utilizationPercent, 2) })
-        if (logicalPool || usage.points.any { it.value != null }) {
-            MetricLabel("Storage utilization (%)")
-            TelemetryChart(listOf(usage), 0.0, 100.0,
-                "Storage utilization for ${device?.name}", Modifier.fillMaxWidth().height(70.dp),
-                timeWindow = window, maximumGapMs = metadata?.let { maxOf(120_000, it.intervalMs * 2) }, animateSamples = false)
-        }
-        val thermal = TelemetryLine("Drive temperature", primary, samples.map { it.extrema.point(it.at, it.temperatureC, 3) })
-        if (thermal.points.any { it.value != null }) {
-            MetricLabel("Drive temperature (°C)")
-            val heat = MonitorHistory(listOf(thermal), "°C", window = window)
-            val (min, max) = heat.bounds()
-            TelemetryChart(heat.lines, min, max, "Drive temperature for ${device?.name}",
-                Modifier.fillMaxWidth().height(70.dp), timeWindow = window,
-                maximumGapMs = metadata?.let { maxOf(120_000, it.intervalMs * 2) }, animateSamples = false)
-        }
         if (window != null) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 MetricLabel(historyLabel(window.start, range))
                 MetricLabel(historyLabel(window.endInclusive, range))
             }
         }
-        val notice = storage.error ?: historyNotice(io.copy(lines = io.lines + usage + thermal), range) ?: when {
+        val notice = storage.error ?: historyNotice(io, range) ?: when {
             device == null -> "No I/O samples"
             samples.isEmpty() && metadata == null -> "Loading history…"
             else -> null

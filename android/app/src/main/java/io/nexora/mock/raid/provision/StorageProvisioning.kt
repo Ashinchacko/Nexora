@@ -116,18 +116,41 @@ internal data class ProvisionState(
     val arrays: List<ProvisionArrayHealth> = emptyList(),
     val deletionReviews: List<RaidDeletionReview> = emptyList(),
     val unavailableNames: Set<String> = emptySet(),
+    val nameConflicts: Map<String, String>? = null,
+    val storageChangedAt: Long = 0L,
     val authorizing: Boolean = false, val awaitingPassword: Boolean = false,
     val awaitingReceipt: Boolean = false, val trackedJobId: String? = null, val authorizationNotice: String? = null,
 ) {
     val pendingAuthorization get() = authorizing || awaitingReceipt
     val authorizationAvailable get() = authBackground && fresh && account != null && !pendingAuthorization &&
         jobs.none { it.status in setOf("queued", "running") }
+    val latestStorageChange get() = maxOf(storageChangedAt,
+        jobs.filter { !it.isScrub && it.status in setOf("succeeded", "partial") }.maxOfOrNull { it.finished ?: 0L } ?: 0L)
+
+    fun nameConflict(name: String): String? {
+        val key = name.lowercase()
+        val reason = nameConflicts?.get(key)
+        if (reason == null && unavailableNames.none { it.equals(name, ignoreCase = true) }) {
+            if (nameConflicts != null || key !in setOf("main", "general_storage")) return null
+            return "The server reserves this name for installer-managed storage."
+        }
+        return when (reason) {
+            "mount" -> "Storage is already mounted at this location."
+            "fstab" -> "A startup mount entry uses this name or location."
+            "label" -> "This label belongs to an existing filesystem."
+            "directory" -> "A file or directory already exists at this mount location."
+            "unsafe_directory" -> "The former mount directory must be empty and safe to reuse."
+            "pending" -> "An active storage operation reserves this name."
+            "recovery" -> "Review the earlier storage operation before reusing this name."
+            "registered" -> "An existing storage registration reserves this name or location."
+            "reserved" -> "The server reserves this name for installer-managed storage."
+            else -> "The server reports a conflict for this name. Check existing mounts and storage operations."
+        }
+    }
 }
 
 private val storageNamePattern = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-internal fun validProvisionName(name: String): Boolean =
-    storageNamePattern.matches(name) && !name.equals("General_Storage", ignoreCase = true) &&
-        !name.equals("main", ignoreCase = true)
+internal fun validProvisionName(name: String): Boolean = storageNamePattern.matches(name)
 
 private val idPattern = Regex("[0-9a-f]{32}")
 private val revisionPattern = Regex("[0-9a-f]{64}")
@@ -201,6 +224,12 @@ internal fun decodeProvisionReport(body: JSONObject, username: String): Provisio
         unavailableNames = body.optJSONArray("unavailable_names")?.takeIf { it.length() <= 512 }?.let { values ->
             List(values.length()) { values.optString(it) }.filter(storageNamePattern::matches).toSet()
         }.orEmpty(),
+        nameConflicts = body.optJSONObject("name_conflicts")?.takeIf { it.length() <= 512 }?.let { conflicts ->
+            conflicts.keys().asSequence().filter(storageNamePattern::matches).mapNotNull { key ->
+                conflicts.text(key)?.let { key.lowercase() to it }
+            }.toMap()
+        },
+        storageChangedAt = body.number("storage_changed_at") ?: 0L,
         arrays = List(arrays.length()) { index ->
             val array = arrays.getJSONObject(index)
             val counters = array.optJSONObject("device_errors")
@@ -243,7 +272,7 @@ internal class StorageProvisioning(
     fun submit(plan: ProvisionPlan): Boolean {
         val current = state.value
         if (!ready(current) || !plan.confirmed || plan.drives.any { it !in current.drives } ||
-            current.unavailableNames.any { it.equals(plan.name, ignoreCase = true) }) return false
+            current.nameConflict(plan.name) != null) return false
         val id = newId()
         return authorize(Receipt(id, current.serverAt), plan.encode(id, current.serverAt))
     }

@@ -54,15 +54,24 @@ import io.nexora.mock.R
 }
 
 @Composable private fun StorageMenu(
-    device: StorageDevice, delete: (() -> Unit)? = null, remove: (() -> Unit)? = null, details: () -> Unit,
+    device: StorageDevice, delete: (() -> Unit)? = null, remove: (() -> Unit)? = null, details: (() -> Unit)?,
+    initialize: (() -> Unit)? = null, wipe: (() -> Unit)? = null,
 ) {
     var opened by remember(device.id) { mutableStateOf(false) }
     Box {
-        MotionIconButton(onClick = { opened = true }) {
+        MotionIconButton(onClick = { opened = true }, enabled =
+            details != null || delete != null || remove != null || initialize != null || wipe != null) {
             Icon(painterResource(R.drawable.ic_more), "Actions for ${device.displayName}", Modifier.size(20.dp))
         }
         DropdownMenu(opened, { opened = false }, Modifier.heightIn(max = 420.dp)) {
-            DropdownMenuItem(text = { Text("Details") }, onClick = { opened = false; details() })
+            details?.let { action -> DropdownMenuItem(text = { Text("Details") }, onClick = { opened = false; action() }) }
+            initialize?.let { action ->
+                DropdownMenuItem(text = { Text("Initialize drive") }, onClick = { opened = false; action() })
+            }
+            wipe?.let { action ->
+                DropdownMenuItem(text = { Text("Wipe drive", color = MaterialTheme.colorScheme.error) },
+                    onClick = { opened = false; action() })
+            }
             if (remove != null) {
                 HorizontalDivider()
                 DropdownMenuItem(text = { Text("Remove standalone storage") },
@@ -79,15 +88,12 @@ import io.nexora.mock.R
     }
 }
 
-@Composable private fun Capacity(device: StorageDevice) {
-    val total = device.fsTotal
-    val used = device.fsUsed
-    if (total != null && total > 0 && used != null) {
-        UsageBar((used.toDouble() / total).toFloat().coerceIn(0f, 1f))
-    }
-    Field("Used", formatBytes(used))
-    Field("Total usable", formatBytes(total ?: device.capacityBytes.takeIf { device.raid != null }))
-    Field("Available", formatBytes(device.fsAvailable))
+@Composable private fun Capacity(capacity: StorageCapacity) = StorageCard {
+    SectionTitle("Capacity")
+    capacity.usage?.let { UsageBar(it.fraction) }
+    Field("Used", formatBytes(capacity.used))
+    Field("Total usable", formatBytes(capacity.total))
+    Field("Available", formatBytes(capacity.available))
 }
 
 internal val ProvisionJob.inProgress get() = status == "queued" || status == "running"
@@ -110,11 +116,12 @@ internal fun StorageDevice.arrayWarning(): String? {
     else statusLabel.takeIf { it in setOf("Warning", "Degraded", "Failing") }
 }
 
-@Composable private fun Overview(device: StorageDevice, temperature: Double?) = StorageCard {
+@Composable private fun Overview(device: StorageDevice, temperature: Double?, physicalCapacity: Long? = null) = StorageCard {
     SectionTitle("Overview")
     MetricLabel(device.raid?.level?.storageLabel() ?: device.kind.takeIf(String::isNotBlank)?.storageLabel() ?: "Drive")
     val status = if (device.raid == null) device.statusLabel else device.arrayWarning()
     status?.let { Badge(it, statusTint(it)) }
+    physicalCapacity?.let { Field("Physical capacity", formatBytes(it)) }
     Field("Temperature", temperature?.let { "${formatNumber(it)} °C" } ?: "Unavailable")
 }
 
@@ -379,6 +386,9 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
                 )
                 val arrays = storage.devices.detectedArrays()
                 val drives = storage.devices.physicalDisks()
+                val waiting = provision.drives.filter { drive ->
+                    drive.eligible && drives.none { provision.matchingDrive(it)?.id == drive.id }
+                }
                 PullToRefreshBox(isRefreshing = refreshing, onRefresh = onRefresh, modifier = Modifier.weight(1f)) {
                     MotionDestination(tab, direction = if (tab == 0) -1 else 1, modifier = Modifier.fillMaxSize()) {
                         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
@@ -386,7 +396,7 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
                             item {
                                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                                     Column(Modifier.weight(1f)) {
-                                        val count = if (tab == 0) drives.size else arrays.size
+                                        val count = if (tab == 0) drives.size + waiting.size else arrays.size
                                         SectionTitle(if (tab == 0) "Drives" else "Arrays")
                                         MetricLabel(if (tab == 0) "$count ${if (count == 1) "drive" else "drives"}"
                                             else "$count ${if (count == 1) "array" else "arrays"}")
@@ -417,18 +427,16 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
                                             onWipe?.let { callback -> { callback(drive) } })
                                     }
                                 }
-                                val waiting = provision.drives.filter { drive ->
-                                    drive.eligible && drives.none { provision.matchingDrive(it)?.id == drive.id }
-                                }
                                 items(waiting, key = { "provision-drive-${it.id}" }) { drive ->
-                                    StorageCard {
-                                        Text(drive.model.ifBlank { drive.device }, style = MaterialTheme.typography.titleMedium)
-                                        MetricLabel(formatBytes(drive.bytes))
-                                        ProvisionDriveAction(drive, if (canProvision) ({ wizard = drive.id }) else null,
-                                            onWipe?.let { callback -> { callback(drive) } })
-                                    }
+                                    val reported = StorageDevice(id = drive.id, model = drive.model.ifBlank { "Drive" },
+                                        capacityBytes = drive.bytes)
+                                    DriveCard(reported, reported.cardPresentation(emptyList()), click = null,
+                                        initialize = if (canProvision) ({ wizard = drive.id }) else null,
+                                        wipe = onWipe?.takeIf { drive.canWipe }?.let { callback -> { callback(drive) } })
                                 }
-                                if (drives.isEmpty() && !storage.loading && storage.error == null) item { MetricLabel("No storage devices") }
+                                if (drives.isEmpty() && waiting.isEmpty() && !storage.loading && storage.error == null) {
+                                    item { MetricLabel("No storage devices") }
+                                }
                             } else {
                                 items(arrays, key = { "array-${it.id}" }) { array ->
                                     val info = requireNotNull(array.raid)
@@ -450,38 +458,33 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
 }
 
 @Composable private fun DriveCard(
-    device: StorageDevice, presentation: DriveCardPresentation, click: () -> Unit,
+    device: StorageDevice, presentation: DriveCardPresentation, click: (() -> Unit)?,
     modifier: Modifier = Modifier, remove: (() -> Unit)? = null,
+    initialize: (() -> Unit)? = null, wipe: (() -> Unit)? = null,
 ) = StorageCard(click, modifier) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         StorageIcon()
         Column(Modifier.weight(1f)) {
             Text(presentation.model, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            val description = listOfNotNull(device.kind.takeIf(String::isNotBlank), presentation.location)
-            if (description.isNotEmpty()) MetricLabel(description.joinToString(" · "))
+            val description = listOfNotNull(device.kind.ifBlank { "Type unavailable" }, presentation.location)
+            MetricLabel(description.joinToString(" · "))
         }
-        StorageMenu(device, remove = remove, details = click)
+        StorageMenu(device, remove = remove, details = click, initialize = initialize, wipe = wipe)
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-    val showCapacity = presentation.memberships.isEmpty()
-    val temperature = device.health?.temperatureC
-    if (showCapacity || temperature != null) {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (showCapacity) {
-                Column(Modifier.weight(1f)) {
-                    MetricLabel("Capacity")
-                    Text(formatBytes(device.capacityBytes), style = MaterialTheme.typography.titleLarge)
-                }
-            }
-            if (temperature != null) {
-                ThermometerIcon()
-                Text("${formatNumber(temperature)} °C", style = MaterialTheme.typography.titleLarge)
-            }
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            MetricLabel("Capacity")
+            Text(formatBytes(presentation.capacityBytes), style = MaterialTheme.typography.titleLarge)
         }
+        ThermometerIcon()
+        val temperature = presentation.temperatureC
+        if (temperature != null) Text("${formatNumber(temperature)} °C", style = MaterialTheme.typography.titleLarge)
+        else MetricLabel("Unavailable")
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         Badge(device.statusLabel, statusTint(device.statusLabel))
@@ -566,9 +569,10 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
         return
     }
     LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        val drive = d.cardPresentation(storage.devices)
         item { Text(d.presentationName(storage.devices), style = MaterialTheme.typography.titleLarge) }
-        item { Overview(d, d.health?.temperatureC) }
-        item { StorageCard { SectionTitle("Capacity"); Capacity(d) } }
+        item { Overview(d, drive.temperatureC, drive.capacityBytes.takeIf { drive.memberships.isNotEmpty() }) }
+        drive.independentCapacity?.let { capacity -> item { Capacity(capacity) } }
         item { IoHistory(storage, d) }
         item { DriveInformation(d, storage.devices) }
         if (onRemoveStorage != null) item {
@@ -633,7 +637,10 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
         LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             item { Text(device.presentationName(storage.devices), style = MaterialTheme.typography.titleLarge) }
             item { Overview(device, members.mapNotNull { it.health?.temperatureC }.maxOrNull()) }
-            item { StorageCard { SectionTitle("Capacity"); Capacity(device) } }
+            val measured = device.filesystemCapacity()
+            val capacity = measured?.copy(total = measured.total ?: device.capacityBytes)
+                ?: device.capacityBytes?.let { StorageCapacity(used = null, total = it, available = null) }
+            capacity?.let { item { Capacity(it) } }
             item { IoHistory(storage, ioDevice, members.takeIf { it.isNotEmpty() }) { preferred = it } }
             item { DriveInformation(device, storage.devices) }
             item { StorageNavigationRow("Advanced details") { onAdvanced(true) } }

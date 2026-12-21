@@ -117,8 +117,30 @@ class StorageProvisioningTest {
         assertFalse(plan.copy(drives = listOf(disk.copy(signatures = listOf("Btrfs")))).confirmed)
         assertTrue(plan.copy(erase = true, drives = listOf(disk.copy(signatures = listOf("Btrfs")))).confirmed)
         assertFalse(plan.copy(erase = true, drives = listOf(disk.copy(reasons = listOf("System disk")))).confirmed)
-        assertFalse(validProvisionName("general_storage"))
+        assertTrue(validProvisionName("general_storage"))
         assertFalse(validProvisionName("../Storage"))
+    }
+
+    @Test fun freshReportExplainsConflictsAndReleasesNamesWithoutDroppingHistory() {
+        val id = "a".repeat(32)
+        val report = JSONObject("""
+            {"version":1,"account":"owner","at":5000,"storage_changed_at":4900,"drives":[],
+             "unavailable_names":["current"],"name_conflicts":{"current":"fstab"},
+             "jobs":[{"id":"$id","name":"General_Storage","target":"/Storage/main","stage":"complete",
+             "status":"succeeded","operation":"delete","finished":4900,"completed":["complete"]}]}
+        """.trimIndent())
+        val decoded = decodeProvisionReport(report, "owner")
+        assertNull(decoded.nameConflict("General_Storage"))
+        assertNull(decoded.nameConflict("main"))
+        assertEquals("A startup mount entry uses this name or location.", decoded.nameConflict("CURRENT"))
+        assertEquals(4900L, decoded.latestStorageChange)
+        assertEquals(id, decoded.jobs.single().id)
+        report.remove("name_conflicts")
+        report.remove("storage_changed_at")
+        val legacy = decodeProvisionReport(report, "owner")
+        assertNotNull(legacy.nameConflict("general_storage"))
+        assertNotNull(legacy.nameConflict("current"))
+        assertEquals(4900L, legacy.latestStorageChange)
     }
 
     @Test fun backgroundCommandBindsTheFixedWorkerAndSingleSudoChallenge() {

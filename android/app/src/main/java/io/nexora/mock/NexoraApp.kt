@@ -434,15 +434,22 @@ internal fun NexoraApp(
         }
     }
     var presentedStorageResult by rememberSaveable(auth.session.id) { mutableStateOf<String?>(null) }
+    var observedStorageChange by remember(auth.session.id) { mutableStateOf(0L) }
+    val latestStorageChange = provisionState.latestStorageChange
     val storageResult = provisionState.jobs.firstOrNull {
         it.id == provisionState.trackedJobId && it.status in setOf("succeeded", "failed", "partial", "interrupted")
     }
-    LaunchedEffect(provisionState.fresh, storageResult?.id, metrics) {
-        if (provisionState.fresh && storageResult != null && presentedStorageResult != storageResult.id) {
-            presentedStorageResult = storageResult.id
+    LaunchedEffect(provisionState.fresh, storageResult?.id, latestStorageChange, metrics) {
+        if (!provisionState.fresh) return@LaunchedEffect
+        val newResult = storageResult?.takeUnless { presentedStorageResult == it.id }
+        if (latestStorageChange > observedStorageChange || newResult != null) {
+            observedStorageChange = maxOf(observedStorageChange, latestStorageChange)
             metrics.expireStorageInventory()
             storageInventoryRefresh++
-            if (storageResult.status == "succeeded") appMessage = "${storageResult.name} · Storage operation completed"
+        }
+        if (newResult != null) {
+            presentedStorageResult = newResult.id
+            if (newResult.status == "succeeded") appMessage = "${newResult.name} · Storage operation completed"
         }
     }
     val completedRaidDeletions = provisionState.jobs.filter { it.isDeletion && it.status == "succeeded" }.map { it.id }

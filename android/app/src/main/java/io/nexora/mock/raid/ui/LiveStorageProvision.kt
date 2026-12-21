@@ -192,13 +192,16 @@ internal fun LiveStorageProvision(
     val selectable = chosen.size in 1..16 && chosen.size == selected.size
     val profileValid = selectable && validProvisionDriveCount(profile, chosen.size)
     val validName = validProvisionName(name)
-    val unavailable = state.unavailableNames.any { it.equals(name, ignoreCase = true) } ||
+    val staleTelemetryConflict = state.nameConflicts == null &&
         telemetry.any { dev ->
             dev.filesystems.any { fs ->
                 fs.label.equals(name, ignoreCase = true) ||
                     fs.mounts.any { it.substringAfterLast('/').equals(name, ignoreCase = true) }
             }
         }
+    val nameIssue = state.nameConflict(name) ?: if (staleTelemetryConflict) {
+        "The server inventory shows a filesystem or mount using this name."
+    } else null
     val target = "/Storage/$name"
     val needsErase = chosen.any { it.signatures.isNotEmpty() }
     val live = state.authorizationAvailable
@@ -275,13 +278,14 @@ internal fun LiveStorageProvision(
                         item { ProvisionTextField("Storage name", name, { name = it }, 64) }
                         if (name.isNotEmpty()) item {
                             when {
-                                !validName -> MetricLabel("Start with a letter or number. Use only letters, numbers, underscores or hyphens, and avoid the installer names main and General_Storage.")
-                                unavailable -> Text("This storage name is already in use.", color = MaterialTheme.colorScheme.error)
+                                !validName -> MetricLabel("Start with a letter or number. Use only letters, numbers, underscores or hyphens.")
+                                nameIssue != null -> Text(nameIssue, color = MaterialTheme.colorScheme.error)
                                 else -> Field("Mount location", target)
                             }
                         }
                     }
                     else -> {
+                        nameIssue?.let { issue -> item { Text(issue, color = MaterialTheme.colorScheme.error) } }
                         item {
                             StorageCard {
                                 SectionTitle(name)
@@ -320,8 +324,8 @@ internal fun LiveStorageProvision(
             PrimaryButton(
                 enabled = live && when (page) {
                     0 -> selectable
-                    namePage -> profileValid && validName && !unavailable
-                    reviewPage -> profileValid && validName && !unavailable && confirmation == name && (!needsErase || erase)
+                    namePage -> profileValid && validName && nameIssue == null
+                    reviewPage -> profileValid && validName && nameIssue == null && confirmation == name && (!needsErase || erase)
                     else -> profileValid
                 },
                 onClick = {

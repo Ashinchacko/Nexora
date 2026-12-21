@@ -65,10 +65,12 @@ class DecommissionImages(unittest.TestCase):
             self.assertEqual(filesystem_uuid(independent), independent_uuid)
 
             # Reinitialize without force to verify the signatures no longer block formatting.
-            command(MKFS, "-K", "-d", profile, "-m", profile, "-L", "Reused_Fixture", "--", *members)
+            command(MKFS, "-K", "-d", profile, "-m", profile, "-L", "Removal_Fixture", "--", *members)
             new_uuid = filesystem_uuid(members[0])
             self.assertTrue(new_uuid)
             self.assertNotEqual(new_uuid, old_uuid)
+            self.assertEqual(command(BLKID, "-p", "-s", "LABEL", "-o", "value", "--", members[0]).stdout.strip(),
+                             "Removal_Fixture")
             for path in members:
                 self.assertEqual(filesystem_uuid(path), new_uuid)
             tree = command(BTRFS, "inspect-internal", "dump-tree", "--noscan", "-t", "chunk", *members).stdout

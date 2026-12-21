@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 
 from common import StorageError, run
@@ -69,40 +70,65 @@ def _fstab_conflict(data, target, label, fsid=None, paths=()):
             raise StorageError("A conflicting storage entry is already present in fstab.")
 
 
-def unavailable_names():
-    """Use current directory, mount, label and persistent names as UI guidance."""
-    names = set()
+NAME_CONFLICTS = {
+    "mount": "Storage is already mounted at this location.",
+    "fstab": "An existing startup mount uses this name or location.",
+    "label": "An existing filesystem uses this label.",
+    "directory": "The mount location already contains a directory or file.",
+    "unsafe_directory": "The former mount directory must be empty and safe to reuse.",
+}
+
+
+def name_conflicts(reusable_targets=(), *, target=None, labels=()):
+    """Collect current name conflicts and allow only verified retired directories."""
+    conflicts = {}
+
+    def record(name, reason):
+        if COMPONENT.fullmatch(name):
+            conflicts.setdefault(name.casefold(), reason)
+
+    def mount_name(path, reason):
+        if isinstance(path, str) and STORAGE in Path(path).parents:
+            record(Path(path).relative_to(STORAGE).parts[0], reason)
+
+    for row in pool._mounts():
+        mount_name(row.get("target"), "mount")
+    fstab, _ = pool._read_fstab()
+    for source, mount in _fstab_entries(fstab):
+        mount_name(mount, "fstab")
+        for prefix in ("LABEL=", "/dev/disk/by-label/"):
+            if source.casefold().startswith(prefix.casefold()):
+                record(source[len(prefix):], "fstab")
+    for label in [*labels, *(row.get("label") for row in pool._inventory())]:
+        if isinstance(label, str):
+            record(label, "label")
     if pool._directory(STORAGE):
         with os.scandir(STORAGE) as entries:
             for index, entry in enumerate(entries):
                 pool._check(index < 4096, "Too many names to verify under /Storage.")
-                names.add(entry.name)
-    mounts = [row.get("target") for row in pool._mounts()]
-    fstab, _ = pool._read_fstab()
-    for source, target in _fstab_entries(fstab):
-        mounts.append(target)
-        for prefix in ("LABEL=", "/dev/disk/by-label/"):
-            if source.startswith(prefix):
-                names.add(source.removeprefix(prefix))
-    for target in mounts:
-        if isinstance(target, str):
-            path = Path(target)
-            if STORAGE in path.parents:
-                names.add(path.relative_to(STORAGE).parts[0])
-    names.update(row["label"] for row in pool._inventory() if isinstance(row.get("label"), str))
-    return {name for name in names if COMPONENT.fullmatch(name)}
+                if entry.path in reusable_targets and (target is None or entry.path == str(target)):
+                    try:
+                        _validate_empty_target(Path(entry.path))
+                        continue
+                    except (StorageError, OSError):
+                        record(entry.name, "unsafe_directory")
+                else:
+                    record(entry.name, "directory")
+    return conflicts
 
 
-def check_target(plan):
+def check_target(plan, reusable_targets=(), *, labels=()):
     target = Path(plan["target"])
     pool._check(target.parent == STORAGE and str(target) == plan["target"] and COMPONENT.fullmatch(target.name),
                 "Choose an immediate child of /Storage for the mount.")
     pool._check(COMPONENT.fullmatch(plan["label"]) and COMPONENT.fullmatch(plan["subvolume"]),
                 "Use a simple filesystem label and subvolume name.")
     _local_account(plan["account"])
-    names = {name.casefold() for name in unavailable_names()}
-    pool._check(target.name.casefold() not in names and plan["label"].casefold() not in names,
-                "The storage name, mount directory or filesystem label is already in use.")
+    conflicts = name_conflicts(reusable_targets, target=target, labels=labels)
+    for name in (target.name, plan["label"]):
+        reason = conflicts.get(name.casefold())
+        if reason:
+            raise StorageError(NAME_CONFLICTS[reason])
     _fstab_conflict(pool._read_fstab()[0], target, plan["label"])
     run("findmnt", "--verify", "--tab-file", str(pool.FSTAB))
 
@@ -150,25 +176,33 @@ def _fd_mount_id(descriptor):
     raise StorageError("The target mount identity is unavailable.")
 
 
-def _ensure_empty_target(target):
-    STORAGE.mkdir(mode=0o755, exist_ok=True)
-    pool._directory(STORAGE)
-    target.mkdir(mode=0o000)
-    pool._check(pool._directory(target) and not any(target.iterdir()), "The mount directory is unsafe.")
+def _validate_empty_target(target, *, protect=False):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(STORAGE, flags)
     try:
+        parent_info = os.fstat(parent)
+        pool._check(parent_info.st_uid == os.geteuid() and not parent_info.st_mode & 0o022,
+                    "The storage root is unsafe.")
         descriptor = os.open(target.name, flags, dir_fd=parent)
         try:
             info = os.fstat(descriptor)
-            pool._check(info.st_uid == 0 and not info.st_mode & 0o022 and not os.listdir(descriptor)
-                        and _fd_mount_id(parent) == _fd_mount_id(descriptor), "The mount directory changed.")
+            pool._check(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022
+                        and _fd_mount_id(parent) == _fd_mount_id(descriptor) and not os.listdir(descriptor),
+                        "The mount directory is unsafe or contains data.")
             # If mounting later fails, users and apps cannot write to the parent filesystem.
-            os.fchmod(descriptor, 0)
+            if protect:
+                os.fchmod(descriptor, 0)
         finally:
             os.close(descriptor)
     finally:
         os.close(parent)
+
+
+def _ensure_empty_target(target, *, reuse=False):
+    STORAGE.mkdir(mode=0o755, exist_ok=True)
+    pool._directory(STORAGE)
+    target.mkdir(mode=0o000, exist_ok=reuse)
+    _validate_empty_target(target, protect=True)
 
 
 def _configure_access(target, fsid, root, mount_id, account):
@@ -196,7 +230,7 @@ def _configure_access(target, fsid, root, mount_id, account):
         os.close(descriptor)
 
 
-def complete_mount(plan, fsid, paths, progress):
+def complete_mount(plan, fsid, paths, progress, *, reuse_target=False):
     fsid = pool._uuid(fsid)
     target = Path(plan["target"])
     subvolume = plan["subvolume"]
@@ -231,7 +265,7 @@ def complete_mount(plan, fsid, paths, progress):
             directory.rmdir()
 
     progress("fstab")
-    _ensure_empty_target(target)
+    _ensure_empty_target(target, reuse=reuse_target)
     options = f"rw,compress=zstd:3,noatime,nosuid,nodev,subvol={subvolume}"
     entry = f"UUID={fsid} {target} btrfs {options} 0 0\n".encode()
     updated = original + (b"\n" if original and not original.endswith(b"\n") else b"") + entry

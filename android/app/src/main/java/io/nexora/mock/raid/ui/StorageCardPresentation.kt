@@ -6,18 +6,31 @@ internal data class DriveCardPresentation(
     val model: String,
     val location: String?,
     val memberships: List<String>,
-    val independentUsage: StorageCardUsage?,
-)
+    val capacityBytes: Long?,
+    val temperatureC: Double?,
+    val independentCapacity: StorageCapacity?,
+) {
+    val independentUsage get() = independentCapacity?.usage
+}
 
 internal data class StorageCardUsage(val used: Long, val total: Long, val available: Long?) {
     val fraction get() = (used.toDouble() / total).toFloat()
 }
 
-internal fun StorageDevice.cardUsage(): StorageCardUsage? {
-    val total = fsTotal ?: return null
-    val used = fsUsed?.takeIf { it in 0L..total } ?: return null
-    return StorageCardUsage(used, total, fsAvailable?.takeIf { it in 0L..(total - used) })
+internal data class StorageCapacity(val used: Long?, val total: Long?, val available: Long?) {
+    val usage get() = if (used != null && total != null && total > 0 && used in 0L..total) {
+        StorageCardUsage(used, total, available)
+    } else null
 }
+
+internal fun StorageDevice.filesystemCapacity(): StorageCapacity? {
+    val total = fsTotal
+    val used = fsUsed?.takeIf { total == null || it in 0L..total }
+    val available = fsAvailable?.takeIf { total == null || it in 0L..(total - (used ?: 0)) }
+    return if (used == null && total == null && available == null) null else StorageCapacity(used, total, available)
+}
+
+internal fun StorageDevice.cardUsage() = filesystemCapacity()?.usage
 
 internal fun StorageDevice.cardPresentation(inventory: List<StorageDevice>): DriveCardPresentation {
     val arrays = inventory.detectedArrays().filter { array ->
@@ -30,6 +43,8 @@ internal fun StorageDevice.cardPresentation(inventory: List<StorageDevice>): Dri
     val label = primaryFilesystem?.label?.takeIf(String::isNotBlank)
         ?: independentVolume?.primaryFilesystem?.label?.takeIf(String::isNotBlank)
     val modelName = model.ifBlank { name.ifBlank { "Drive" } }
+    val capacity = filesystemCapacity()
+    val logicalCapacity = independentVolume?.filesystemCapacity()
     return DriveCardPresentation(
         model = modelName,
         location = if (system) "System drive" else label?.takeUnless { it == modelName },
@@ -37,6 +52,12 @@ internal fun StorageDevice.cardPresentation(inventory: List<StorageDevice>): Dri
             listOfNotNull(array.presentationName(inventory),
                 array.raid?.level?.takeIf(String::isNotBlank)?.storageLabel()).joinToString(" · ")
         }.distinct(),
-        independentUsage = if (arrays.isEmpty()) cardUsage() ?: independentVolume?.cardUsage() else null,
+        capacityBytes = capacityBytes,
+        temperatureC = health?.temperatureC,
+        independentCapacity = when {
+            arrays.isNotEmpty() -> null
+            capacity?.usage != null -> capacity
+            else -> logicalCapacity ?: capacity
+        },
     )
 }
