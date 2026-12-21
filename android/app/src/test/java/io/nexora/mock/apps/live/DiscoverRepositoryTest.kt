@@ -25,35 +25,34 @@ class DiscoverRepositoryTest {
         assertNull(DiscoverSnapshot.decode(ready.put("state", "ready").put("ok", false)).url)
     }
 
-    @Test fun validatesSelectedFoldersAndDatabaseEligibility() {
-        val main = DiscoverMount("main", "/Storage/main", "General", "btrfs", 100, true, "RAID 1", "pair")
-        val user = DiscoverMount("home", "/home/alex", "Home", "ext4", 100, true, "", "system")
-        val network = DiscoverMount("share", "/net/photos", "Shares", "nfs", 100, false, "", "")
-        val mounts = listOf(main, user, network)
-        val setup = ImmichSetup("main", "home", "main", mediaPath = "/Storage/main/Photos")
+    @Test fun sendsOnlyTheSelectedDriveForPreviewAndInstallation() {
+        val id = "a".repeat(64)
+        val other = "b".repeat(64)
+        val main = DiscoverMount(id, "/Storage/main", "General", "btrfs", 100, true, "RAID 1", "pair")
+        val network = DiscoverMount(other, "/net/photos", "Shares", "nfs", 100, false, "", "")
+        val mounts = listOf(main, network)
+        val setup = ImmichSetup(id)
         assertTrue(setup.validFor(mounts))
-        assertFalse(setup.copy(database = "share").validFor(mounts))
-        assertFalse(setup.copy(mediaPath = "/Storage/main-other").validFor(mounts))
-        assertFalse(setup.copy(mediaPath = "/Storage/main/../private").validFor(mounts))
-        assertFalse(setup.copy(backup = "", backupEnabled = true).validFor(mounts))
-        assertTrue(setup.copy(backup = "", backupEnabled = false).validFor(mounts))
-        assertFalse(setup.copy(port = 90000).validFor(mounts))
+        assertFalse(ImmichSetup(other).validFor(mounts))
+        assertFalse(ImmichSetup("unexpected").validFor(mounts))
+        for (action in listOf("preflight", "install")) {
+            val wire = setup.encode(action)
+            assertEquals(setOf("action", "drive"), wire.keys().asSequence().toSet())
+            assertEquals(id, wire.getString("drive"))
+        }
     }
 
-    @Test fun inactiveBackupFieldsDoNotBlockInstallation() {
-        val withoutBackups = ImmichSetup("one", "two", "three", backupPath = "/backup",
-            backupEnabled = false, retention = -1, weeklyRetention = -1, monthlyRetention = -1)
-            .encode("install")
-        assertEquals("", withoutBackups.getString("backup"))
-        assertEquals("", withoutBackups.getString("backupPath"))
-        assertEquals(7, withoutBackups.getInt("retention"))
-        assertEquals(4, withoutBackups.getInt("weeklyRetention"))
-        assertEquals(3, withoutBackups.getInt("monthlyRetention"))
-
-        val weekly = ImmichSetup("one", "two", "three", backupFrequency = "weekly", retention = -1)
-            .encode("preflight")
-        assertEquals("weekly", weekly.getString("backupFrequency"))
-        assertEquals(7, weekly.getInt("retention"))
+    @Test fun decodesObservedPortAndGeneratedMountLocation() {
+        val response = DiscoverSnapshot.decode(JSONObject("""{
+            "ok": true, "state": "idle", "config": {"port": 2284},
+            "installPath": "/Storage/main/data/Applications/Immich",
+            "mounts": [{"id":"drive", "path":"/Storage/main", "name":"General", "database":true,
+                "installPath":"/Storage/main/data/Applications/Immich", "ssd":false}]
+        }"""))
+        assertEquals(2284, response.port)
+        assertEquals("/Storage/main/data/Applications/Immich", response.installPath)
+        assertEquals(response.installPath, response.mounts.single().installPath)
+        assertEquals(false, response.mounts.single().ssd)
     }
 
     @Test fun decodesPersistedJobLogsAndUnmanagedDeployment() {
@@ -64,7 +63,6 @@ class DiscoverRepositoryTest {
         }"""))
         assertEquals(DiscoverState.Unmanaged, response.state)
         assertNull(response.url)
-        assertEquals(1797782400L, response.backupAt)
         assertEquals(listOf(DiscoverLog("health", "Checking Immich.", 1797782500L)), response.log)
     }
 
@@ -80,7 +78,7 @@ class DiscoverRepositoryTest {
                     .put("jobId", "immich-1").put("url", "https://photos.example.test")
             }
         }
-        val accepted = repository.install(ImmichSetup("one", "two", "three"))
+        val accepted = repository.install(ImmichSetup("a".repeat(64)))
         assertTrue(accepted.state.installing)
         assertTrue(runCatching { repository.status() }.isFailure)
         assertEquals(accepted, repository.cached())

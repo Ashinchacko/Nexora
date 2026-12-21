@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import stat
 
-from app_common import read_file, require, run
+from app_common import Blocked, read_file, require, run
 
 FILESYSTEMS = {"btrfs", "ext4", "xfs"}
 SAFE_PATH = re.compile(r"/[A-Za-z0-9_./+ -]{1,768}")
@@ -79,12 +79,42 @@ def candidate(path, row, disks):
     members = disks.get(uuid, {})
     label = row.get("label") or ""
     name = label if label and label.isprintable() and len(label) <= 100 else str(path)
+    ssd = bool(members) and all(v in (False, 0) for v in members.values())
     return dict(id=identity, path=str(path), name=name, filesystem=fs, database=True,
                 raid=btrfs_level(uuid) if fs == "btrfs" else "",
                 availableBytes=space.f_bavail * space.f_frsize,
                 deviceGroup=digest(sorted(members)) if members else digest(uuid),
                 _mount=int(row["id"]), _uuid=uuid, _members=set(members),
-                _ssd=bool(members) and all(v in (False, 0) for v in members.values()))
+                _ssd=ssd, ssd=ssd)
+
+
+def writable_base(path, mount, *, owner=None):
+    with directory(path, mount) as descriptor:
+        info = os.fstat(descriptor)
+        expected = {0, os.getuid()} if owner is None else {owner}
+        require(info.st_uid in expected and not info.st_mode & 0o002
+                and os.access(path, os.W_OK | os.X_OK)
+                and path.resolve(strict=True) == path,
+                "The selected drive does not provide a safe writable application directory.")
+
+
+def install_base(path, mount):
+    """Prefer the selected mount; use its managed data child when required."""
+    try:
+        writable_base(path, mount)
+        return path
+    except Blocked:
+        pass
+    with directory(path, mount) as root:
+        info = os.fstat(root)
+        require(info.st_uid == 0 and not info.st_mode & 0o022,
+                "The selected drive does not provide a safe writable application directory.")
+        child = path / "data"
+        with directory(child.name, mount, parent=root) as descriptor:
+            writable_base(child, mount, owner=os.getuid())
+            require(os.path.samestat(os.fstat(descriptor), child.lstat()),
+                    "The managed storage directory changed.")
+    return child
 
 
 def inventory(home, extra):
@@ -100,7 +130,8 @@ def inventory(home, extra):
             paths.append(home)
         if target != home and (str(target) in extra or
                                any(parent in target.parents for parent in
-                                   (Path("/Storage"), Path("/mnt"), Path("/media")))):
+                                   (Path("/Storage"), Path("/mnt"), Path("/media"), Path("/run/media"),
+                                    Path("/srv"), Path("/data")))):
             paths.append(target)
         for path in paths:
             try:
@@ -108,6 +139,14 @@ def inventory(home, extra):
             except OSError:
                 continue
             if root:
+                try:
+                    base = install_base(path, root["_mount"])
+                    root["_install_base"] = str(base)
+                    root["installPath"] = str(base / "Applications" / "Immich")
+                except (OSError, Blocked):
+                    root["installPath"] = None
+                if path == home and not row.get("label"):
+                    root["name"] = "System storage" if target == Path("/") else "Home storage"
                 candidates.append(root)
     return sorted(candidates, key=lambda c: (c["path"] != str(home), c["path"]))[:64]
 
@@ -145,8 +184,71 @@ def directory(path, mount, *, parent=None, create=False):
 
 
 @contextmanager
+def single_locations(config, roots, job_id, *, create):
+    require(config["media"] == config["database"] and not config["backupEnabled"],
+            "Select one installation drive.")
+    root = next((item for item in roots if item["id"] == config["media"]), None)
+    require(root is not None, "The selected installation drive is missing or its identity changed.")
+    mount = root["_mount"]
+    base = install_base(Path(root["path"]), mount)
+    require(root.get("_install_base", str(base)) == str(base), "The selected storage layout changed.")
+    project = base / "Applications" / "Immich"
+    paths = {role: project / name for role, name in (
+        ("config", "config"), ("media", "library"), ("database", "database"), ("model_cache", "model-cache"),
+    )}
+    with ExitStack() as stack:
+        root_fd = stack.enter_context(directory(Path(root["path"]), mount))
+        base_fd = root_fd if str(base) == root["path"] else stack.enter_context(directory(base.name, mount, parent=root_fd))
+        require(os.path.samestat(os.fstat(base_fd), base.lstat()), "The selected application directory changed.")
+        parent = project.parent
+        if not job_id and not os.path.lexists(parent):
+            yield paths
+            return
+        parent_fd = stack.enter_context(directory(parent.name, mount, parent=base_fd,
+            create=create and not os.path.lexists(parent)))
+        parent_info = os.fstat(parent_fd)
+        require(parent_info.st_uid == os.getuid() and not parent_info.st_mode & 0o022
+                and os.path.samestat(parent_info, parent.lstat()),
+                "Applications must be a safe directory owned by the rootless Podman account.")
+        if not job_id:
+            require(not os.path.lexists(project), "Immich already has data on this drive.")
+            yield paths
+            return
+        fresh = create and not os.path.lexists(project)
+        project_fd = stack.enter_context(directory(project.name, mount, parent=parent_fd, create=fresh))
+        info = os.fstat(project_fd)
+        require(info.st_uid == os.getuid() and not info.st_mode & 0o077
+                and os.path.samestat(info, project.lstat()), "Unsafe Immich application directory.")
+        marker = Path(f"/proc/self/fd/{project_fd}/.nexora-installation")
+        claim = {"jobId": job_id, "mount": root["id"]}
+        if fresh:
+            with marker.open("x") as file:
+                os.fchmod(file.fileno(), 0o600)
+                json.dump(claim, file)
+                file.flush()
+                os.fsync(file.fileno())
+            for path in (project, parent):
+                descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    require(mounted_id(descriptor) == mount, "The selected drive changed during directory creation.")
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+        require(json.loads(read_file(marker)) == claim, "Existing data belongs to another Immich installation.")
+        for path in paths.values():
+            child = stack.enter_context(directory(path.name, mount, parent=project_fd,
+                create=create and not os.path.lexists(path)))
+            require(os.path.samestat(os.fstat(child), path.lstat()), "A selected Immich directory changed.")
+        yield paths
+
+
+@contextmanager
 def locations(config, roots, job_id=None, *, create=False):
     """Preflight without writes, or create/verify exclusively claimed private data directories."""
+    if config.get("layout") == 2:
+        with single_locations(config, roots, job_id, create=create) as paths:
+            yield paths
+        return
     paths = {}
     with ExitStack() as stack:
         for role, (base, root) in selected(config, roots).items():

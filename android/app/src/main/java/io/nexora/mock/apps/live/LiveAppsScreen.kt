@@ -24,7 +24,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import io.nexora.mock.apps.store.AppEmptyState
 import io.nexora.mock.design.MotionDestination
 import io.nexora.mock.design.NexoraSegments
-import io.nexora.mock.files.live.FilesDataSource
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
@@ -39,8 +38,6 @@ internal fun LiveAppsScreen(
     onMessage: (String) -> Unit = {},
     onUpdateSnapshot: (JSONObject) -> Unit,
     discover: DiscoverRepository? = null,
-    discoverFiles: FilesDataSource? = null,
-    unlockDiscoverFiles: (() -> Unit)? = null,
 ) {
     val tab = appTab.coerceIn(0, 2)
     val holder = rememberSaveableStateHolder()
@@ -62,8 +59,7 @@ internal fun LiveAppsScreen(
         MotionDestination(tab, direction, Modifier.weight(1f).fillMaxWidth()) {
             holder.SaveableStateProvider(tab) {
                 when (tab) {
-                    0 -> DiscoverScreen(sessionId, serverId, repository, discover, discoverFiles,
-                        unlockDiscoverFiles, { select(2) }, onMessage)
+                    0 -> DiscoverScreen(sessionId, serverId, repository, discover, { select(2) }, onMessage)
                     1 -> LiveUpdatesScreen(sessionId, serverId, repository, requestedCheck, { requestedCheck = null },
                         onMessage, onUpdateSnapshot, discover = discover)
                     2 -> LivePodmanScreen(sessionId, repository, onMessage) { context, id ->

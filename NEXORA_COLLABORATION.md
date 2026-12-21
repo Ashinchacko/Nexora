@@ -51,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- Codex/rinto simplified the Immich installation flow on `codex/immich-install-fix`. Android setup, selected storage layout, and port reservation were developed in separate scopes.
 - Codex/rinto updated the read-only Processes monitor on `codex/read-only-processes` with Linux state labels and CPU and Memory sorting, and removed the unused demo process action. See the [handoff](NEXORA_CONTEXT.md#live-process-monitoring) for verification.
 - Codex/rinto implemented Arch System Updates on `codex/system-updates` and completed Android, API and installer wiring after the Live Apps reservations were released. The [handoff](NEXORA_CONTEXT.md#arch-linux-system-updates) records verification and remaining device coverage.
 - Codex/rinto restored native Terminal keyboard focus, consolidated IME insets, and compacted the terminal header and shortcut strip on `codex/terminal-keyboard`. See the [handoff](NEXORA_CONTEXT.md#native-ssh-terminal) for verification and the device coverage still pending.

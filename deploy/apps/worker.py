@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import pwd
 import re
-import socket
 import stat
 import sys
 import time
@@ -17,6 +16,7 @@ import app_backup
 from app_common import Blocked, lock, private_dir, read_file, require, run, save
 import app_runtime as runtime
 import app_storage as storage
+import app_ports
 import immich
 
 POLICY = Path("/etc/nexora-apps.json")
@@ -32,7 +32,7 @@ ACCESS_REQUIRED = ("Immich is running locally. Configure a trusted, restricted N
 
 
 def options(payload):
-    require(set(payload) <= set(DEFAULTS) and {"media", "database", "timezone", "ml"} <= set(payload),
+    require(set(payload) <= set(DEFAULTS) | {"layout"} and {"media", "database", "timezone", "ml"} <= set(payload),
             "Unknown or missing setup option.")
     config = DEFAULTS | payload
     require(all(type(config[k]) is type(v) for k, v in DEFAULTS.items())
@@ -50,6 +50,11 @@ def options(payload):
             require(not config[role] and not config["backupPath"], "Backup is disabled.")
         else:
             require(re.fullmatch("[a-f0-9]{64}", config[role]), "Choose a verified mount.")
+    if "layout" in config:
+        require(type(config["layout"]) is int and config["layout"] == 2
+                and config["media"] == config["database"] and not config["backupEnabled"]
+                and not config["mediaPath"] and not config["databasePath"],
+                "The installation must use one verified drive.")
     return config
 
 
@@ -150,12 +155,9 @@ class Worker:
             runtime.check(checks, "Rootless Podman Compose", True, "Provider, catalog and login persistence verified.")
             current = runtime.containers(job["jobId"] if job else "")
             if config:
-                if not current or immich.CONTAINERS["immich-server"] not in current:
-                    with socket.socket() as probe:
-                        try:
-                            probe.bind(("127.0.0.1", config["port"]))
-                        except OSError:
-                            raise Blocked("The loopback port is busy or unavailable. Choose another port.") from None
+                if job and config.get("layout") == 2:
+                    app_ports.check(self.home, job["jobId"], config["port"],
+                                    own_container=current.get(immich.CONTAINERS["immich-server"], False))
                 storage_checks(checks, config, roots)
                 graph_root = Path(run(runtime.PODMAN, "info", "--format", "{{.Store.GraphRoot}}"))
                 require(graph_root.is_absolute(), "Podman image storage is unavailable.")
@@ -164,7 +166,7 @@ class Worker:
                               "Allow at least 4 GiB free for Podman images.")
                 if not job:
                     with storage.locations(config, roots):
-                        require(not os.path.lexists(self.project), "A project exists without a deployment record.")
+                        require(not os.path.lexists(self.project), "An older Immich project exists without a deployment record.")
                 runtime.check(checks, "Private access", bool(self.policy.get("url")) and
                               self.policy.get("first_run_restricted") is True,
                               "Opening Immich requires a verified, restricted NetBird HTTPS proxy.", False)
@@ -176,10 +178,12 @@ class Worker:
     def response(self, job=None, *, roots=(), checks=(), ml=None, url="", ok=True):
         public = {key: job[key] for key in ("state", "jobId", "stage", "message", "version", "updatedAt",
                                              "startedAt", "completedAt", "operationFinishedAt", "service",
-                                             "config", "logs", "backupMessage", "backupAt")
+                                             "logs")
                   if job and key in job}
         mounts = [{k: v for k, v in r.items() if not k.startswith("_")} for r in roots]
         ids = job.get("ids", {}) if job else {}
+        if job and "config" in job:
+            public["config"] = {key: job["config"][key] for key in ("port", "timezone", "ml") if key in job["config"]}
         return dict(ok=ok, state="idle", message="", version=immich.VERSION, mounts=mounts,
                     containers=[dict(name=name, id=value) for name, value in ids.items()],
                     checks=checks, defaultTimezone=default_timezone(), mlSupported=ml, url=url,
@@ -223,17 +227,30 @@ class Worker:
             job = self.load()
             if action in {"install", "preflight"}:
                 require(not job, "An Immich deployment already exists. Refresh its status.")
-                config = options(payload)
+                require(set(payload) == {"drive"} and isinstance(payload["drive"], str)
+                        and re.fullmatch("[a-f0-9]{64}", payload["drive"]), "Select one installation drive.")
                 roots = self.roots()
+                drive = payload["drive"]
+                require(any(root["id"] == drive for root in roots), "The selected drive is no longer available.")
+                job_id = uuid.uuid4().hex
+                ml_supported = runtime.hardware([])
+                port = app_ports.preview(self.home)
+                config = options(dict(media=drive, database=drive, timezone=default_timezone(),
+                                      ml=bool(ml_supported), port=port, backupEnabled=False, layout=2))
                 checks, ml = self.checks(config, roots)
                 failed = next((c for c in checks if c["required"] and not c["ok"]), None)
                 if failed or action == "preflight":
                     result = self.response(roots=roots, checks=checks, ml=ml, ok=not failed)
                     result["message"] = failed["message"] if failed else "Required checks passed."
+                    result["config"] = {key: config[key] for key in ("port", "timezone", "ml")}
+                    path = next(root.get("installPath") for root in roots if root["id"] == drive)
+                    if path is not None:
+                        result["installPath"] = path
                     return result
-                job = dict(jobId=uuid.uuid4().hex, config=config, version=immich.VERSION, registered=False,
+                config["port"] = app_ports.reserve(self.home, job_id)
+                job = dict(jobId=job_id, config=config, version=immich.VERSION, registered=False,
                            owner=self.policy["owner"], application="immich", startedAt=int(time.time()),
-                           deploymentDirectory=str(self.project), service=runtime.SERVICE)
+                           service=runtime.SERVICE)
             else:
                 require(action in {"start", "stop", "restart", "retry"} and job
                         and payload == {"jobId": job["jobId"]}, "Unknown action or deployment.")
@@ -260,8 +277,8 @@ class Worker:
                 self.record(job, "failed", "queued", failure(exc))
             return self.response(job)
 
-    def signatures(self):
-        return {name: hashlib.sha256(read_file(self.project / name)).hexdigest()
+    def signatures(self, project):
+        return {name: hashlib.sha256(read_file(project / name)).hexdigest()
                 for name in immich.PROJECT_FILES}
 
     @contextmanager
@@ -275,11 +292,15 @@ class Worker:
                 require(create, "The original data directory identities are unavailable.")
                 job["inodes"] = inodes
                 save(self.job_file, job)
+            project = paths.get("config", self.project)
+            if config.get("layout") == 2:
+                require(job.get("deploymentDirectory", str(project)) == str(project), "The project path changed.")
+                job["deploymentDirectory"] = str(project)
             if "files" in job:
-                require(self.project.resolve(strict=True) == self.project
-                        and (self.project / "cache").resolve(strict=True) == self.project / "cache",
+                require(project.resolve(strict=True) == project
+                        and (project / "cache").resolve(strict=True) == project / "cache",
                         "Review the Compose project directory.")
-                require(self.signatures() == job["files"], "The reviewed Immich project files changed.")
+                require(self.signatures(project) == job["files"], "The reviewed Immich project files changed.")
             yield paths
 
     def deploy(self, job):
@@ -298,48 +319,54 @@ class Worker:
                 if check["required"]:
                     require(check["ok"], check["message"])
             stage("storage", "Verifying the selected mounted filesystems.")
-            stage("directories", "Claiming dedicated media, database and backup directories.")
+            stage("directories", "Preparing private directories on the selected drive.")
             with self.guarded(job, create="inodes" not in job) as paths:
-                private_dir(self.project)
-                private_dir(self.project / "cache")
-                stage("release", "Checking pinned release files and protected settings.")
+                project = paths.get("config", self.project)
+                private_dir(project)
+                private_dir(project / "cache")
+                stage("release", "Downloading verified Immich release files.")
                 if "files" not in job:
-                    immich.prepare_release(CATALOG, self.project, paths["media"], paths["database"],
-                                           config["port"], config["ml"], config["timezone"], job["jobId"], progress=stage)
-                    job["files"] = self.signatures()
+                    extra = {"model_cache": paths["model_cache"]} if "model_cache" in paths else {}
+                    immich.prepare_release(CATALOG, project, paths["media"], paths["database"],
+                                           config["port"], config["ml"], config["timezone"], job["jobId"],
+                                           progress=stage, **extra)
+                    job["files"] = self.signatures(project)
                 stage("validate", "Validating the generated project with Podman Compose.")
-                runtime.compose(self.project, "config")
+                runtime.compose(project, "config")
                 stage("pull", "Pulling the reviewed image digests with Podman Compose.")
-                runtime.compose(self.project, "pull")
+                runtime.compose(project, "pull")
         stage("storage", "Rechecking mounted storage and the reviewed project.")
-        with self.guarded(job):
-            require("files" in job and self.project.resolve(strict=True) == self.project,
+        with self.guarded(job) as paths:
+            project = paths.get("config", self.project)
+            require("files" in job and project.resolve(strict=True) == project,
                     "Missing or unsafe Compose project.")
             require(runtime.containers(job["jobId"]) == current, "Container inventory changed. Refresh the stack.")
             if action in ("stop", "restart"):
                 stage("stop", "Stopping the registered Immich project.")
-                runtime.compose(self.project, "stop")
+                runtime.compose(project, "stop")
                 require(runtime.stopped(current), "The stack did not stop completely.")
                 if action == "stop":
                     self.record(job, "stopped", "stop", "Immich is stopped. Guarded startup remains enabled.")
                     return
             if action != "verify":
+                if config.get("layout") == 2:
+                    app_ports.check(self.home, job["jobId"], config["port"],
+                                    own_container=current.get(immich.CONTAINERS["immich-server"], False))
                 stage("start", "Starting the reviewed rootless Compose project.")
-                runtime.compose(self.project, "up", "-d", "--no-recreate")
+                runtime.compose(project, "up", "-d", "--no-recreate")
             stage("health", "Checking every container, the loopback binding and the Immich ping.")
             job["ids"] = runtime.wait_healthy(job)
+            if config.get("layout") == 2:
+                runtime.verify_binds(config, job["ids"], paths)
             if not job.get("registered"):
                 stage("autostart", "Enabling mount-guarded startup in the user manager.")
-                runtime.enable(self.home, config)
+                runtime.enable(self.home, config | {"backupEnabled": False})
                 job["registered"] = True
-            if config["backupEnabled"] and not job.get("backupAt"):
-                stage("backup", "Creating the first private PostgreSQL dump.")
-                self.backup(job)
             stage("access", "Verifying restricted HTTPS access over NetBird.")
             url = runtime.access(self.policy)
             if action == "install":
                 stage("cleanup", "Removing any temporary preparation files for this job.")
-                immich.cleanup_preparation(self.project, job["jobId"])
+                immich.cleanup_preparation(project, job["jobId"])
             self.record(job, "ready" if url else "access_required", "ready" if url else "access",
                         "Immich is ready." if url else ACCESS_REQUIRED)
 

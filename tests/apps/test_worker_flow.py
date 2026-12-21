@@ -57,24 +57,38 @@ class FlowTest(Fixture):
         self.assertEqual(self.calls, [("config",), ("pull",), ("up", "-d", "--no-recreate")])
         self.assertEqual(response["state"], "access_required")
         self.assertFalse(response["url"])
-        self.assertTrue(response["backupAt"])
         self.assertNotIn((self.worker.project / ".db-password").read_text().strip(), json.dumps(response))
         self.assertEqual(self.execute("stop")["state"], "stopped")
         self.assertEqual(self.execute("start")["state"], "access_required")
         self.assertEqual(self.execute("restart")["state"], "access_required")
         self.assertEqual(self.calls.count(("pull",)), 1)
-        self.backup.assert_called_once()
+        self.backup.assert_not_called()
         self.is_stopped = True
         self.assertEqual(self.worker.status(self.worker.load())["state"], "stopped")
 
-    def test_failed_first_backup_retries_before_marking_ready(self):
-        self.backup.side_effect = [Blocked("Dump failed."), None]
-        with self.assertRaises(Blocked):
-            self.execute()
-        self.assertEqual(self.worker.load()["state"], "failed")
-        self.assertEqual(self.execute("retry")["state"], "access_required")
-        self.assertEqual(self.backup.call_count, 2)
-        self.assertEqual(self.calls.count(("pull",)), 1)
+    def test_installation_does_not_depend_on_a_database_dump(self):
+        self.backup.side_effect = Blocked("Dump failed.")
+        self.assertEqual(self.execute()["state"], "access_required")
+        self.backup.assert_not_called()
+
+    def test_one_drive_job_uses_new_layout_and_waits_for_private_access(self):
+        self.job["config"] = worker.options(dict(media=self.root["id"], database=self.root["id"],
+            timezone="Etc/UTC", ml=True, port=2284, backupEnabled=False, layout=2))
+        save(self.worker.job_file, self.job)
+        self.stub(worker.app_ports, "check")
+        verified = self.stub(runtime, "verify_binds")
+        local = self.execute()
+        self.assertEqual(local["state"], "access_required")
+        self.assertEqual(local["config"]["port"], 2284)
+        paths = verified.call_args.args[2]
+        base = self.home / "Applications/Immich"
+        self.assertEqual(paths["config"], base / "config")
+        self.assertEqual(paths["media"], base / "library")
+        self.assertEqual(paths["database"], base / "database")
+        self.assertTrue((paths["config"] / ".env").is_file())
+        self.assertNotIn((paths["config"] / ".db-password").read_text().strip(), json.dumps(local))
+        runtime.access.return_value = "https://immich.example.test"
+        self.assertEqual(self.worker.status(self.worker.load())["state"], "ready")
 
     def test_no_up_after_mount_changes_while_pulling(self):
         def change(project, *args):

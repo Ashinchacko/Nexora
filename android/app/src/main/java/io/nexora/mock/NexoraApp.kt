@@ -252,10 +252,8 @@ internal fun NexoraApp(
     }
     val storageRoute = route == "Storage" || route.startsWith("drive:") || route.startsWith("array:")
     val performance = rememberSaveable(route) { mutableStateOf<String?>(null) }
-    val discoverFilesUnlocked by sftp.isUnlocked.collectAsStateWithLifecycle()
-    val usesFilePicker = route == "Apps" && appTab == 0 && discoverFilesUnlocked
     if (storageRoute || route == "Home" || route == "Hardware" || route == "metric:Temperature" ||
-        route == "Files" || usesFilePicker) {
+        route == "Files") {
         val selection by rememberUpdatedState(performance.value)
         LaunchedEffect(metrics, lifecycle, auth.session.id) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -552,21 +550,11 @@ internal fun NexoraApp(
                     route == "Home" -> HomeScreen(projected, connection, network, prefs.storageId,
                         { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, raid, ::inspectStorage, cpu = cpu, memory = memory, systemUpdates = updates)
                     route == "Apps" -> key(appsShortcut) {
-                        val unlocked by sftp.isUnlocked.collectAsStateWithLifecycle()
-                        val client by sftp.client.collectAsStateWithLifecycle()
-                        val pairing = connection.pairing
-                        LaunchedEffect(sftp, auth.session.id, pairing, unlocked) {
-                            if (unlocked) sftp.bind(auth.session.id, pairing, { currentDiscoverAccess() }) {
-                                metrics.storage.value
-                            }
-                        }
                         LiveAppsScreen(
                             sessionId = auth.session.id,
                             serverId = appsServerId,
                             repository = model.liveApps,
                             discover = discover,
-                            discoverFiles = client?.takeIf { it.sessionId == auth.session.id && it.pairing == pairing },
-                            unlockDiscoverFiles = unlockFiles.takeIf { pairing.ssh != null },
                             appTab = appTab,
                             onTabChange = { appTab = it },
                             modifier = content,
