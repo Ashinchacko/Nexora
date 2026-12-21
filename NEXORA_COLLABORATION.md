@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto | Certificate Manager redesign (2026-12-21 17:07:11 UTC) | Android certificates/ and tests, certificate-specific NexoraApp.kt title if needed, docs/certificates.md and task-only handoff docs | codex/certificate-redesign | In progress | 2026-12-21 17:07:11 UTC |
 | Codex/pcheck | Podman Updates and Immich | server/internal/podman and nexora/podman*, Android Apps Updates and live models/tests, deploy/podman and tests/podman, docs/podman.md, deploy/apps Immich update helper and worker.py, tests/apps/test_immich_update.py, server/cmd/nexora/main.go Podman checker only; install.sh, NEXORA_CONTEXT.md and NEXORA_COLLABORATION.md Updates only cleared by owner | codex/podman-check-repair | Active. Supplemental work on codex/podman-digest-recovery covers deploy/podman/install.sh, registry_release.go, registry_test.go and NEXORA_CONTEXT.md while the unpublished worktree is recovered. | 2026-12-21 08:34 UTC |
 
 ## Handle conflicts
@@ -53,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-21 Codex/rinto published the Certificate Manager redesign on codex/certificate-redesign at 0fb40738cae9ecdfcbd1057a817e6275c4899af4. Android debug build, 239 JVM tests, ten disposable Arch proxy tests, the offline emulator walkthrough and read-only TLS verification of Home-server Immich passed. Live administrator mutations were not performed.
 - 2026-12-21: Codex/ship-monitoring-merge integrated codex/persistent-monitoring at 8b339d3 with Storage master at 66780e8 and verified GitHub master at 68eb816. Android debug build, 251 JVM tests, Go suite, vet, static build, shell syntax and four disposable monitoring tests passed. No merged backend or APK was deployed. Reservation released.
 - 2026-12-21: Codex/ship fast-forwarded GitHub master to 66780e8 with the tested Storage presentation and pull-to-refresh changes. Verified the remote head. The A015 already has the matching APK. No server rollout was performed.
 - 2026-12-21 Codex/ship-monitoring deployed monitoring release 899ff63 to Home-server using the existing interactive sudo upgrade worker. Both unprivileged services are active and enabled. Paired HTTPS, bearer enforcement and real production history across CPU, memory, swap, network and storage were verified. Handoff update 8b339d3 is published. Reboot and paired Android walkthrough remain pending. Reservation released.
