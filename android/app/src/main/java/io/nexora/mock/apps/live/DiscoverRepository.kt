@@ -9,12 +9,13 @@ import org.json.JSONObject
 
 internal enum class DiscoverState(val label: String) {
     Idle("Available"),
-    Queued("Installing"),
-    Running("Installing"),
-    Failed("Installation failed"),
-    AccessRequired("Configuration required"),
-    Ready("Installed"),
+    Queued("Queued"),
+    Running("In progress"),
+    Failed("Failed"),
+    AccessRequired("Running locally"),
+    Ready("Running"),
     Stopped("Stopped"),
+    Deleted("Removed"),
     Unmanaged("Configuration required"),
     Unknown("Status unavailable");
 
@@ -29,6 +30,7 @@ internal enum class DiscoverState(val label: String) {
             "access_required" -> AccessRequired
             "ready" -> Ready
             "stopped" -> Stopped
+            "deleted" -> Deleted
             "unmanaged" -> Unmanaged
             else -> Unknown
         }
@@ -51,11 +53,27 @@ internal data class DiscoverMount(
 internal enum class DiscoverOperation(val action: String, val label: String) {
     Start("start", "Start"),
     Restart("restart", "Restart"),
-    Stop("stop", "Stop");
+    Stop("stop", "Stop"),
+    Delete("delete", "Delete app");
 
-    fun applicable(state: DiscoverState): Boolean = when (this) {
-        Start -> state == DiscoverState.Stopped
-        Restart, Stop -> state == DiscoverState.Ready || state == DiscoverState.AccessRequired
+    fun applicable(snapshot: DiscoverSnapshot): Boolean = when (this) {
+        Start -> snapshot.state in setOf(DiscoverState.Stopped, DiscoverState.Deleted) && snapshot.startBlocked == null
+        Restart, Stop -> snapshot.state in setOf(DiscoverState.Ready, DiscoverState.AccessRequired)
+        Delete -> snapshot.canDelete && snapshot.state in setOf(DiscoverState.Ready, DiscoverState.AccessRequired, DiscoverState.Stopped)
+    }
+}
+
+internal enum class DiscoverActivity(val token: String, val title: String) {
+    Install("install", "Installing"),
+    Start("start", "Starting"),
+    Stop("stop", "Stopping"),
+    Restart("restart", "Restarting"),
+    Update("update", "Updating"),
+    Delete("delete", "Deleting"),
+    Verify("verify", "Checking access");
+
+    companion object {
+        fun from(token: String) = entries.firstOrNull { it.token == token }
     }
 }
 
@@ -79,7 +97,23 @@ internal data class DiscoverSnapshot(
     val log: List<DiscoverLog>,
     val port: Int?,
     val installPath: String?,
+    val operation: DiscoverActivity? = null,
+    val catalogVersion: String? = null,
+    val startBlocked: String? = null,
+    val canDelete: Boolean = false,
 ) {
+    val lifecycleLabel: String get() {
+        if (!state.installing) return state.label
+        return operation?.title ?: when (stage) {
+            "directories", "release", "credentials", "validate", "pull" -> "Installing"
+            "stop" -> "Stopping"
+            "start" -> "Starting"
+            "restart" -> "Restarting"
+            "delete" -> "Deleting"
+            else -> state.label
+        }
+    }
+
     companion object {
         fun decode(value: JSONObject): DiscoverSnapshot {
             val state = DiscoverState.decode(value.optString("state"))
@@ -119,6 +153,10 @@ internal data class DiscoverSnapshot(
                 value.optJSONObject("config")?.optInt("port")?.takeIf { it in 1024..65535 },
                 value.optString("installPath").takeIf(::absoluteDiscoverPath)
                     ?: value.optJSONObject("config")?.optString("installPath")?.takeIf(::absoluteDiscoverPath),
+                DiscoverActivity.from(value.optString("operation")),
+                value.optString("catalogVersion").takeIf { stableImmichVersion.matches(it) },
+                value.optString("startBlocked").trim().take(240).takeIf(String::isNotEmpty),
+                value.optBoolean("canDelete"),
             )
         }
     }
@@ -156,7 +194,7 @@ internal class DiscoverRepository(private val request: suspend (JSONObject) -> J
     }
 
     suspend fun operate(operation: DiscoverOperation, snapshot: DiscoverSnapshot): DiscoverSnapshot {
-        require(snapshot.ok && snapshot.jobId.isNotBlank() && operation.applicable(snapshot.state))
+        require(snapshot.ok && snapshot.jobId.isNotBlank() && operation.applicable(snapshot))
         return exchange(JSONObject().put("action", operation.action).put("jobId", snapshot.jobId), cache = true)
     }
 
@@ -165,6 +203,20 @@ internal class DiscoverRepository(private val request: suspend (JSONObject) -> J
         if (cache && response.ok && response.state != DiscoverState.Unknown) cached = response
         response
     }
+}
+
+private val stableImmichVersion = Regex("v[0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6}")
+
+internal fun immichReleaseUrl(version: String): String? =
+    version.takeIf(stableImmichVersion::matches)?.let { "https://github.com/immich-app/immich/releases/tag/$it" }
+
+internal fun newerImmichCatalogVersion(installed: String, candidate: String?): String? {
+    if (!stableImmichVersion.matches(installed) || candidate == null || !stableImmichVersion.matches(candidate)) return null
+    val currentParts = installed.removePrefix("v").split('.')
+    val candidateParts = candidate.removePrefix("v").split('.')
+    val change = currentParts.indices.firstOrNull { currentParts[it].toInt() != candidateParts[it].toInt() }
+        ?: return null
+    return candidate.takeIf { candidateParts[change].toInt() > currentParts[change].toInt() }
 }
 
 internal fun safeDiscoverUrl(value: String): Boolean = value.length <= 2_048 && runCatching {

@@ -14,6 +14,7 @@ import sys
 from urllib.parse import urlsplit
 
 from app_common import Blocked, atomic_write, require, run
+import app_ports
 import immich
 
 ENTRY = "/usr/local/bin/nexora-apps"
@@ -70,13 +71,14 @@ def containers(job_id=""):
         labels = row.get("Labels") or {}
         names = set(row["Names"] or [])
         ours = names.intersection(immich.CONTAINERS.values())
+        projects = {labels[key] for key in ("io.podman.compose.project", "com.docker.compose.project") if labels.get(key)}
         related = (ours or labels.get("io.nexora.app") == "immich"
-                   or any(labels.get(k) == immich.PROJECT_NAME for k in
-                          ("io.podman.compose.project", "com.docker.compose.project"))
+                   or immich.PROJECT_NAME in projects
                    or "immich-app/immich-server" in (row.get("Image") or ""))
         if not related:
             continue
-        if not (job_id and len(ours) == 1 and labels.get("io.nexora.installation") == job_id
+        if not (job_id and len(ours) == 1 and projects == {immich.PROJECT_NAME}
+                and labels.get("io.nexora.installation") == job_id
                 and labels.get("io.nexora.app") == "immich"):
             raise Unmanaged("An existing Immich deployment needs manual configuration. No changes made.")
         name = ours.pop()
@@ -97,6 +99,7 @@ def compose(project, *args):
             "pull": "The required images could not be downloaded. Check registry access and free image storage.",
             "up": "Podman could not start the stack. Check the port, rootless networking and directory access.",
             "stop": "Podman could not stop the recorded Immich stack.",
+            "down": "Podman could not remove the recorded Immich stack.",
         }
         raise Blocked(messages.get(args[0], "Podman Compose did not complete the requested stage.")) from None
 
@@ -118,6 +121,23 @@ def stopped(current):
     states = run(PODMAN, "inspect", "--type", "container", "--format",
                  "{{.State.Status}}", *current.values()).splitlines()
     return len(states) == len(current) and all(s in {"stopped", "exited"} for s in states)
+
+
+def port_released(port):
+    return port not in app_ports.listeners() and app_ports.available(port)
+
+
+def wait_stopped(job_id, current, port):
+    deadline = time.monotonic() + 25
+    while True:
+        require(containers(job_id) == current, "The Immich container identities changed while stopping.")
+        exited = stopped(current)
+        if exited and (port is None or port_released(port)):
+            return
+        if time.monotonic() >= deadline:
+            raise Blocked("The Immich web port is still in use after the containers stopped." if exited
+                          else "The Immich containers did not finish stopping.")
+        time.sleep(0.5)
 
 
 def healthy(job, current):
@@ -219,3 +239,12 @@ def enable(home):
     run(*SYSTEMCTL, "daemon-reload")
     run(*SYSTEMCTL, "enable", SERVICE)
     require(run(*SYSTEMCTL, "is-enabled", SERVICE) == "enabled", "Enable guarded Immich startup.")
+
+
+def disable(home):
+    path = home / ".config/systemd/user" / SERVICE
+    require(path.resolve() == path and path.is_file() and path.read_text() == unit_files()[SERVICE],
+            "The recorded Immich startup unit changed. Review it before removing the app.")
+    run(*SYSTEMCTL, "disable", SERVICE)
+    require(run(*SYSTEMCTL, "show", "--property=UnitFileState", "--value", SERVICE) == "disabled",
+            "Guarded Immich startup could not be disabled.")

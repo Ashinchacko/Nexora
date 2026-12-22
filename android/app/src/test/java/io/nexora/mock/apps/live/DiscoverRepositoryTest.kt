@@ -10,6 +10,40 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DiscoverRepositoryTest {
+    @Test fun operationLabelsFollowThePersistedActionEvenWhenTheStageIsShared() {
+        val payload = JSONObject().put("ok", true).put("state", "running").put("stage", "health")
+        for ((operation, label) in mapOf("install" to "Installing", "start" to "Starting", "stop" to "Stopping",
+            "restart" to "Restarting", "update" to "Updating", "delete" to "Deleting")) {
+            assertEquals(label, DiscoverSnapshot.decode(payload.put("operation", operation)).lifecycleLabel)
+        }
+        payload.remove("operation")
+        assertEquals("Stopping", DiscoverSnapshot.decode(payload.put("stage", "stop")).lifecycleLabel)
+        assertEquals("In progress", DiscoverSnapshot.decode(payload.put("stage", "health")).lifecycleLabel)
+    }
+
+    @Test fun startWaitsForReleaseAndDeleteRequiresServerSupport() {
+        val payload = JSONObject().put("ok", true).put("state", "stopped").put("jobId", "deployment")
+        assertFalse(DiscoverOperation.Delete.applicable(DiscoverSnapshot.decode(payload)))
+        payload.put("canDelete", true).put("startBlocked", "The web port is busy.")
+        val occupied = DiscoverSnapshot.decode(payload)
+        assertTrue(DiscoverOperation.Delete.applicable(occupied))
+        assertFalse(DiscoverOperation.Start.applicable(occupied))
+        payload.remove("startBlocked")
+        val deleted = DiscoverSnapshot.decode(payload.put("state", "deleted").put("url", "https://example.test"))
+        assertTrue(DiscoverOperation.Start.applicable(deleted))
+        assertFalse(DiscoverOperation.Delete.applicable(deleted))
+        assertNull(deleted.url)
+    }
+
+    @Test fun releaseNotesUseOnlyAVerifiedLookingCatalogVersionOnTheOfficialRepository() {
+        val snapshot = DiscoverSnapshot.decode(JSONObject().put("catalogVersion", "v4.1.0"))
+        assertEquals("https://github.com/immich-app/immich/releases/tag/v4.1.0", immichReleaseUrl(snapshot.catalogVersion!!))
+        assertEquals("v4.10.0", newerImmichCatalogVersion("v4.2.0", "v4.10.0"))
+        assertNull(newerImmichCatalogVersion("v4.10.0", "v4.2.0"))
+        assertNull(immichReleaseUrl("v4.1.0?redirect=elsewhere"))
+        assertNull(DiscoverSnapshot.decode(JSONObject().put("catalogVersion", "https://elsewhere.test")).catalogVersion)
+    }
+
     @Test fun verifiesOpenActionOnlyForApprovedReadySnapshot() {
         val ready = JSONObject()
             .put("ok", true).put("state", "ready").put("jobId", "immich-1")

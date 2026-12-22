@@ -2,12 +2,28 @@
 from contextlib import nullcontext
 import json
 import unittest
+from unittest.mock import patch
 
 from test_worker import Fixture, ROOT
 from app_common import Blocked, save
 import app_runtime as runtime
 import immich
 import worker
+
+
+class RuntimeIdentityTest(unittest.TestCase):
+    def test_matching_installation_labels_do_not_adopt_another_compose_project(self):
+        job_id = "a" * 32
+        name = immich.CONTAINERS["immich-server"]
+        row = {"Id": "b" * 64, "Names": [name], "Labels": {
+            "io.nexora.installation": job_id, "io.nexora.app": "immich",
+            "io.podman.compose.project": immich.PROJECT_NAME}}
+        with patch.object(runtime, "run", return_value=json.dumps([row])):
+            self.assertEqual(runtime.containers(job_id), {name: row["Id"]})
+        row["Labels"]["com.docker.compose.project"] = "other-project"
+        with patch.object(runtime, "run", return_value=json.dumps([row])):
+            with self.assertRaises(runtime.Unmanaged):
+                runtime.containers(job_id)
 
 
 class FlowTest(Fixture):
@@ -25,6 +41,7 @@ class FlowTest(Fixture):
         self.stub(runtime, "wait_healthy", return_value=self.ids)
         self.stub(runtime, "healthy", return_value=True)
         self.stub(runtime, "stopped", side_effect=lambda _: self.is_stopped)
+        self.stub(runtime, "port_released", return_value=True)
         self.stub(runtime, "access", return_value="")
         self.stub(runtime, "enable")
         self.stub(worker, "run")
@@ -43,6 +60,8 @@ class FlowTest(Fixture):
             self.is_stopped = False
         if args[0] == "stop":
             self.is_stopped = True
+        if args[0] == "down":
+            self.current = {}
 
     def execute(self, action=None):
         if action:
@@ -91,6 +110,62 @@ class FlowTest(Fixture):
         self.assertNotIn((paths["config"] / ".db-password").read_text().strip(), json.dumps(local))
         runtime.access.return_value = "https://immich.example.test"
         self.assertEqual(self.worker.status(self.worker.load())["state"], "ready")
+
+    def test_https_lifecycle_waits_for_port_and_keeps_configuration(self):
+        self.job["config"] = worker.options(dict(media=self.root["id"], database=self.root["id"],
+            timezone="Etc/UTC", ml=True, port=2284, layout=2))
+        save(self.worker.job_file, self.job)
+        port_check = self.stub(worker.app_ports, "check")
+        self.stub(runtime, "verify_binds")
+        waiting = self.stub(runtime.time, "sleep")
+        url = "https://immich.example.test"
+        runtime.access.return_value = url
+        self.assertEqual(self.execute()["url"], url)
+        original = self.worker.load()
+        for _ in range(2):
+            runtime.port_released.side_effect = [False, True, True]
+            stopped = self.execute("stop")
+            self.assertEqual((stopped["state"], stopped["operation"], stopped["url"]), ("stopped", "stop", ""))
+            self.assertTrue(waiting.called)
+            runtime.port_released.side_effect = None
+            self.assertEqual(self.execute("start")["url"], url)
+            runtime.port_released.side_effect = [False, True]
+            self.assertEqual(self.execute("restart")["url"], url)
+            runtime.port_released.side_effect = None
+        self.assertEqual(self.calls.count(("pull",)), 1)
+        self.assertEqual(self.worker.load()["config"], original["config"])
+        self.assertEqual(self.worker.load()["files"], original["files"])
+        self.assertTrue(all(call.args[2] == 2284 for call in port_check.call_args_list))
+
+        self.execute("stop")
+        runtime.port_released.return_value = False
+        self.assertIn("port is still in use", self.worker.status(self.worker.load())["startBlocked"])
+        with self.assertRaisesRegex(Blocked, "port is still in use"):
+            self.worker.request(dict(action="start", jobId=original["jobId"]))
+
+    def test_delete_removes_only_compose_resources_and_can_restore_original_files(self):
+        self.job["config"] = worker.options(dict(media=self.root["id"], database=self.root["id"],
+            timezone="Etc/UTC", ml=True, port=2284, layout=2))
+        save(self.worker.job_file, self.job)
+        self.stub(worker.app_ports, "check")
+        self.stub(runtime, "verify_binds")
+        disabled = self.stub(runtime, "disable")
+        self.assertTrue(self.execute()["canDelete"])
+        original = self.worker.load()
+        library = self.home / "Applications/Immich/library"
+        sample = library / "sample"
+        sample.write_text("preserved")
+        removed = self.execute("delete")
+        self.assertEqual((removed["state"], removed["operation"], removed["url"]), ("deleted", "delete", ""))
+        self.assertEqual(self.calls[-2:], [("stop",), ("down",)])
+        disabled.assert_called_once_with(self.home)
+        self.assertEqual(sample.read_text(), "preserved")
+        self.assertFalse(self.worker.load()["registered"])
+        restored = self.execute("start")
+        self.assertEqual(restored["state"], "access_required")
+        self.assertEqual(self.worker.load()["files"], original["files"])
+        self.assertEqual(self.worker.load()["config"], original["config"])
+        self.assertEqual(self.calls.count(("pull",)), 1)
 
     def test_no_up_after_mount_changes_while_pulling(self):
         def change(project, *args):

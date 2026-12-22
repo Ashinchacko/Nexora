@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,30 @@ import app_ports as ports
 
 
 class PortTests(unittest.TestCase):
+    def test_reuses_port_after_active_close_but_rejects_a_competing_listener(self):
+        with socket.socket() as first:
+            first.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            first.bind(("127.0.0.1", 0))
+            port = first.getsockname()[1]
+            first.listen()
+            self.assertFalse(ports.available(port))
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as caller:
+                peer, _ = first.accept()
+                with peer:
+                    peer.settimeout(2)
+                    peer.shutdown(socket.SHUT_WR)
+                    self.assertEqual(caller.recv(1), b"")
+                    caller.shutdown(socket.SHUT_WR)
+                    self.assertEqual(peer.recv(1), b"")
+
+        # The serving side closed first, so its connection can still be in TCP TIME_WAIT.
+        self.assertTrue(ports.available(port))
+        with socket.socket() as restarted:
+            restarted.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            restarted.bind(("127.0.0.1", port))
+            restarted.listen()
+            self.assertFalse(ports.available(port))
+
     def test_listener_inventory_includes_ipv4_and_ipv6(self):
         with tempfile.TemporaryDirectory() as scratch:
             proc = Path(scratch)

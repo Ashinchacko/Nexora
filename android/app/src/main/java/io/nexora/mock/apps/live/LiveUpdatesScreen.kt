@@ -1,5 +1,6 @@
 package io.nexora.mock.apps.live
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -8,10 +9,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -25,26 +28,57 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import io.nexora.mock.R
 import io.nexora.mock.apps.store.AppEmptyState
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.PrimaryButton
+import io.nexora.mock.design.ShadedCard
 import io.nexora.mock.design.shadedSurface
+import io.nexora.mock.monitoring.stampLabel
+import java.time.Instant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 @Composable
-private fun ImmichReleaseNotice(snapshot: DiscoverSnapshot, stale: Boolean) {
-    Column(Modifier.fillMaxWidth().shadedSurface().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("Immich", style = MaterialTheme.typography.titleSmall)
-        val version = snapshot.version.takeIf(String::isNotEmpty)
-        Text(listOfNotNull(version, "Manual update required").joinToString(" · "),
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(if (stale) "Last known installation. Open Discover to verify its status."
-            else "Update Immich and its supporting containers together. No newer release is approved in this catalog.",
-            style = MaterialTheme.typography.bodySmall)
+private fun ImmichReleaseNotice(snapshot: DiscoverSnapshot, stale: Boolean, onMessage: (String) -> Unit) {
+    val links = LocalUriHandler.current
+    val candidate = newerImmichCatalogVersion(snapshot.version, snapshot.catalogVersion)
+    val release = immichReleaseUrl(candidate ?: snapshot.version)
+    ShadedCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Image(painterResource(R.drawable.immich_official), contentDescription = null, modifier = Modifier.size(36.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("Immich", style = MaterialTheme.typography.titleMedium)
+                    val version = listOfNotNull(snapshot.version.takeIf(String::isNotBlank), candidate).joinToString(" → ")
+                    if (version.isNotBlank()) DiscoverSecondary(version)
+                }
+            }
+            val description = when {
+                stale -> "Last known installation. Reconnect to check its status."
+                snapshot.state.installing -> snapshot.lifecycleLabel
+                snapshot.manualUpdate -> "Review the release and upgrade Immich services together."
+                snapshot.catalogVersion == snapshot.version -> "Matches the reviewed Nexora catalog."
+                else -> "A coordinated upgrade is required for a newer release."
+            }
+            DiscoverSecondary(description)
+            if (snapshot.state.installing && !stale) LinearProgressIndicator(Modifier.fillMaxWidth())
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                MotionTextButton(onClick = {
+                    runCatching { links.openUri("https://github.com/immich-app/immich/releases") }
+                        .onFailure { onMessage("No browser is available.") }
+                }, modifier = Modifier.weight(1f)) { Text("GitHub releases") }
+                if (release != null) MotionTextButton(onClick = {
+                    runCatching { links.openUri(release) }.onFailure { onMessage("No browser is available.") }
+                }, modifier = Modifier.weight(1f)) { Text("Release notes") }
+            }
+        }
     }
 }
 
@@ -63,22 +97,24 @@ internal fun LiveUpdatesScreen(
     var discoverStatus by remember(discover) { mutableStateOf(discover?.cached()) }
     var discoverStale by remember(discover) { mutableStateOf(discoverStatus != null) }
     LaunchedEffect(discover) {
-        if (discover != null) {
+        if (discover == null) return@LaunchedEffect
+        while (true) {
             try {
                 val verified = discover.status()
-                if (verified.ok) {
+                if (verified.ok && verified.state != DiscoverState.Unknown) {
                     discoverStatus = verified
                     discoverStale = false
-                }
+                } else discoverStale = true
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 discoverStale = true
             }
+            delay(if (discoverStatus?.state?.installing == true || discoverStale) 5_000L else 30_000L)
         }
     }
     val installedImmich = discoverStatus?.takeIf {
-        it.jobId.isNotEmpty() && it.state in setOf(DiscoverState.Ready, DiscoverState.AccessRequired, DiscoverState.Stopped)
+        it.jobId.isNotEmpty() && it.state !in setOf(DiscoverState.Idle, DiscoverState.Deleted, DiscoverState.Unknown)
     }
     var selectedContext by rememberSaveable { mutableStateOf("") }
     var refresh by remember { mutableIntStateOf(0) }
@@ -95,8 +131,8 @@ internal fun LiveUpdatesScreen(
     val context = contexts.firstOrNull { it.id == (requestedContext ?: selectedContext) } ?: contexts.firstOrNull()
     if (context == null) {
         Column(Modifier.fillMaxSize().padding(16.dp)) {
-            PodmanTitle("Updates")
-            installedImmich?.let { ImmichReleaseNotice(it, discoverStale) }
+            PodmanTitle("App updates")
+            installedImmich?.let { ImmichReleaseNotice(it, discoverStale, onMessage) }
             PodmanLoadHint(statusLoad)
             PodmanSetupHint(status)
         }
@@ -117,7 +153,11 @@ internal fun LiveUpdatesScreen(
     val checked = load.value?.optBoolean("all_checked") == true
     val runningJob = jobs.any { it.string("state") in runningStates }
     val (manual, eligible) = items.partition(::manualUpdate)
-    val upToDate = allAutomaticUpdatesCurrent(eligible, manual)
+    val upToDate = allAutomaticUpdatesCurrent(eligible, manual) && installedImmich?.manualUpdate != true
+    val checkedAt = remember(items) {
+        items.mapNotNull { row -> row.string("checked_at")?.let { runCatching { Instant.parse(it) }.getOrNull() } }
+            .filter { it.isAfter(Instant.EPOCH) }.maxOrNull()
+    }
     LaunchedEffect(load.value, load.error, session) {
         if (load.error == null) load.value?.let(onUpdateSnapshot)
     }
@@ -145,7 +185,8 @@ internal fun LiveUpdatesScreen(
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item("controls") {
-            PodmanTitle("Updates")
+            PodmanTitle("App updates")
+            checkedAt?.let { DiscoverSecondary("Checked ${stampLabel.format(it)}") }
             PodmanContextPicker(contexts, context, { selectedContext = it })
             PodmanLoadHint(load, { refresh++ })
             if (load.value?.string("failure") != null) {
@@ -156,6 +197,14 @@ internal fun LiveUpdatesScreen(
                 enabled = !busy && !checking && !runningJob) {
                 Text(if (checking) "Checking…" else "Check for updates")
             }
+        }
+        if (runningJob) {
+            items(jobs.filter { it.string("state") in runningStates }, key = { "active:${it.string("id")}" }) {
+                AppUpdateActivity(it, active = true, stale = load.error != null)
+            }
+        }
+        installedImmich?.let { snapshot ->
+            item("immich-release") { ImmichReleaseNotice(snapshot, discoverStale, onMessage) }
         }
         if (upToDate &&
             load.error == null && load.value?.string("failure") == null && checked && !checking && !runningJob && !busy) {
@@ -173,24 +222,15 @@ internal fun LiveUpdatesScreen(
                     enabled = !busy && !checking && !runningJob && load.error == null && load.value?.string("failure") == null) { Text("Update") }
             }
         }
-        installedImmich?.let { snapshot -> item("immich-release") { ImmichReleaseNotice(snapshot, discoverStale) } }
         if (manual.isNotEmpty()) item("manual-header") {
             Text("Manual updates", style = MaterialTheme.typography.titleMedium)
         }
         items(manual, key = { "manual:${it.string("id")}" }) { UpdateCard(it) {} }
-        if (jobs.isNotEmpty()) item("jobs-header") {
+        val finishedJobs = jobs.filterNot { it.string("state") in runningStates }
+        if (finishedJobs.isNotEmpty()) item("jobs-header") {
             Text("Update activity", style = MaterialTheme.typography.titleMedium)
         }
-        items(jobs, key = { "job:${it.string("id")}" }) { job ->
-            val workload = job.string("name") ?: job.string("container_name") ?: job.string("container_id")?.take(12)
-            Column(Modifier.fillMaxWidth().shadedSurface().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(workload ?: "Container update", style = MaterialTheme.typography.titleSmall)
-                Text(updateStateLabel(job.string("state")), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                (job.string("reason") ?: job.string("error"))?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-        }
+        items(finishedJobs, key = { "job:${it.string("id")}" }) { AppUpdateActivity(it, active = false, stale = false) }
     }
 
     val selected = confirming
@@ -241,19 +281,40 @@ internal fun LiveUpdatesScreen(
 }
 
 @Composable
+private fun AppUpdateActivity(job: JSONObject, active: Boolean, stale: Boolean) {
+    val workload = job.string("name") ?: job.string("container_name")
+    ShadedCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            workload?.let { DiscoverSecondary(it) }
+            Text(updateStateLabel(job.string("state")), style = MaterialTheme.typography.titleMedium)
+            if (active && !stale) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                DiscoverSecondary("Continues on your server.")
+            }
+            if (stale) DiscoverSecondary("Last known update state. Reconnect to refresh it.")
+            (job.string("reason") ?: job.string("error"))?.let { DiscoverSecondary(it) }
+        }
+    }
+}
+
+@Composable
 private fun UpdateCard(item: JSONObject, action: @Composable () -> Unit) {
     Row(Modifier.fillMaxWidth().shadedSurface().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(item.string("name") ?: "Container", style = MaterialTheme.typography.titleSmall)
             Text(updateStateLabel(item.string("state")), style = MaterialTheme.typography.bodyMedium)
-            (item.string("reason") ?: item.string("image"))?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+            val current = updateImageVersion(item.string("image"))
+            val offered = updateImageVersion(item.string("registry_image"))?.takeUnless { it == current }
+            listOfNotNull(current, offered).joinToString(" → ").takeIf(String::isNotEmpty)?.let { DiscoverSecondary(it) }
+            item.string("reason")?.let { DiscoverSecondary(it) }
         }
         action()
     }
 }
+
+private fun updateImageVersion(reference: String?): String? = reference?.substringBefore('@')?.substringAfterLast('/')
+    ?.substringAfter(':', missingDelimiterValue = "")?.takeIf { it.matches(Regex("v?[0-9][A-Za-z0-9._-]{0,29}")) }
 
 internal fun manualUpdate(item: JSONObject): Boolean = when (item.string("state")) {
     "manual_required" -> true

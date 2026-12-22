@@ -120,7 +120,7 @@ class Worker:
         if state == "queued":
             job["operationStartedAt"] = now
             job.pop("operationFinishedAt", None)
-        elif state in AVAILABLE | {"stopped", "failed"}:
+        elif state in AVAILABLE | {"stopped", "failed", "deleted"}:
             job["operationFinishedAt"] = now
             if state in AVAILABLE:
                 job.setdefault("completedAt", now)
@@ -173,9 +173,15 @@ class Worker:
         ids = job.get("ids", {}) if job else {}
         if job and "config" in job:
             public["config"] = {key: job["config"][key] for key in ("port", "timezone", "ml") if key in job["config"]}
+        if job:
+            public["operation"] = "start" if job.get("action") == "autostart" else job.get("action")
+            public["canDelete"] = bool(job.get("registered") and job["config"].get("layout") == 2)
+            if job.get("startBlocked"):
+                public["startBlocked"] = job["startBlocked"]
         return dict(ok=ok, state="idle", message="", version=immich.VERSION, mounts=mounts,
                     containers=[dict(name=name, id=value) for name, value in ids.items()],
                     checks=checks, defaultTimezone=default_timezone(), mlSupported=ml, url=url,
+                    catalogVersion=immich.VERSION,
                     manualUpdate=bool(job and job["version"] != immich.VERSION)) | public
 
     def status(self, job):
@@ -193,12 +199,19 @@ class Worker:
             state = run(*runtime.SYSTEMCTL, "show", "--property=ActiveState", "--value", unit)
             if state in ("failed", "inactive"):
                 job = job | dict(state="failed", message="The worker was interrupted. Check the server before retrying.")
-        if job["state"] in AVAILABLE | {"stopped"}:
+        if job["state"] == "deleted":
+            if runtime.containers(job["jobId"]):
+                job = job | dict(state="failed", message="Immich containers exist after removal. Review the stack.")
+            elif not runtime.port_released(job["config"]["port"]):
+                job = job | dict(startBlocked="Immich’s assigned web port is in use. Free it before restoring the app.")
+        elif job["state"] in AVAILABLE | {"stopped"}:
             current = runtime.containers(job["jobId"])
             if current != job.get("ids"):
                 job = job | dict(state="failed", message="Recorded container identities changed. Review the stack.")
             elif runtime.stopped(current):
                 job = job | dict(state="stopped", message="Immich is stopped. Guarded startup remains enabled.")
+                if not runtime.port_released(job["config"]["port"]):
+                    job["startBlocked"] = "Immich’s assigned web port is still in use. Check for another service or wait for shutdown to finish."
             elif not runtime.healthy(job, current):
                 job = job | dict(state="failed", message="The recorded Immich stack is unhealthy.")
             else:
@@ -241,9 +254,10 @@ class Worker:
                            owner=self.policy["owner"], application="immich", startedAt=int(time.time()),
                            service=runtime.SERVICE)
             else:
-                require(action in {"start", "stop", "restart", "retry"} and job
+                require(action in {"start", "stop", "restart", "delete", "retry"} and job
                         and payload == {"jobId": job["jobId"]}, "Unknown action or deployment.")
-                state = self.status(job)["state"]
+                status = self.status(job)
+                state = status["state"]
                 if action == "retry":
                     require(state in {"failed", "access_required"}, "This deployment cannot be retried.")
                     if state == "access_required":
@@ -252,9 +266,15 @@ class Worker:
                         action = "start"
                     else:
                         action = job["action"]
+                elif action == "start":
+                    require(state == "deleted" or job.get("registered") and state == "stopped",
+                            "Wait for Immich to stop before starting it.")
+                    require(not status.get("startBlocked"), status.get("startBlocked"))
+                elif action == "delete":
+                    require(status["canDelete"] and state in AVAILABLE | {"stopped"},
+                            "Verify the registered Immich installation before removing it.")
                 else:
-                    require(job.get("registered") and
-                            (state == "stopped" if action == "start" else state in AVAILABLE),
+                    require(job.get("registered") and state in AVAILABLE,
                             "Refresh the running state before changing this installation.")
             job.update(action=action, unit=runtime.INSTALL)
             self.record(job, "queued", "queued", "Waiting for the persistent user worker.")
@@ -300,7 +320,11 @@ class Worker:
         stage("requirements", "Checking the Linux account, hardware and rootless provider.")
         runtime.prerequisites(self.policy["owner"])
         current = runtime.containers(job["jobId"])
-        if job.get("registered"):
+        if action == "delete":
+            require(job.get("registered") and config.get("layout") == 2
+                    and current.items() <= job["ids"].items(),
+                    "The original managed Immich deployment could not be verified for removal.")
+        elif job.get("registered"):
             require(job["ids"] == current, "Recorded container identities changed. Review the stack.")
         if action == "install" and not job.get("registered"):
             require(job["version"] == immich.VERSION, "Review the changed catalog version before retrying.")
@@ -331,10 +355,22 @@ class Worker:
             require("files" in job and project.resolve(strict=True) == project,
                     "Missing or unsafe Compose project.")
             require(runtime.containers(job["jobId"]) == current, "Container inventory changed. Refresh the stack.")
+            if action == "delete":
+                if current:
+                    stage("stop", "Stopping the registered Immich project.")
+                    runtime.compose(project, "stop")
+                    runtime.wait_stopped(job["jobId"], current, None)
+                stage("delete", "Removing Immich containers and the project network.")
+                runtime.disable(self.home)
+                runtime.compose(project, "down")
+                require(not runtime.containers(job["jobId"]), "Immich containers remain after removal.")
+                job.update(registered=False, ids={})
+                self.record(job, "deleted", "deleted", "Immich was removed. Saved photos, database and settings were kept.")
+                return
             if action in ("stop", "restart"):
                 stage("stop", "Stopping the registered Immich project.")
                 runtime.compose(project, "stop")
-                require(runtime.stopped(current), "The stack did not stop completely.")
+                runtime.wait_stopped(job["jobId"], current, config["port"])
                 if action == "stop":
                     self.record(job, "stopped", "stop", "Immich is stopped. Guarded startup remains enabled.")
                     return

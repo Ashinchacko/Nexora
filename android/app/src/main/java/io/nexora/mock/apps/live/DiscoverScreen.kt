@@ -13,10 +13,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -31,6 +33,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -43,10 +49,13 @@ import io.nexora.mock.design.MotionDestination
 import io.nexora.mock.design.MotionOutlinedButton
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
-import io.nexora.mock.design.NexoraSegments
+import io.nexora.mock.design.MotionIconButton
 import io.nexora.mock.design.NexoraSearchBar
 import io.nexora.mock.design.PrimaryButton
+import io.nexora.mock.design.ShadedCard
 import io.nexora.mock.design.shadedSurface
+import io.nexora.mock.home.DashGlyph
+import io.nexora.mock.home.DashIcon
 import java.io.IOException
 import java.time.Instant
 import java.time.ZoneId
@@ -88,12 +97,12 @@ private fun stageName(stage: String): String = when (stage) {
     "autostart" -> "Configuring automatic startup"
     "access" -> "Verifying private HTTPS access"
     "cleanup" -> "Cleaning up temporary files"
-    "ready" -> "Installation complete"
+    "ready" -> "Application verified"
+    "delete" -> "Removing the app containers"
+    "deleted" -> "Application removed"
     "failed" -> "Failed"
     else -> stage
 }
-
-private val categories = listOf("All") + catalog.map(DiscoverListing::category).distinct()
 
 @Composable
 internal fun DiscoverScreen(
@@ -110,7 +119,6 @@ internal fun DiscoverScreen(
     var destination by rememberSaveable(serverId) { mutableStateOf("catalog") }
     var direction by remember { mutableIntStateOf(0) }
     var query by rememberSaveable(serverId) { mutableStateOf("") }
-    var category by rememberSaveable(serverId) { mutableIntStateOf(0) }
     var refresh by remember { mutableIntStateOf(0) }
     var snapshot by remember(discover) { mutableStateOf(discover?.cached()) }
     var issue by remember(discover) { mutableStateOf<String?>(null) }
@@ -253,7 +261,7 @@ internal fun DiscoverScreen(
     fun manage(operation: DiscoverOperation) {
         val active = discover ?: return
         val current = snapshot ?: return
-        if (!verified || busy || !operation.applicable(current.state) || current.jobId.isBlank()) return
+        if (!verified || busy || !operation.applicable(current) || current.jobId.isBlank()) return
         busy = true
         submissionIssue = null
         scope.launch {
@@ -275,7 +283,7 @@ internal fun DiscoverScreen(
         }
     }
 
-    fun back() = show(if (destination == "setup") "details" else "catalog", forward = false)
+    fun back() = show(if (destination in setOf("setup", "progress")) "details" else "catalog", forward = false)
 
     BackHandler(destination != "catalog") { back() }
     val statusHint = when {
@@ -289,8 +297,10 @@ internal fun DiscoverScreen(
     confirmOperation?.let { operation ->
         NexoraDialog(
             onDismissRequest = { confirmOperation = null },
-            title = { Text("${operation.label} Immich?") },
-            text = { Text("This applies to the entire Immich deployment.") },
+            title = { Text(if (operation == DiscoverOperation.Delete) "Delete Immich?" else "${operation.label} Immich?") },
+            text = { Text(if (operation == DiscoverOperation.Delete)
+                "This removes the managed containers and disables automatic startup. Your photos, database, and saved settings will be kept."
+                else "This applies to the entire Immich deployment.") },
             confirmButton = {
                 MotionTextButton({
                     confirmOperation = null
@@ -300,25 +310,6 @@ internal fun DiscoverScreen(
             dismissButton = { MotionTextButton({ confirmOperation = null }) { Text("Cancel") } },
         )
     }
-    val actionLabel = when (snapshot?.state) {
-        DiscoverState.Idle -> "Install"
-        DiscoverState.Queued, DiscoverState.Running -> "Progress"
-        DiscoverState.Ready -> if (snapshot?.url != null) "Open" else "Details"
-        else -> "Details"
-    }
-    val action = {
-        when (actionLabel) {
-            "Open" -> open()
-            "Progress" -> show("progress")
-            "Install" -> {
-                validation = null
-                submissionIssue = null
-                show("setup")
-            }
-            else -> show("details")
-        }
-    }
-
     MotionDestination(destination, direction, Modifier.fillMaxSize()) {
         when (destination) {
             "launchers" -> Column(Modifier.fillMaxSize()) {
@@ -341,34 +332,59 @@ internal fun DiscoverScreen(
             "progress" -> DiscoverProgress(snapshot, verified, busy, statusHint, submissionIssue, ::back,
                 ::recheckOrRetry, ::open, onPodman)
             "details" -> DiscoverPage("Immich", ::back) {
-                DiscoverArtwork(immich)
-                Text(immich.description, style = MaterialTheme.typography.bodyLarge)
-                DiscoverSecondary(immich.category)
-                snapshot?.let {
-                    DiscoverSecondary(it.state.label + if (it.manualUpdate) " · Manual update required" else "")
-                    if (it.version.isNotBlank()) DiscoverSecondary("Release ${it.version}")
-                    if (it.message.isNotBlank()) DiscoverSecondary(it.message)
-
+                val current = snapshot
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    DiscoverArtwork(immich)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(immich.name, style = MaterialTheme.typography.titleLarge)
+                        DiscoverSecondary(immich.category)
+                        DiscoverSecondary(listOfNotNull(current?.version?.takeIf(String::isNotBlank),
+                            current?.lifecycleLabel ?: "Status unavailable").joinToString(" · "))
+                    }
                 }
                 statusHint?.let { DiscoverSecondary(it) }
-                if (snapshot?.state == DiscoverState.Ready && snapshot?.url != null && verified) {
-                    Text("Installation complete", style = MaterialTheme.typography.titleMedium)
-                    Text("Open Immich to create its first administrator account. Use the same address in the official Immich app.")
-                    VerifiedAccess(snapshot?.url, ::open, onMessage)
-                } else if (snapshot?.state == DiscoverState.Idle) {
-                    PrimaryButton(action, enabled = verified) { Text("Install") }
-                } else if (snapshot?.state?.installing == true ||
-                    snapshot?.state in setOf(DiscoverState.Failed, DiscoverState.AccessRequired)
+                current?.startBlocked?.let { DiscoverSecondary(it) }
+                if (current?.state == DiscoverState.Ready && verified) {
+                    VerifiedAccess(current.url, ::open, onMessage)
+                } else if (current?.state == DiscoverState.Idle) {
+                    PrimaryButton(onClick = {
+                        validation = null
+                        submissionIssue = null
+                        show("setup")
+                    }, enabled = verified) { Text("Install") }
+                } else if (current?.state?.installing == true ||
+                    current?.state in setOf(DiscoverState.Failed, DiscoverState.AccessRequired)
                 ) {
-                    PrimaryButton({ show("progress") }) { Text("View installation") }
+                    PrimaryButton({ show("progress") }) { Text("View status") }
                 }
-                if (snapshot?.state in setOf(DiscoverState.Ready, DiscoverState.Stopped, DiscoverState.AccessRequired)) {
-                    MotionTextButton(onPodman) { Text("View containers in Podman") }
-                    val current = snapshot
-                    if (current != null && verified && current.jobId.isNotBlank()) {
-                        DiscoverOperation.entries.filter { it.applicable(current.state) }.forEach { operation ->
-                            val run = { if (operation == DiscoverOperation.Start) manage(operation) else confirmOperation = operation }
-                            MotionOutlinedButton(run, enabled = !busy) { Text("${operation.label} Immich") }
+
+                ShadedCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("About this app", style = MaterialTheme.typography.titleMedium)
+                        Text(immich.description, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+
+                if (current != null && current.jobId.isNotBlank() &&
+                    current.state in setOf(DiscoverState.Ready, DiscoverState.Stopped, DiscoverState.AccessRequired, DiscoverState.Deleted)
+                ) {
+                    val operations = DiscoverOperation.entries.filter { operation ->
+                        operation.applicable(current) ||
+                            operation == DiscoverOperation.Start && current.state in setOf(DiscoverState.Stopped, DiscoverState.Deleted)
+                    }
+                    ShadedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(horizontal = 12.dp).padding(top = 12.dp)) {
+                            Text("Manage app", style = MaterialTheme.typography.titleMedium)
+                            operations.forEach { operation ->
+                                val label = if (current.state == DiscoverState.Deleted) "Restore app" else operation.label
+                                DiscoverManageRow(label, verified && !busy && operation.applicable(current),
+                                    destructive = operation == DiscoverOperation.Delete) {
+                                    if (operation == DiscoverOperation.Start) manage(operation) else confirmOperation = operation
+                                }
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            }
+                            if (current.state == DiscoverState.Deleted) DiscoverSecondary(current.message)
+                            else DiscoverManageRow("View containers", enabled = true, onClick = onPodman)
                         }
                     }
                 }
@@ -378,18 +394,15 @@ internal fun DiscoverScreen(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                NexoraSearchBar(query, { query = it.take(100) })
-                NexoraSegments(categories, category, { category = it }, Modifier.fillMaxWidth())
+                NexoraSearchBar(query, { query = it.take(100) }, prompt = "Discover apps")
                 statusHint?.let { DiscoverSecondary(it) }
                 val results = catalog.filter { entry ->
-                    (category == 0 || entry.category == categories.getOrNull(category)) &&
-                        listOf(entry.name, entry.description, entry.category).any { it.contains(query.trim(), ignoreCase = true) }
+                    listOf(entry.name, entry.description, entry.category).any { it.contains(query.trim(), ignoreCase = true) }
                 }
-                if (results.isEmpty()) AppEmptyState("No apps found", "Try another search or category.", null)
-                results.forEach { listing ->
-                    DiscoverCard(listing, snapshot, actionLabel,
-                        canAct = actionLabel != "Open" || (verified && !busy),
-                        details = { show("details") }, action = action)
+                if (results.isEmpty()) AppEmptyState("No apps found", "Try another search.", null)
+                results.groupBy(DiscoverListing::category).forEach { (category, listings) ->
+                    Text(category, style = MaterialTheme.typography.titleMedium)
+                    listings.forEach { listing -> DiscoverCard(listing, snapshot) { show("details") } }
                 }
                 if (issue != null && discover != null) MotionTextButton({ refresh++ }) { Text("Check status") }
                 MotionTextButton({ show("launchers") }) { Text("Registered links") }
@@ -399,34 +412,37 @@ internal fun DiscoverScreen(
 }
 
 @Composable
-private fun DiscoverCard(
-    listing: DiscoverListing,
-    snapshot: DiscoverSnapshot?,
-    actionLabel: String,
-    canAct: Boolean,
-    details: () -> Unit,
-    action: () -> Unit,
-) {
-    Column(
-        Modifier.fillMaxWidth().shadedSurface().padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+private fun DiscoverCard(listing: DiscoverListing, snapshot: DiscoverSnapshot?, details: () -> Unit) {
+    ShadedCard(details, Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(Modifier.weight(1f).clickable(onClickLabel = "View ${listing.name} details", onClick = details),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                DiscoverArtwork(listing)
-                Column(Modifier.weight(1f)) {
-                    Text(listing.name, style = MaterialTheme.typography.titleMedium)
-                    DiscoverSecondary(listing.category)
-                }
+            DiscoverArtwork(listing)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(listing.name, style = MaterialTheme.typography.titleMedium)
+                Text("Photo & video backup", style = MaterialTheme.typography.bodySmall)
+                DiscoverSecondary(when (snapshot?.state) {
+                    DiscoverState.Ready, DiscoverState.AccessRequired -> "Installed"
+                    null -> "Status unavailable"
+                    else -> snapshot.lifecycleLabel
+                })
             }
-            MotionOutlinedButton(action, enabled = canAct) { Text(actionLabel) }
+            DashIcon(DashGlyph.Arrow, MaterialTheme.colorScheme.onSurface, Modifier.size(18.dp))
         }
-        Text(listing.description, style = MaterialTheme.typography.bodyMedium)
-        DiscoverSecondary(snapshot?.let {
-            if (it.manualUpdate) "Update available · Manual update required" else it.state.label
-        } ?: "Status unavailable")
+    }
+}
+
+@Composable
+private fun DiscoverManageRow(label: String, enabled: Boolean, destructive: Boolean = false, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val tint = when {
+        !enabled -> scheme.onSurface.copy(alpha = .38f)
+        destructive -> scheme.error
+        else -> scheme.onSurface
+    }
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        .padding(horizontal = 3.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f), color = tint, style = MaterialTheme.typography.bodyMedium)
+        DashIcon(DashGlyph.Arrow, tint, Modifier.size(18.dp))
     }
 }
 
@@ -443,8 +459,12 @@ internal fun DiscoverPage(title: String, back: () -> Unit, content: @Composable 
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        MotionTextButton(back) { Text("Back") }
-        Text(title, style = MaterialTheme.typography.headlineSmall)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            MotionIconButton(back, modifier = Modifier.semantics { contentDescription = "Back" }) {
+                DashIcon(DashGlyph.Arrow, MaterialTheme.colorScheme.onBackground, Modifier.size(22.dp).rotate(180f))
+            }
+            Text(title, style = MaterialTheme.typography.headlineSmall)
+        }
         content()
     }
 }
@@ -469,23 +489,21 @@ private fun DiscoverProgress(
     var logExpanded by rememberSaveable { mutableStateOf(false) }
     val state = snapshot?.state
     val active = state?.installing == true
-    DiscoverPage("Immich installation", back) {
+    val operationTitle = snapshot?.operation?.title
+    DiscoverPage(if ((active || state == DiscoverState.Failed) && operationTitle != null) "$operationTitle Immich" else "Immich status", back) {
         statusHint?.let { DiscoverSecondary(it) }
-        Text(when (state) {
-            DiscoverState.Ready -> if (verified && snapshot.url != null) "Installation complete" else "Installed"
-            DiscoverState.AccessRequired -> "Secure access requires configuration"
-            else -> state?.label ?: "Checking status"
-        }, style = MaterialTheme.typography.titleMedium)
+        Text(snapshot?.lifecycleLabel ?: "Checking status", style = MaterialTheme.typography.titleMedium)
         if (verified && (active || busy)) LinearProgressIndicator(Modifier.fillMaxWidth())
-        snapshot?.stage?.takeIf { it.isNotBlank() && state != DiscoverState.Ready }
-            ?.let { Text(stageName(it), style = MaterialTheme.typography.bodyMedium) }
-        snapshot?.port?.let { DiscoverSecondary("Host port · $it") }
+        snapshot?.stage?.takeIf { it.isNotBlank() && (active || state == DiscoverState.Failed) }?.let {
+            Text(stageName(it), style = MaterialTheme.typography.bodyMedium)
+        }
         snapshot?.message?.takeIf { it.isNotBlank() }?.let { DiscoverSecondary(it) }
+        snapshot?.startBlocked?.let { DiscoverSecondary(it) }
         issue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        if (active) DiscoverSecondary("Installation continues on the server when you leave this screen.")
+        if (active) DiscoverSecondary("This operation continues on the server when you leave this screen.")
         if (snapshot != null && (snapshot.log.isNotEmpty() || snapshot.stage.isNotBlank())) {
             MotionTextButton({ logExpanded = !logExpanded }) {
-                Text(if (logExpanded) "Hide installation log" else "Show installation log")
+                Text(if (logExpanded) "Hide activity log" else "Show activity log")
             }
             if (logExpanded) {
                 Column(Modifier.fillMaxWidth().shadedSurface().padding(12.dp),
@@ -508,7 +526,7 @@ private fun DiscoverProgress(
         }
         if (!verified || state in setOf(DiscoverState.Failed, DiscoverState.AccessRequired, DiscoverState.Stopped)) {
             MotionOutlinedButton(recheckOrRetry, enabled = !busy) {
-                Text(if (verified && state == DiscoverState.Failed && snapshot.jobId.isNotBlank()) "Retry installation" else "Check status")
+                Text(if (verified && state == DiscoverState.Failed && snapshot.jobId.isNotBlank()) "Retry operation" else "Check status")
             }
         }
     }
@@ -522,11 +540,12 @@ private fun discoverTime(epochSeconds: Long): String =
 private fun VerifiedAccess(url: String?, open: () -> Unit, onMessage: (String) -> Unit = {}) {
     if (url == null) return
     val context = LocalContext.current
-    DiscoverSecondary(url)
-    PrimaryButton(open) { Text("Open Immich") }
-    MotionTextButton({
-        val clipboard = context.getSystemService(ClipboardManager::class.java)
-        clipboard?.setPrimaryClip(ClipData.newPlainText("Immich address", url))
-        onMessage(if (clipboard == null) "Clipboard unavailable." else "Immich address copied.")
-    }) { Text("Copy address") }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        PrimaryButton(open, Modifier.weight(1f)) { Text("Open web app") }
+        MotionOutlinedButton({
+            val clipboard = context.getSystemService(ClipboardManager::class.java)
+            clipboard?.setPrimaryClip(ClipData.newPlainText("Immich address", url))
+            onMessage(if (clipboard == null) "Clipboard unavailable." else "Immich address copied.")
+        }, modifier = Modifier.weight(1f)) { Text("Copy address") }
+    }
 }

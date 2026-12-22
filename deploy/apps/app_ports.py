@@ -102,10 +102,14 @@ def available(port):
                     continue
                 return False
             guards.append(guard)
+            # An accepted connection can outlive the listener in TIME_WAIT after Compose stops.
+            # Check whether a new listener can take the address, as the Podman forwarder does.
+            guard.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             if family == socket.AF_INET6:
                 guard.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             try:
                 guard.bind((endpoint, port))
+                guard.listen(1)
             except OSError as exc:
                 if family == socket.AF_INET6 and exc.errno == errno.EADDRNOTAVAIL:
                     continue
