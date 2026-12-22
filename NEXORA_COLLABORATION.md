@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto-installer | Interactive Arch backend installer (2026-12-22 16:17 UTC) | install.sh, deploy/install-backend.sh, deploy/installer.sh, tests/install-wizard-test.sh, README.md, docs/installer.md, workplan.md, NEXORA_CONTEXT.md (installer only) | rinto | Active. Owner cleared installer changes while preserving Podman setup. | 2026-12-22 16:17 UTC |
 | Codex/pcheck | Podman Updates and Immich | server/internal/podman and nexora/podman*, Android Apps Updates and live models/tests, deploy/podman and tests/podman, docs/podman.md, deploy/apps Immich update helper and worker.py, tests/apps/test_immich_update.py, server/cmd/nexora/main.go Podman checker only; install.sh, NEXORA_CONTEXT.md and NEXORA_COLLABORATION.md Updates only cleared by owner | codex/podman-check-repair | Active. Supplemental work on codex/podman-digest-recovery covers deploy/podman/install.sh, registry_release.go, registry_test.go and NEXORA_CONTEXT.md while the unpublished worktree is recovered. | 2026-12-21 08:34 UTC |
 
 ## Handle conflicts
@@ -54,6 +53,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 
 ## Work log
 - 2026-12-22 Codex/ship fast-forwarded master to the tested storage name-reuse update at `36f7faeb86e423dc2ea27accbb6ea35fb9d98808`. All 63 storage fixtures passed on Home-server, including disposable Btrfs cases. The installed engine and mounting modules matched the commit, and the live helper published a fresh version 2 inventory report.
+- 2026-12-22 Codex/rinto-installer published the Arch backend wizard on rinto at cc5c973627c258462c1a8652e9407738fd53fe90. Interactive and storage fixtures, 20 installer and nine TLS scenarios, ShellCheck, Go tests and vet, and static AMD64 and ARM64 builds passed. Native Arch installation, reboot and phone pairing remain pending. Reservation released.
 - 2026-12-22 Codex/rinto-app-lifecycle published Immich port reuse and the Apps redesign on rinto at 5d5512e8a9bbf5433ce6ec2c33f8b550e5e40930. Android debug assembly, 265 JVM tests, 48 Apps Linux tests, offline emulator checks, and repeated port reuse behind disposable HTTPS passed. Managed live Podman and NetBird verification remains pending. Reservation released.
 - 2026-12-22 Codex/rinto-system-updates-ui published the Android System Updates redesign on rinto at 4d68fb55a7ab13d27055ed2eb934acdf7986e96e. Android debug assembly, 262 JVM tests, Arch checker tests, 17 simulated worker tests, and API 37 emulator state, search, refresh and small-screen checks passed. Paired Arch and actual upgrade verification remain pending. Reservation released.
 - 2026-12-22 Codex/rinto published Drive Protection for testing on rinto at 68819480c760ec2b06903f2141cac2a7c48d1793, based on master a76bcda. Android debug build, 258 JVM tests, Go checks and 16 simulated protection tests passed. Live server testing and a possible master merge remain pending.
