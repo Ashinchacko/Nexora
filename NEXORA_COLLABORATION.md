@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto | Integrate Drive Protection with current master for testing (2026-12-22 14:46:08 UTC) | Drive Protection-specific Android routes and storage cards, existing scoped transport, notifications, SMART and installer changes, deploy/drive-protection/, tests/drive-protection/ and task-only handoff docs | rinto | In progress | 2026-12-22 14:46:08 UTC |
 | Codex/pcheck | Podman Updates and Immich | server/internal/podman and nexora/podman*, Android Apps Updates and live models/tests, deploy/podman and tests/podman, docs/podman.md, deploy/apps Immich update helper and worker.py, tests/apps/test_immich_update.py, server/cmd/nexora/main.go Podman checker only; install.sh, NEXORA_CONTEXT.md and NEXORA_COLLABORATION.md Updates only cleared by owner | codex/podman-check-repair | Active. Supplemental work on codex/podman-digest-recovery covers deploy/podman/install.sh, registry_release.go, registry_test.go and NEXORA_CONTEXT.md while the unpublished worktree is recovered. | 2026-12-21 08:34 UTC |
 
 ## Handle conflicts
@@ -53,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-22 Codex/rinto published Drive Protection for testing on rinto at 68819480c760ec2b06903f2141cac2a7c48d1793, based on master a76bcda. Android debug build, 258 JVM tests, Go checks and 16 simulated protection tests passed. Live server testing and a possible master merge remain pending.
 - 2026-12-22 Codex/ship-certificate-master published the live Certificate Manager redesign on master at `a76bcda39ad9ca8be158c03144cf976426f8d745`. Android debug assembly and 256 JVM tests passed. Integrated device testing and live certificate operations remain pending. Reservation released.
 - 2026-12-21 Codex/ship archived 16 owner-selected GitHub branch tips under matching `archive/codex/*` tags and verified each tag before deleting the branch. The remaining branches are master, ashin, coordination, codex/admin-files-system-backup, codex/certificate-redesign and codex/drive-protection. The Podman work referenced in the active tracker is recoverable from `archive/codex/podman-check-repair` and `archive/codex/podman-digest-recovery`.
 - 2026-12-21 Codex/ship-ashin-storage fast-forwarded master to tested ashin commit `1e454658c1857394dcccde30c637ec5fc54c2a8a` at the operator's request and verified GitHub master. The matching debug APK installed and launched on the A015. The branch verification is recorded in NEXORA_CONTEXT.md. The paired visual walkthrough and production helper activation are pending.
