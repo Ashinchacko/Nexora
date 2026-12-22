@@ -10,6 +10,8 @@ readonly API_GUIDE='https://docs.netbird.io/manage/public-api'
 readonly DEVICE_GUIDE='https://docs.netbird.io/get-started/install'
 readonly CREDENTIAL_DIR='/etc/nexora/credentials'
 readonly CREDENTIAL_FILE='netbird-api-token'
+# shellcheck source=deploy/installer.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/deploy/installer.sh"
 
 work_dir=''
 nb_status=''
@@ -74,7 +76,13 @@ ensure_arch_packages() {
     if (( ${#missing[@]} )); then
         printf 'Required Arch packages: %s\n' "${missing[*]}"
         command -v pacman >/dev/null || { error 'pacman is required.'; return 1; }
-        as_root pacman -S --needed "${missing[@]}" <&3 || { error 'Package installation failed.'; return 1; }
+        if ! as_root pacman -S --needed "${missing[@]}" <&3; then
+            printf 'The cached package transaction failed. Refreshing Arch package lists requires a full system upgrade.\n'
+            confirm 'Run a full Arch upgrade and install the missing packages?' || return 1
+            as_root pacman -Syu --needed --noprogressbar "${missing[@]}" <&3 ||
+                { error 'Complete the Arch package upgrade before retrying setup.'; return 1; }
+        fi
+        log_step "Installed requested packages: ${missing[*]}"
         hash -r
     fi
 }
@@ -165,10 +173,8 @@ cleanup() {
 }
 
 install_netbird() {
-    local download=/dev/null
-    if ! command -v netbird >/dev/null; then
-        download="$work_dir/netbird-install.sh"
-    fi
+    local download="$work_dir/netbird-install.sh"
+    command -v netbird >/dev/null && return 0
 
     if ! curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
         --connect-timeout 10 --max-time 45 --max-filesize 1048576 --output "$download" "$INSTALLER_URL"; then
@@ -176,9 +182,6 @@ install_netbird() {
         return 1
     fi
     printf 'Internet access to the NetBird download service verified.\n'
-    if [[ $download == /dev/null ]]; then
-        return 0
-    fi
 
     if [[ ! -s $download ]] || ! sh -n "$download"; then
         error 'The downloaded NetBird installer is empty or invalid.'
@@ -732,15 +735,21 @@ prepare_tls_material() (
     printf '%s\t%s\t%s\t%s\n' "$ca_state" "${dates_ca##*notAfter=}" "${dates_leaf##*notAfter=}" "$fingerprint"
 )
 
+print_pairing_details() {
+    local ip=$1 fingerprint=$2
+    printf 'Server HTTPS address: https://%s:8443\nCA fingerprint: SHA256:%s\n' "$ip" "$fingerprint"
+    if [[ -n $pairing_ssh ]]; then
+        jq -r '"SSH login: \(.username) on TCP \(.port)\nSSH host fingerprint: \(.host_key_fingerprint)"' <<< "$pairing_ssh"
+    fi
+}
+
 show_pairing() {
     local ip=$1 fingerprint=$2 address payload format qr
     address="https://$ip:8443"
-    printf 'Server HTTPS address: %s\nCA fingerprint: SHA256:%s\n' "$address" "$fingerprint"
+    if [[ ${3:-} != compact ]]; then print_pairing_details "$ip" "$fingerprint" || return 1; fi
     printf -v payload '{"version":1,"address":"%s","ca_fingerprint":"SHA256:%s"}' "$address" "$fingerprint"
     if [[ -n $pairing_ssh ]]; then
         payload=$(jq -ce --argjson ssh "$pairing_ssh" '. + {ssh: $ssh}' <<< "$payload") || return 1
-        jq -r '"SSH login: \(.username) on TCP \(.port)\nSSH host fingerprint: \(.host_key_fingerprint)"' \
-            <<< "$pairing_ssh" || return 1
     fi
     format=ANSIUTF8
     if [[ ${NEXORA_QR_FORMAT:-} == UTF8 || ${TERM:-} == dumb || -n ${NO_COLOR:-} ]]; then
@@ -748,7 +757,8 @@ show_pairing() {
     fi
     if ! qr=$(printf '%s' "$payload" | qrencode -t "$format" -m 4) || [[ -z $qr ]]; then
         if [[ $format == UTF8 ]] || ! qr=$(printf '%s' "$payload" | qrencode -t UTF8 -m 4) || [[ -z $qr ]]; then
-            error 'Could not render the pairing QR. The address and fingerprint above are available for manual pairing.'
+            print_pairing_details "$ip" "$fingerprint"
+            error 'Could not render the pairing QR. Use the manual pairing details.'
             return 1
         fi
     fi
@@ -781,8 +791,12 @@ setup_tls() {
         error 'Could not read verified certificate metadata.'
         return 1
     fi
-    printf 'Local CA: %s\nCA expiration: %s\nServer certificate: server.crt: OK\nServer expiration: %s\n' \
-        "$ca_state" "$ca_expiry" "$server_expiry"
+    if [[ -n $installer_log ]]; then
+        log_step "TLS verified; CA $ca_state; CA expiry $ca_expiry; leaf expiry $server_expiry"
+    else
+        printf 'Local CA: %s\nCA expiration: %s\nServer certificate: server.crt: OK\nServer expiration: %s\n' \
+            "$ca_state" "$ca_expiry" "$server_expiry"
+    fi
     pairing_ip=$ip
     pairing_fingerprint=$fingerprint
     if [[ ${1:-} != defer-qr ]]; then
@@ -816,27 +830,19 @@ find_backend_network() {
 }
 
 deploy_backend() {
-    local source_dir bundle go_binary builder build_path rules name
-    local -a missing=()
+    local source_dir bundle go_binary builder build_path rules
     heading 'Go HTTPS service'
     source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || return 1
     if [[ ! -f $source_dir/server/go.mod || ! -f $source_dir/deploy/install-backend.sh ]]; then
         error 'Run install.sh from a complete Nexora repository checkout.'
         return 1
     fi
-    command -v go >/dev/null || missing+=(go)
-    command -v nft >/dev/null || missing+=(nftables)
-    if (( ${#missing[@]} )); then
-        printf 'Required Arch packages: %s\n' "${missing[*]}"
-        confirm 'Install these packages with pacman -S --needed?' || return 1
-        as_root pacman -S --needed "${missing[@]}" <&3 || return 1
-        hash -r
-    fi
     go_binary=$(command -v go) || return 1
     find_backend_network || return 1
     bundle="$work_dir/backend"
     mkdir -m 0700 "$bundle" || return 1
     build_path="$bundle/nexora-server"
+    printf 'Building the Nexora backend…\n'
     if (( EUID == 0 )); then
         builder=${SUDO_USER:-nobody}
         if [[ $builder == root ]]; then builder=nobody; fi
@@ -847,18 +853,20 @@ deploy_backend() {
         chown -R "$builder" "$work_dir/build" || return 1
         if ! (cd "$work_dir/build/server" && runuser -u "$builder" -- env \
             GOCACHE="$work_dir/build/cache" GOPATH="$work_dir/build/gopath" CGO_ENABLED=0 \
-            "$go_binary" build -mod=readonly -trimpath -o "$work_dir/build/nexora-server" ./cmd/nexora); then
+            "$go_binary" build -mod=readonly -trimpath -o "$work_dir/build/nexora-server" ./cmd/nexora) >"$work_dir/go-build" 2>&1; then
+            log_build_failure "$work_dir/go-build"
             error 'Go compilation failed. Existing service files have been preserved.'
             return 1
         fi
         install -m 0700 "$work_dir/build/nexora-server" "$build_path" || return 1
-    elif ! (cd "$source_dir/server" && CGO_ENABLED=0 "$go_binary" build -mod=readonly -trimpath -o "$build_path" ./cmd/nexora); then
+    elif ! (cd "$source_dir/server" && CGO_ENABLED=0 "$go_binary" build -mod=readonly -trimpath -o "$build_path" ./cmd/nexora) >"$work_dir/go-build" 2>&1; then
+        log_build_failure "$work_dir/go-build"
         error 'Go compilation failed. Existing service files have been preserved.'
         return 1
     fi
     cp "$source_dir/deploy/systemd/"nexora{,-firewall,-monitor}.service "$bundle/" || return 1
 
-    if confirm 'Allow paired administrators to request graceful restart and shutdown?'; then
+    if [[ $install_action == install ]] && confirm 'Allow paired administrators to request graceful restart and shutdown?'; then
         ensure_arch_packages pkcheck polkit busctl systemd || return 1
         cp "$source_dir/deploy/systemd/nexora-power.rules" "$bundle/" || return 1
     fi
@@ -868,21 +876,20 @@ deploy_backend() {
         as_root iptables-save > "$work_dir/iptables-before" ||
             { error 'Could not inspect the existing IPv4 iptables firewall.'; return 1; }
     fi
-    printf 'Existing nftables tables inspected: %s\n' "$(jq '[.nftables[] | select(has("table"))] | length' <<< "$rules")"
-    printf 'NetBird service: %s\nNetBird interface: %s\n' "$backend_netbird_unit" "$backend_interface"
-    printf 'Nexora will drop traffic to %s:8443 arriving outside %s, with local loopback allowed for health checks.\n' \
-        "$pairing_ip" "$backend_interface"
-    printf 'Keep a separate LAN SSH session or local console available for recovery.\n'
-    if ! confirm 'Apply the persistent Nexora firewall restriction?'; then
-        error 'Firewall approval is required before starting the HTTPS service.'
+    log_step "Verified nftables inventory for NetBird interface $backend_interface"
+    jq -e '.nftables | type == "array"' >/dev/null <<< "$rules" || return 1
+    if [[ $install_action == install ]] || ! as_root test -f /etc/nexora/firewall.nft; then
+        printf 'Nexora restricts its HTTPS port to NetBird and local checks. Keep a local console or LAN SSH session available.\n'
+        if ! confirm 'Apply the Nexora firewall restriction?'; then
+            error 'Firewall approval is required before starting the HTTPS service.'
+            return 1
+        fi
+    fi
+    if ! as_root bash "$source_dir/deploy/install-backend.sh" "$bundle" "$pairing_ip" "$backend_interface" "$backend_netbird_unit" "$server_name"; then
+        log_step 'Backend activation failed. See the Nexora and monitoring service journals.'
         return 1
     fi
-    name=$(jq -r '.fqdn | if length > 0 then sub("\\.$"; "") else "Nexora Server" end' <<< "$nb_status") || return 1
-    if ! as_root bash "$source_dir/deploy/install-backend.sh" "$bundle" "$pairing_ip" "$backend_interface" "$backend_netbird_unit" "$name"; then
-        printf '%s\n' 'Inspect the service with systemctl status nexora.service and journalctl -u nexora.service.' >&2
-        return 1
-    fi
-    if confirm 'Install optional drive temperature and SMART monitoring?'; then
+    if [[ $install_action == install ]] && confirm 'Install optional drive temperature and SMART monitoring?'; then
         if ! install_smart_collector "$source_dir" "$bundle" "$go_binary" "${builder:-}" ||
             ! ensure_arch_packages python3 python btrfs btrfs-progs ||
             ! as_root bash "$source_dir/deploy/drive-protection/install.sh"; then
@@ -892,14 +899,6 @@ deploy_backend() {
                 error 'Drive Protection is monitoring, but automatic shutdown could not be enabled.'
         fi
     fi
-    printf 'Nexora HTTPS port: 8443\n'
-    show_pairing "$pairing_ip" "$pairing_fingerprint" || return 1
-    printf '%s\n' \
-        '1. Install the NetBird Android app.' \
-        '2. Connect the phone to the same authorized NetBird network.' \
-        '3. Open Nexora.' \
-        '4. Scan the server pairing QR code.' \
-        '5. Sign in with the administrator account you configured.'
 }
 
 install_smart_collector() {
@@ -954,6 +953,15 @@ configure_podman() {
     [[ -f $source_dir/deploy/podman/install.sh ]] || { error 'Run from a complete Nexora checkout.'; return 1; }
     ensure_arch_packages podman podman || return 1
     as_root bash "$source_dir/deploy/podman/install.sh"
+}
+
+configure_storage_management() {
+    local account
+    [[ $root_is_btrfs == true && -n $pairing_ssh ]] || return 0
+    confirm 'Enable Storage management for the paired account?' || return 0
+    account=$(jq -er '.username' <<< "$pairing_ssh") || return 1
+    ensure_arch_packages btrfs btrfs-progs python3 python runuser util-linux || return 1
+    as_root bash "$installer_source/deploy/storage-provision/install.sh" "$account" <&3
 }
 
 configure_ssh_terminal() {
@@ -1101,72 +1109,118 @@ configure_discover() {
 }
 
 main() {
-    local result=0
+    local optional_setup=false unit
     case "${1:-}" in
         -h|--help)
-            printf 'Usage: bash install.sh\nInteractive server setup for Arch Linux. Set NEXORA_SSH_DOC_URL for the SSH guide or NEXORA_QR_FORMAT=UTF8 for a plain terminal QR.\n'
+            printf 'Usage: bash install.sh\nInstall, update, repair, inspect or remove the Nexora backend on Arch Linux.\n'
             return 0
             ;;
         '') ;;
         *) error 'Unknown argument. Run bash install.sh --help.'; return 1 ;;
     esac
+    if (( $# > 0 )); then error 'Unexpected installer arguments.'; return 1; fi
 
-    if ! { exec 3<>/dev/tty; } 2>/dev/null; then
+    if ! open_installer_terminal; then
         error 'An interactive terminal is required. Allocate a terminal when connecting over SSH.'
         return 1
     fi
-    heading 'NEXORA'
-    printf '%s\n' 'Server setup' \
-        'This wizard connects NetBird and deploys the Nexora HTTPS service with local TLS and administrator pairing.' \
-        "Run this over SSH from a PC on the server's local network so you can open the NetBird sign-in link in its browser." \
-        'A local terminal also works. SSH settings stay under your control.' \
-        "Nexora SSH guide: ${NEXORA_SSH_DOC_URL:-[link pending]}"
-    if ! confirm 'Start Nexora server setup?'; then
-        printf 'Setup cancelled.\n'
-        return 0
-    fi
-
-    clear_netbird_overrides
-    heading 'System verification'
-    verify_system || return 1
-    verify_tls_dependencies || return 1
     umask 077
+    installer_source=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    if (( EUID != 0 )) && ! sudo -v; then
+        error 'Use a local account with sudo access.'
+        return 1
+    fi
+    heading 'NEXORA'
+    choose_install_action || return 1
+    case "$install_action" in
+        status) show_install_status; return ;;
+        uninstall) uninstall_backend; return ;;
+        exit) return 0 ;;
+    esac
+    open_installer_log || { error 'Could not create the private setup log.'; return 1; }
     work_dir=$(mktemp -d /tmp/nexora-install.XXXXXXXX) || return 1
-    trap cleanup EXIT
+    trap installer_exit EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
+    clear_netbird_overrides
 
-    heading 'NetBird'
+    begin_stage '1. Checking your system'
+    probe_host || return 1
+    [[ -f $installer_source/server/go.mod && -f $installer_source/deploy/install-backend.sh ]] ||
+        { error 'Run the installer from a complete Nexora checkout.'; return 1; }
+    finish_stage
+
+    begin_stage '2. Preparing your server'
+    ensure_arch_packages flock util-linux jq jq curl curl openssl openssl qrencode qrencode \
+        go go nft nftables ip iproute2 ss iproute2 || return 1
+    verify_dependencies || return 1
+    verify_tls_dependencies || return 1
+    if [[ $root_is_btrfs == true ]]; then
+        log_step 'Btrfs system layout detected; existing mounts and filesystems will be preserved'
+    fi
+    finish_stage
+
+    begin_stage '3. Connecting your server'
     install_netbird || return 1
     authenticate_netbird || return 1
-    configure_management || result=1
+    if [[ $install_action == install ]] && confirm 'Configure optional NetBird Cloud peer settings?'; then
+        configure_management || printf 'Cloud peer settings were skipped or could not be verified.\n' >&2
+    fi
     if ! read_status || ! is_connected; then
-        show_summary
-        error 'The final NetBird connection could not be verified.'
+        error 'The NetBird connection could not be verified. Finish sign-in and retry.'
         return 1
     fi
-    show_summary
-    configure_ssh_terminal || return 1
-    configure_storage || return 1
-    configure_files_management || return 1
-    configure_backup || return 1
-    configure_backup_infrastructure || return 1
-    enroll_backup_ssh || return 1
-    configure_system_updates || return 1
+    finish_stage
+
+    begin_stage '4. Creating your administrator account'
+    select_server_name || return 1
+    printf 'The backend setup prompts for the first administrator only when the existing database has none.\n'
+    finish_stage
+
+    begin_stage '5. Installing Nexora'
     setup_tls defer-qr || return 1
+    if [[ $install_action == install ]]; then
+        if confirm 'Set up optional server features now?'; then
+            configure_ssh_terminal || printf 'SSH setup was unavailable.\n' >&2
+            configure_files_management || printf 'Files setup was unavailable.\n' >&2
+            configure_storage_management || printf 'Storage management setup was unavailable.\n' >&2
+            if [[ $root_is_btrfs == true ]]; then
+                configure_backup
+                configure_backup_infrastructure
+                enroll_backup_ssh || printf 'Backup SSH enrollment was unavailable.\n' >&2
+            fi
+            configure_system_updates || printf 'System Updates setup was unavailable.\n' >&2
+            optional_setup=true
+        fi
+    fi
     deploy_backend || return 1
-    configure_backup_infrastructure --initial
-    if ! configure_podman; then
-        error 'Optional Podman setup did not complete. HTTPS pairing remains available.'
+    if [[ $optional_setup == true ]]; then
+        if [[ $root_is_btrfs == true ]]; then configure_backup_infrastructure --initial; fi
+        configure_podman || printf 'Optional Podman setup did not complete.\n' >&2
+        configure_discover || printf 'Optional rootless Compose setup did not complete.\n' >&2
+        configure_certificates || printf 'Optional application HTTPS setup did not complete.\n' >&2
     fi
-    if ! configure_discover; then
-        error 'Optional Discover deployment setup did not complete. Existing server services remain available.'
+    finish_stage
+
+    begin_stage '6. Verifying installation'
+    for unit in nexora.service nexora-monitor.service nexora-firewall.service; do
+        systemctl is-active --quiet "$unit" || { error 'The API, firewall or monitoring service did not start.'; return 1; }
+    done
+    for unit in nexora.service nexora-monitor.service; do
+        systemctl is-enabled --quiet "$unit" || { error 'Nexora could not be enabled at boot.'; return 1; }
+    done
+    if ! read_status || ! is_connected; then
+        error 'NetBird disconnected before verification completed.'
+        return 1
     fi
-    if ! configure_certificates; then
-        error 'Optional application Certificate Manager setup did not complete.'
-    fi
-    return "$result"
+    log_step 'Backend worker verified TLS, API binding, firewall, administrator record and fresh monitoring'
+    finish_stage
+
+    begin_stage '7. Connecting your phone'
+    show_ready || return 1
+    log_step 'Setup complete; verify phone access by pairing from an authorized NetBird peer'
+    installer_stage=''
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
