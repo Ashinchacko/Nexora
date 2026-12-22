@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/rinto-installer | Interactive Arch backend installer (2026-12-22 16:17 UTC) | install.sh, deploy/install-backend.sh, deploy/installer.sh, tests/install-wizard-test.sh, README.md, docs/installer.md, workplan.md, NEXORA_CONTEXT.md (installer only) | rinto | Active. Owner cleared installer changes while preserving Podman setup. | 2026-12-22 16:17 UTC |
 | Codex/pcheck | Podman Updates and Immich | server/internal/podman and nexora/podman*, Android Apps Updates and live models/tests, deploy/podman and tests/podman, docs/podman.md, deploy/apps Immich update helper and worker.py, tests/apps/test_immich_update.py, server/cmd/nexora/main.go Podman checker only; install.sh, NEXORA_CONTEXT.md and NEXORA_COLLABORATION.md Updates only cleared by owner | codex/podman-check-repair | Active. Supplemental work on codex/podman-digest-recovery covers deploy/podman/install.sh, registry_release.go, registry_test.go and NEXORA_CONTEXT.md while the unpublished worktree is recovered. | 2026-12-21 08:34 UTC |
 
 ## Handle conflicts
