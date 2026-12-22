@@ -53,6 +53,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-22 Codex/ship fast-forwarded master to the tested storage name-reuse update at `36f7faeb86e423dc2ea27accbb6ea35fb9d98808`. All 63 storage fixtures passed on Home-server, including disposable Btrfs cases. The installed engine and mounting modules matched the commit, and the live helper published a fresh version 2 inventory report.
 - 2026-12-22 Codex/rinto published Drive Protection for testing on rinto at 68819480c760ec2b06903f2141cac2a7c48d1793, based on master a76bcda. Android debug build, 258 JVM tests, Go checks and 16 simulated protection tests passed. Live server testing and a possible master merge remain pending.
 - 2026-12-22 Codex/rinto-storage-name published RAID and standalone name reuse on rinto at 36f7faeb86e423dc2ea27accbb6ea35fb9d98808. 63 storage tests, Go checks, Android debug assembly, 258 JVM tests, both emulator chart renderers and the disposable TestStorage lifecycle with Go restarts passed. Mounted Arch provisioning and phone pairing remain unverified. Reservation released.
 - 2026-12-22 Codex/ship-certificate-master published the live Certificate Manager redesign on master at `a76bcda39ad9ca8be158c03144cf976426f8d745`. Android debug assembly and 256 JVM tests passed. Integrated device testing and live certificate operations remain pending. Reservation released.
