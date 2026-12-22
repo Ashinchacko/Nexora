@@ -313,6 +313,8 @@ internal class PairedAuthRepository(
         if (refresh) protectedRequest(sessionId, "updates/check", JSONObject())
         else protectedRequest(sessionId, "updates")
 
+    suspend fun driveProtection(sessionId: String): JSONObject = protectedRequest(sessionId, "drive-protection")
+
     suspend fun serviceInventory(sessionId: String): JSONObject = protectedRequest(sessionId, "services")
 
     suspend fun serviceAction(sessionId: String, id: String, action: String) {

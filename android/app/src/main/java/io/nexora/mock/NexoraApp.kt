@@ -96,6 +96,10 @@ import io.nexora.mock.updates.SystemUpdatesState
 import io.nexora.mock.updates.UpdateJobStatus
 import io.nexora.mock.raid.ui.RaidStorageScreen
 import io.nexora.mock.raid.ui.StorageLogsScreen
+import io.nexora.mock.driveprotection.DRIVE_PROTECTION
+import io.nexora.mock.driveprotection.DriveProtectionConnection
+import io.nexora.mock.driveprotection.ProtectionScreen
+import io.nexora.mock.driveprotection.protectionId
 import io.nexora.mock.raid.provision.StorageProvisioning
 import io.nexora.mock.widgets.WidgetRefresh
 import kotlinx.coroutines.Dispatchers
@@ -186,7 +190,8 @@ private suspend fun readAppUpdatesSummary(repository: LiveAppsRepository, sessio
 
 private fun rootFor(route: String) = when {
     route in sections || route == "Logs" || route == "Storage logs" || route == FAILED || route.startsWith("unit:") ||
-        route.startsWith("drive:") || route.startsWith("array:") -> Destination.System
+        route.startsWith("drive:") || route.startsWith("array:") ||
+        route == DRIVE_PROTECTION || route.startsWith("$DRIVE_PROTECTION:") -> Destination.System
     route == "Apps" -> Destination.Apps
     route == "Terminal" -> Destination.Terminal
     route == "Files" -> Destination.Files
@@ -288,6 +293,9 @@ internal fun NexoraApp(
     LaunchedEffect(restored) { if (stack != restored) stack = restored }
     val route = restored.last()
     val resourcePaging = rememberHistoryPaging(prefs.range, route, linkedNic, prefs.nicId)
+    val protectionVisible = route == DRIVE_PROTECTION || route.startsWith("$DRIVE_PROTECTION:")
+    val protection = DriveProtectionConnection(connection.pairing, auth.session.id, profile?.id,
+        profile?.name ?: "Nexora server", notifications, allowTerminal, protectionVisible)
     val cpuDetail = route == "metric:Cpu" || route == "metric:Temperature"
     var thermalRefresh by remember { mutableIntStateOf(0) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -585,6 +593,9 @@ internal fun NexoraApp(
             "ram" -> listOf("metric:Ram")
             "network" -> listOf("Network")
             "storage" -> listOf("Storage")
+            "drive-protection" -> listOf("Storage", link.resourceId?.takeIf(protectionId::matches)?.let {
+                "$DRIVE_PROTECTION:$it"
+            } ?: DRIVE_PROTECTION)
             "raid" -> listOfNotNull("Storage", link.resourceId?.let { "array:$it" })
             "services" -> listOf("Services")
             "service" -> listOfNotNull("Services", link.resourceId?.let { "unit:$it" })
@@ -674,6 +685,7 @@ internal fun NexoraApp(
     val isRoot = route in listOf("Home", "Apps", "Files", "Terminal") || isSection
     val inspected = route.substringAfter(':')
     val title = when {
+        protectionVisible -> DRIVE_PROTECTION
         route.startsWith("drive:") || route.startsWith("array:") -> "Storage"
         route.startsWith("unit:") -> inspected
         route.startsWith("metric:") -> MonitorResource.valueOf(inspected).title
@@ -752,7 +764,7 @@ internal fun NexoraApp(
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             )
             if (route != "Home" && route != "Hardware" && route != "Apps" && !terminalInsetsRoute && route != "Updates" && route != "Backup" && route != "Files" && !cpuDetail && !memoryDetail && !networkDetail &&
-                !storageRoute && !servicesRoute && !certificatesRoute) Text(
+                !storageRoute && !servicesRoute && !certificatesRoute && !protectionVisible) Text(
                 "Preview data",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
@@ -875,12 +887,18 @@ internal fun NexoraApp(
                     servicesRoute -> LiveServicesScreen(services, content,
                         selected = inspected.takeIf { route.startsWith("unit:") }, failedOnly = route == FAILED,
                         onInspect = { open("unit:$it") }, onAction = metrics::serviceAction)
+                    protectionVisible -> ProtectionScreen(protection.report, protection.issue, protection.busy,
+                        protection.canAuthorize, route.substringAfter(':', "").takeIf(protectionId::matches),
+                        protection.refresh, protection.control, content)
                     route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> CompositionLocalProvider(
                         LocalStorageHistoryControls provides StorageHistoryControls(storagePaging) { storageRange = it },
                     ) {
                         RaidStorageScreen(
                             raid, content, inspected.takeIf { route != "Storage" }, ::inspectStorage,
                             onPerformance = { performance.value = it },
+                            protection = protection.report.takeIf { protection.issue == null },
+                            onProtectionIncident = { id -> open("$DRIVE_PROTECTION:$id") },
+                            onOpenProtection = { open(DRIVE_PROTECTION) },
                             provision = provisionState, provisionAccount = provisionState.account,
                             refreshProvision = provisioning::refresh,
                             refreshing = storagePull != null, onRefresh = ::refreshStorage,

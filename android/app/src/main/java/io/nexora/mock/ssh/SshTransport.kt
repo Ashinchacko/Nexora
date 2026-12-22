@@ -235,6 +235,13 @@ internal class SshTransport(context: Context) {
         return fixedRequest(pairing, command.command, attempt, payload, allowed)
     }
 
+    fun driveProtectionControl(
+        pairing: Pairing, action: String, incident: String?, attempt: SshConnectAttempt,
+        allowed: () -> Boolean, onPassword: () -> CharArray?,
+    ): String = sudoAuthorization(pairing, attempt, allowed, onPassword) { prompt ->
+        driveProtectionAuthorizationCommand(action, incident, prompt)
+    }
+
     fun storageProvisionReport(pairing: Pairing, attempt: SshConnectAttempt, allowed: () -> Boolean): String =
         fixedRequest(pairing, "/usr/bin/cat /run/nexora-storage-provision/status.json", attempt, null, allowed)
 
@@ -603,6 +610,18 @@ internal fun storageBackgroundAuthorizationCommand(request: String, prompt: Stri
     require(request.matches(Regex("[A-Za-z0-9_-]{1,8192}")))
     require(prompt.matches(Regex("\\[NEXORA_SUDO_[0-9a-f]{32}\\]")))
     return "/usr/bin/sudo -k -S -p '$prompt' -- /usr/bin/python3 -I -B /usr/local/libexec/nexora-storage-provision/engine.py submit-background $request"
+}
+
+internal fun driveProtectionAuthorizationCommand(action: String, incident: String?, prompt: String): String {
+    require(Regex("""\[NEXORA_SUDO_[0-9a-f]{32}\]""").matches(prompt))
+    require(when (action) {
+        "enable", "disable" -> incident == null
+        "acknowledge", "restore" -> incident != null && Regex("[a-f0-9]{16,64}").matches(incident)
+        else -> false
+    })
+    val target = incident?.let { " $it" }.orEmpty()
+    return "/usr/bin/sudo -k -S -p '$prompt' -- /usr/bin/python3 -I -B " +
+        "/usr/local/libexec/nexora-drive-protection/drive-protection.py control $action$target"
 }
 
 internal class DeviceIdentity(private val seed: ByteArray) : Identity {

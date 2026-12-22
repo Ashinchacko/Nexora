@@ -18,6 +18,11 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.nexora.mock.driveprotection.ProtectionDrive
+import io.nexora.mock.driveprotection.ProtectionIncident
+import io.nexora.mock.driveprotection.ProtectionReport
+import io.nexora.mock.driveprotection.driveFor
+import io.nexora.mock.driveprotection.protectionRisk
 import io.nexora.mock.design.*
 import io.nexora.mock.StorageDevice
 import io.nexora.mock.StorageRaid
@@ -264,6 +269,9 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
     requestScrub: (ProvisionArrayHealth, Boolean) -> Unit = { _, _ -> },
     requestDeletion: (RaidDeletionReview, String, Boolean) -> Boolean = { _, _, _ -> false },
     requestWipe: (ProvisionDrive, String) -> Boolean = { _, _ -> false },
+    protection: ProtectionReport? = null,
+    onOpenProtection: () -> Unit = {},
+    onProtectionIncident: (String) -> Unit = {},
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var wizard by rememberSaveable { mutableStateOf<String?>(null) }
@@ -273,6 +281,11 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
     var removingStandalone by rememberSaveable { mutableStateOf<String?>(null) }
     val selected = storage.devices.find { it.id == selectedId }
     val array = selected?.raid
+    val selectedProtection = selected?.let { protection?.driveFor(it) }
+    val selectedIncident = selectedProtection?.let { evidence ->
+        protection?.incidents?.filter { it.active && it.device == evidence.id }
+            ?.maxWithOrNull(compareBy<ProtectionIncident> { protectionPriority(it.risk) }.thenBy { it.firstSeen })
+    }
     var advanced by rememberSaveable(selectedId) { mutableStateOf(false) }
     val account = provisionAccount
     val canProvision = provision.authorizationAvailable
@@ -377,6 +390,7 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
                 storage, selected, onInspect, onPerformance, advanced, { advanced = it },
                 provision.matchingDrive(selected),
                 if (canProvision) ({ drive -> wizard = drive.id }) else null, onWipe, removeAction(selected),
+                selectedProtection, selectedIncident, onProtectionIncident,
             )
             selectedId != null -> Text("Storage item unavailable", Modifier.padding(16.dp))
             else -> {
@@ -384,6 +398,9 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
                     listOf("Physical Drives", "RAID Arrays"), tab, { tab = it },
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 )
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.End) {
+                    MotionTextButton(onClick = onOpenProtection) { Text("Drive Protection") }
+                }
                 val arrays = storage.devices.detectedArrays()
                 val drives = storage.devices.physicalDisks()
                 val waiting = provision.drives.filter { drive ->
@@ -396,10 +413,11 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
                             item {
                                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                                     Column(Modifier.weight(1f)) {
-                                        val count = if (tab == 0) drives.size + waiting.size else arrays.size
-                                        SectionTitle(if (tab == 0) "Drives" else "Arrays")
-                                        MetricLabel(if (tab == 0) "$count ${if (count == 1) "drive" else "drives"}"
-                                            else "$count ${if (count == 1) "array" else "arrays"}")
+                                        SectionTitle(if (tab == 0) "Drives" else "RAID Arrays")
+                                        if (tab == 0) {
+                                            val count = drives.size + waiting.size
+                                            MetricLabel("$count ${if (count == 1) "drive" else "drives"}")
+                                        }
                                     }
                                     if (tab == 1 && account != null) {
                                         PrimaryButton(onClick = { wizard = "raid" }, enabled = canProvision && eligible.isNotEmpty()) {
@@ -421,7 +439,8 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
                             if (tab == 0) {
                                 items(drives, key = { "drive-${it.id}" }) { d ->
                                     DriveCard(d, d.cardPresentation(storage.devices), { onInspect(d.id) },
-                                        Modifier.animateItem(placementSpec = NexoraMotion.placement), removeAction(d))
+                                        Modifier.animateItem(placementSpec = NexoraMotion.placement), removeAction(d),
+                                        protection = protection?.driveFor(d))
                                     provision.matchingDrive(d)?.let { drive ->
                                         ProvisionDriveAction(drive, if (canProvision) ({ wizard = drive.id }) else null,
                                             onWipe?.let { callback -> { callback(drive) } })
@@ -444,8 +463,18 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
                                         if (info.level.lowercase() in setOf("btrfs raid 0", "btrfs raid 1", "btrfs raid 10")) {
                                             { deletingArray = info.uuid; refreshProvision() }
                                         } else null
+                                    val memberIds = info.members.map { it.deviceId }.toSet() + array.childIds
+                                    val memberWarning = storage.devices.asSequence().filter { it.id in memberIds }
+                                        .mapNotNull { protection?.driveFor(it) }
+                                        .filter { protectionPriority(it.risk) > 0 }
+                                        .maxByOrNull { protectionPriority(it.risk) }
+                                    val counters = provision.arrays.singleOrNull {
+                                        provision.fresh && it.uuid.equals(info.uuid, ignoreCase = true)
+                                    }?.deviceErrors
+                                    val warning = memberWarning?.let { it.model + " · " + protectionRisk(it.risk) }
+                                        ?: "Drive errors reported".takeIf { counters?.values?.any { it > 0 } == true }
                                     ArrayCard(array, array.presentationName(storage.devices), { onInspect(array.id) },
-                                        Modifier.animateItem(placementSpec = NexoraMotion.placement), deletion)
+                                        Modifier.animateItem(placementSpec = NexoraMotion.placement), deletion, warning)
                                 }
                                 if (arrays.isEmpty() && !storage.loading && storage.error == null) item { MetricLabel("No RAID arrays") }
                             }
@@ -457,10 +486,18 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
     }
 }
 
+private fun protectionPriority(risk: String): Int = when (risk.lowercase()) {
+    "high" -> 3
+    "medium" -> 2
+    "low" -> 1
+    else -> 0
+}
+
 @Composable private fun DriveCard(
     device: StorageDevice, presentation: DriveCardPresentation, click: (() -> Unit)?,
     modifier: Modifier = Modifier, remove: (() -> Unit)? = null,
     initialize: (() -> Unit)? = null, wipe: (() -> Unit)? = null,
+    protection: ProtectionDrive? = null,
 ) = StorageCard(click, modifier) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         StorageIcon()
@@ -482,12 +519,18 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
             Text(formatBytes(presentation.capacityBytes), style = MaterialTheme.typography.titleLarge)
         }
         ThermometerIcon()
-        val temperature = presentation.temperatureC
+        val temperature = protection?.temperature ?: presentation.temperatureC
         if (temperature != null) Text("${formatNumber(temperature)} °C", style = MaterialTheme.typography.titleLarge)
         else MetricLabel("Unavailable")
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Badge(device.statusLabel, statusTint(device.statusLabel))
+        val health = protection?.let { protectionRisk(it.risk) } ?: device.statusLabel
+        val tint = when (health) {
+            "High risk" -> MaterialTheme.colorScheme.error
+            "Low risk", "Medium risk" -> attentionColor()
+            else -> statusTint(health)
+        }
+        Badge(health, tint)
         presentation.memberships.takeIf { it.isNotEmpty() }?.let { MetricLabel(it.joinToString("\n")) }
     }
     presentation.independentUsage?.let { usage ->
@@ -510,7 +553,7 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
 
 @Composable private fun ArrayCard(
     device: StorageDevice, name: String, click: () -> Unit, modifier: Modifier,
-    delete: (() -> Unit)?,
+    delete: (() -> Unit)?, protectionWarning: String?,
 ) = StorageCard(click, modifier) {
     val array = requireNotNull(device.raid)
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -524,6 +567,7 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
         StorageMenu(device, delete = delete, details = click)
     }
     device.arrayWarning()?.let { Badge(it, statusTint(it)) }
+    protectionWarning?.let { Badge(it, attentionColor()) }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     val usage = device.cardUsage()
     if (usage != null) {
@@ -562,16 +606,34 @@ private fun driveMembership(device: StorageDevice, devices: List<StorageDevice>)
     provisioningDrive: ProvisionDrive?, onInitialize: ((ProvisionDrive) -> Unit)?,
     onWipe: ((ProvisionDrive) -> Unit)?,
     onRemoveStorage: (() -> Unit)?,
+    protection: ProtectionDrive?, incident: ProtectionIncident?, onProtectionIncident: (String) -> Unit,
 ) {
     ObservePerformance(d.id.takeUnless { advanced }, onPerformance)
     if (advanced) {
-        AdvancedStoragePage(d, storage, { onAdvanced(false) }, inspect, null)
+        val protectionDetails: (@Composable () -> Unit)? = if (protection != null) {
+            {
+                StorageCard {
+                    SectionTitle("Drive Protection")
+                    Field("Risk", protectionRisk(protection.risk))
+                    if (protection.storage.isNotEmpty()) Field("Affected storage", protection.storage.joinToString())
+                    incident?.detail?.takeIf(String::isNotBlank)?.let { MetricLabel(it) }
+                    if (incident?.acknowledged == true) MetricLabel("Warning ignored")
+                }
+            }
+        } else null
+        AdvancedStoragePage(d, storage, { onAdvanced(false) }, inspect, protectionDetails)
         return
     }
     LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
         val drive = d.cardPresentation(storage.devices)
         item { Text(d.presentationName(storage.devices), style = MaterialTheme.typography.titleLarge) }
-        item { Overview(d, drive.temperatureC, drive.capacityBytes.takeIf { drive.memberships.isNotEmpty() }) }
+        item { Overview(d, protection?.temperature ?: drive.temperatureC, drive.capacityBytes.takeIf { drive.memberships.isNotEmpty() }) }
+        if (incident != null) item {
+            StorageCard {
+                MetricLabel(if (incident.acknowledged) "Warning ignored" else protectionRisk(incident.risk))
+                MotionTextButton(onClick = { onProtectionIncident(incident.id) }) { Text("View drive warning") }
+            }
+        }
         drive.independentCapacity?.let { capacity -> item { Capacity(capacity) } }
         item { IoHistory(storage, d) }
         item { DriveInformation(d, storage.devices) }

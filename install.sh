@@ -883,8 +883,13 @@ deploy_backend() {
         return 1
     fi
     if confirm 'Install optional drive temperature and SMART monitoring?'; then
-        if ! install_smart_collector "$source_dir" "$bundle" "$go_binary" "${builder:-}"; then
+        if ! install_smart_collector "$source_dir" "$bundle" "$go_binary" "${builder:-}" ||
+            ! ensure_arch_packages python3 python btrfs btrfs-progs ||
+            ! as_root bash "$source_dir/deploy/drive-protection/install.sh"; then
             error 'Drive health setup did not complete. Nexora HTTPS remains available.'
+        elif confirm 'Enable automatic protective shutdown for confirmed high-risk drive failures?'; then
+            as_root /usr/bin/python3 -I -B /usr/local/libexec/nexora-drive-protection/drive-protection.py control enable ||
+                error 'Drive Protection is monitoring, but automatic shutdown could not be enabled.'
         fi
     fi
     printf 'Nexora HTTPS port: 8443\n'
