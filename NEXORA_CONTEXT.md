@@ -466,6 +466,13 @@ The Immich Discover section below supersedes the original tab layout and catalog
 
 - Home-server follow-up reproduced failed route verification with Arch Python 3.14 and Caddy 2.11.7. Strict TLS rejected issued leaves with a missing Authority Key Identifier, and the failed jobs rolled back their routes. The certificate worker now adds authority and subject key identifiers and verifies the leaf with OpenSSL strict server-purpose and IP checks before publication. Existing application CAs are retained. All ten certificate fixtures passed on Home-server with a disposable Caddy instance, including trusted HTTPS, renewal and removal. The replacement worker was staged for interactive sudo installation. The existing application route still needs on-device verification.
 
+### Certificate Manager interface on master
+
+- Integrated the live interface from `0fb4073`. The Certificates page uses compact application cards with bundled icons for recognized apps and separate controls per endpoint. Managed endpoints offer Renew and Delete. Application details show validity, ports and the verified private URL, with technical fields under Advanced details.
+- The local CA page shows validity and managed certificate counts. Trust this server guides public CA export and installation. Rotation requires the existing authorization and zero managed routes. Active operations display progress, and the matching persisted receipt drives a completion or failure message.
+- The interface reads the existing live certificate snapshot and submits through the paired native SSH and interactive sudo path. App and endpoint identity, job recovery, authorization and server verification come from the existing certificate model and worker. The integration adds no runtime dependencies, permissions or backend changes.
+- The integrated Android debug build passed 256 JVM tests across 57 suites, including icon lookup, expiration display and recorded job feedback. The standalone `0fb4073` build installed and launched on the A015. Device testing of the integrated APK and live certificate operations remain pending.
+
 ## Immich Discover and rootless Compose
 
 Discover replaces the catalog placeholder and the Installed tab. The authenticated Apps shell retains Updates and Podman and keeps registered browser links in Discover. The onboarding, Terminal and native Files boundaries remain in place. The Android repository sends a bounded JSON request through a fixed SSH command and reuses the pairing's NetBird route, pinned SSH host and device key. Foreground polling restores the latest server job and labels cached progress during disconnection. Configuration uses independent mounted locations and the existing SFTP client for choosing a directory.
