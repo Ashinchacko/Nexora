@@ -225,14 +225,16 @@ internal fun AuthenticatedApp(
         val job = systemUpdates.job ?: return@LaunchedEffect
         when (job.status) {
             UpdateJobStatus.Active -> notify("${job.id}:started", ServerEventType.SYSTEM_UPDATE_STARTED,
-                job.startedAt.toEpochMilli(), "A system upgrade is active. Open Updates to view its terminal.")
+                job.startedAt.toEpochMilli(), "A system upgrade is active. Open Updates to view its progress.")
             UpdateJobStatus.Completed -> job.finishedAt?.toEpochMilli()?.let { finished ->
-                notify("${job.id}:completed", ServerEventType.SYSTEM_UPDATE_COMPLETED, finished, "The upgrade completed successfully.")
+                notify("${job.id}:completed", ServerEventType.SYSTEM_UPDATE_COMPLETED, finished,
+                    job.detail ?: "The upgrade completed successfully.")
                 if (job.rebootRecommended) notify("${job.id}:restart", ServerEventType.SYSTEM_RESTART_RECOMMENDED,
                     finished, "The running kernel was replaced. Review restart options in Updates.")
             }
             UpdateJobStatus.Failed -> job.finishedAt?.toEpochMilli()?.let { finished ->
-                notify("${job.id}:failed", ServerEventType.SYSTEM_UPDATE_FAILED, finished, "Open Updates to review the recorded result.")
+                notify("${job.id}:failed", ServerEventType.SYSTEM_UPDATE_FAILED, finished,
+                    job.detail ?: "Open Updates to review the recorded result.")
             }
             UpdateJobStatus.Interrupted, UpdateJobStatus.Unknown -> Unit
         }
