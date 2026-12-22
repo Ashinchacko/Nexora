@@ -80,7 +80,7 @@ NAME_CONFLICTS = {
 
 
 def name_conflicts(reusable_targets=(), *, target=None, labels=()):
-    """Collect current name conflicts and allow only verified retired directories."""
+    """Collect current conflicts, verifying recorded mount directories before reuse."""
     conflicts = {}
 
     def record(name, reason):

@@ -92,24 +92,22 @@ class ProvisionPlanTests(unittest.TestCase):
         create = {"operation": "create", "status": "succeeded", "fsid": "previous", "plan": {"name": "Media"}}
         delete = {"operation": "delete", "status": "succeeded", "uuid": "previous"}
         scrub = {"operation": "scrub", "status": "succeeded"}
-        self.assertEqual(list(engine.reserved_job_plans([create, scrub, delete])), [])
-        self.assertEqual(list(engine.reserved_job_plans([create, scrub])), [(create["plan"], False)])
+        self.assertEqual(engine.job_name_conflicts([create, scrub, delete]), {})
+        self.assertEqual(engine.job_name_conflicts([create, scrub]), {})
         partial = {**create, "status": "partial", "format_started": True}
-        self.assertEqual(list(engine.reserved_job_plans([partial, delete])), [])
-        self.assertEqual(list(engine.reserved_job_plans([partial])), [(create["plan"], True)])
+        self.assertEqual(list(engine.recovering_create_plans([partial, delete])), [])
+        self.assertEqual(list(engine.recovering_create_plans([partial])), [create["plan"]])
 
-    def test_installer_names_are_released_only_after_successful_deletion(self):
+    def test_incomplete_deletion_reserves_installer_storage_until_recovery(self):
         old = {"operation": "delete", "status": "partial", "name": "General_Storage",
                "target": "/Storage/main", "uuid": "old", "created": 1, "change_started": True}
         completed = {**old, "status": "succeeded"}
-        self.assertEqual(engine.installer_name_conflicts([old]), {"general_storage": "reserved", "main": "reserved"})
-        self.assertEqual(engine.retired_raid_targets([old]), {})
+        self.assertEqual(engine.recorded_mount_targets([old]), set())
         self.assertEqual(engine.job_name_conflicts([old]), {"general_storage": "recovery", "main": "recovery"})
-        self.assertEqual(engine.installer_name_conflicts([completed]), {})
-        self.assertEqual(set(engine.retired_raid_targets([completed])), {"/Storage/main"})
+        self.assertEqual(engine.recorded_mount_targets([completed]), {"/Storage/main"})
         self.assertEqual(engine.job_name_conflicts([completed]), {})
         newer = {**old, "created": 2}
-        self.assertEqual(engine.retired_raid_targets([newer, completed]), {})
+        self.assertEqual(engine.job_name_conflicts([newer, completed]), {"general_storage": "recovery", "main": "recovery"})
 
     def test_raid_and_standalone_admission_reuse_a_verified_retired_location(self):
         disks = [drive(1), drive(2)]
@@ -117,8 +115,8 @@ class ProvisionPlanTests(unittest.TestCase):
             root = Path(temporary)
             target = root / "Media_Storage"
             target.mkdir()
-            old = {"id": "b" * 32, "operation": "create", "status": "succeeded", "fsid": "old", "created": 1,
-                   "target": str(target), "plan": {"name": target.name, "target": str(target)}}
+            old = {"id": "b" * 32, "status": "succeeded", "created": 1,
+                   "plan": {"name": target.name, "target": str(target)}}
             deleted = {"id": "c" * 32, "operation": "delete", "status": "succeeded", "uuid": "old",
                        "name": target.name, "target": str(target), "created": 2}
             jobs = stack.enter_context(patch.object(engine, "existing_jobs", return_value=[old, deleted]))
@@ -131,12 +129,18 @@ class ProvisionPlanTests(unittest.TestCase):
             stack.enter_context(patch.object(mounting.pool, "_read_fstab", return_value=(b"", None)))
             stack.enter_context(patch.object(mounting.pool, "_mounts", return_value=[]))
             stack.enter_context(patch.object(mounting.pool, "_inventory", return_value=[]))
-            for profile, selected in (("single", disks[:1]), ("raid1", disks)):
-                request = engine.parse_request(encode(compact_plan(*selected, profile=profile)))
-                request.update(target=str(target), account="owner")
-                self.assertEqual(engine.preflight(request), (selected, True))
-            jobs.return_value = [old]
-            with self.assertRaisesRegex(StorageError, "registration reserves"):
+            for history in ([old, deleted], [old], [{**deleted, "operation": "remove"}]):
+                jobs.return_value = history
+                for profile, selected in (("single", disks[:1]), ("raid1", disks)):
+                    with self.subTest(history=history, profile=profile):
+                        request = engine.parse_request(encode(compact_plan(*selected, profile=profile)))
+                        request.update(target=str(target), account="owner")
+                        self.assertEqual(engine.preflight(request), (selected, True))
+            with patch.object(mounting.pool, "_inventory", return_value=[{"label": "media_storage"}]):
+                with self.assertRaisesRegex(StorageError, "filesystem uses this label"):
+                    engine.preflight(request)
+            jobs.return_value = [old, {**deleted, "status": "partial", "change_started": True}]
+            with self.assertRaisesRegex(StorageError, "incomplete storage operation"):
                 engine.preflight(request)
 
     def test_active_job_blocks_a_second_admission_even_with_different_drives(self):
@@ -148,7 +152,7 @@ class ProvisionPlanTests(unittest.TestCase):
               patch.object(engine, "existing_jobs", return_value=[queued]),
               patch.object(engine, "boot_id", return_value="test"),
               patch("mounting.check_target") as check_target):
-            with self.assertRaisesRegex(StorageError, "job is already active"):
+            with self.assertRaisesRegex(StorageError, "operation has reserved this name"):
                 engine.preflight(current)
         check_target.assert_not_called()
         self.assertEqual(engine.job_name_conflicts([queued]), {"media_storage": "pending"})
@@ -160,25 +164,32 @@ class ProvisionPlanTests(unittest.TestCase):
                   "finished": now - 2000, "plan": {"name": "General_Storage"}}
         delete = {"id": "b" * 32, "operation": "delete", "status": "succeeded", "uuid": "old",
                   "target": "/Storage/main", "name": "General_Storage", "created": now - 1000, "finished": now}
-        cached = {"drives": [], "at": now - 500, "error": None, "storage_changed_at": now - 2000,
-                  "name_conflicts": {"main": "mount", "general_storage": "label"}}
         writes = {}
         with (patch.object(engine.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=123)),
               patch.object(engine, "safe_directory"),
               patch.object(engine, "existing_jobs", return_value=[create, delete]),
-              patch.object(engine, "read_root_file", return_value=json.dumps(cached).encode()),
+              patch.object(engine, "read_root_file") as read_cache,
               patch.object(engine, "discover_disks", return_value=[]),
               patch.object(engine, "account", return_value=SimpleNamespace(pw_name="owner")),
               patch.object(engine, "atomic", side_effect=lambda p, value, **_: writes.update({p.name: value})),
               patch("mounting.name_conflicts", return_value={}) as conflicts,
               patch("maintenance.inspect_arrays", return_value=[]),
               patch("decommission_inventory.review_arrays", return_value=[])):
-            engine.publish(scan=True)
-        conflicts.assert_called_once_with({"/Storage/main": delete}, labels=set())
-        status = writes["status.json"]
-        self.assertEqual(status["storage_changed_at"], now)
-        self.assertEqual(status["unavailable_names"], [])
-        self.assertEqual([job["id"] for job in status["jobs"]], [delete["id"], create["id"]])
+            for cache_metadata in (
+                {"storage_changed_at": now - 2000, "name_inventory_version": engine.NAME_INVENTORY_VERSION},
+                {"storage_changed_at": now},  # Upgrade with a fresh but obsolete legacy cache.
+            ):
+                with self.subTest(cache_metadata=cache_metadata):
+                    cached = {"drives": [], "at": now - 500, "error": None, **cache_metadata,
+                              "name_conflicts": {"main": "mount", "general_storage": "label"}}
+                    read_cache.return_value = json.dumps(cached).encode()
+                    conflicts.reset_mock()
+                    engine.publish(scan=True)
+                    conflicts.assert_called_once_with({"/Storage/main"}, labels=set())
+                    status = writes["status.json"]
+                    self.assertEqual(status["storage_changed_at"], now)
+                    self.assertEqual(status["unavailable_names"], [])
+                    self.assertEqual([job["id"] for job in status["jobs"]], [delete["id"], create["id"]])
 
     def test_partial_decommission_protects_unchanged_member_identity(self):
         selected = drive()

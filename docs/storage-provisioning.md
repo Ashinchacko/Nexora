@@ -10,7 +10,9 @@ In **System → Storage**, use **Initialize drive** under **Physical Drives**, o
 
 For RAID, select drives, choose the profile, name the storage, and review. For a standalone disk, open an eligible physical drive, name the storage, and review. Nexora derives the filesystem label and an immediate mount directory from the name. For example, `Media_Storage` mounts at `/Storage/Media_Storage`. The server generates the internal subvolume, checks for mount, label, and fstab conflicts, and writes a UUID-based mount entry.
 
-A successful RAID deletion releases the recorded name and mount reservation. RAID creation and standalone initialization can reuse the same name after fresh validation. If the former mount directory is still present, reuse requires the exact recorded path and an empty, unmounted directory owned by root with safe permissions. Existing data, active mounts, filesystem labels, startup entries and pending or unfinished operations block reuse. The existing storage lock covers validation and job admission. Install the matching standalone storage helper on any server that still reports deleted names as occupied.
+A successful RAID deletion releases its name and mount reservation. RAID creation and standalone initialization check current mounts, filesystem labels and startup entries under the existing storage lock. Completed jobs remain in Logs, including older jobs that have no matching filesystem UUID, and their recorded paths identify mount directories that can be checked for reuse. Reuse requires the exact path and an empty, unmounted directory owned by root with safe permissions. Current data, startup entries, active mounts and pending or incomplete operations still block reuse.
+
+On an existing server, rerun the standalone setup command above with the same enrolled SSH account to update the helper and refresh its inventory. Existing job records are retained. The next report replaces name conflicts cached by the older helper. A Go backend restart is unnecessary for the helper upgrade.
 
 The enrolled SSH account shown in the review manages the new mount's private `data` directory. The worker checks that the account can create directories and files, rename and move files, and delete its test files. The mount root remains root-owned, and the underlying empty directory is restricted while the filesystem is absent. Files discovers the new mount through the existing live inventory.
 
@@ -26,7 +28,7 @@ Mounted Btrfs arrays with matching RAID profiles under `/Storage` display the la
 
 Open **System → Storage → Physical Drives** and choose **Remove standalone storage** from the drive menu or details. Review the mount, drive identity, and dependencies. Type the exact storage name and authorize with sudo. The persistent job backs up fstab, unmounts the reviewed storage normally, and removes only its matching UUID-based startup mount entries.
 
-This works for supported whole-drive standalone Btrfs volumes mounted directly under `/Storage`. Active consumers, backup and Snapper configurations, and custom or ambiguous mounts must be resolved before admission. The operation preserves the filesystem, its files and snapshots, and the mount directory. After verification, the drive can be reused through the separate **Wipe drive** action.
+This works for supported whole-drive standalone Btrfs volumes mounted directly under `/Storage`. Active consumers, backup and Snapper configurations, and custom or ambiguous mounts must be resolved before admission. Removal preserves the filesystem, its files and snapshots, and the mount directory. The old label still conflicts while that filesystem exists. After reclaiming the disk through the separate **Wipe drive** action, the name and verified empty mount directory can be reused.
 
 ## Wipe an unused physical drive
 
