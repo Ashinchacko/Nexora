@@ -3,6 +3,7 @@
 import json
 import re
 import time
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 import yaml
@@ -27,12 +28,40 @@ def version(tag):
     return tuple(map(int, match.groups())) if match else None
 
 
-def latest():
-    request = Request(API, headers={"Accept": "application/vnd.github+json", "User-Agent": "Nexora-Apps"})
+class ReleaseUnavailable(Blocked):
+    def __init__(self, message, retry_at):
+        super().__init__(message)
+        self.retry_at = retry_at
+
+
+def latest(etag=None):
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "Nexora-Apps"}
+    if etag:
+        headers["If-None-Match"] = etag
+    request = Request(API, headers=headers)
     opener = build_opener(ProxyHandler({}), immich.ReleaseRedirects())
-    with opener.open(request, timeout=6) as response:
-        require(response.geturl() == API, "GitHub release discovery returned an unexpected URL.")
-        raw = response.read(MAX_RESPONSE + 1)
+    try:
+        with opener.open(request, timeout=8) as response:
+            require(response.geturl() == API, "GitHub release discovery returned an unexpected URL.")
+            response_etag = response.headers.get("ETag", "")
+            raw = response.read(MAX_RESPONSE + 1)
+    except HTTPError as exc:
+        with exc:
+            if exc.code == 304 and etag:
+                return None
+            if exc.code == 429 or (exc.code == 403 and (
+                    exc.headers.get("X-RateLimit-Remaining") == "0" or exc.headers.get("Retry-After"))):
+                now = int(time.time())
+                retry = exc.headers.get("Retry-After", "")
+                reset = exc.headers.get("X-RateLimit-Reset", "")
+                delay = int(retry) if re.fullmatch(r"[0-9]{1,8}", retry) else 60
+                if exc.headers.get("X-RateLimit-Remaining") == "0" and re.fullmatch(r"[0-9]{1,12}", reset):
+                    delay = max(delay, int(reset) - now)
+                raise ReleaseUnavailable("GitHub is limiting release checks. Try again later.",
+                                         now + min(3600, max(30, delay))) from None
+            raise Blocked(f"GitHub rejected the official Immich release request (HTTP {exc.code}).") from None
+    except (URLError, TimeoutError):
+        raise Blocked("The server could not connect securely to api.github.com. Check its Internet connection and clock.") from None
     require(len(raw) <= MAX_RESPONSE, "GitHub returned too much release information.")
     value = json.loads(raw)
     tag = value.get("tag_name")
@@ -51,7 +80,14 @@ def latest():
                 and 0 < size <= immich.MAX_ASSET_BYTES):
             assets[name] = {"url": expected, "sha256": digest[7:], "bytes": size}
     notes = value.get("body")
-    return {"version": tag, "assets": assets, "notes": notes.strip()[:12000] if isinstance(notes, str) else ""}
+    notes = notes if isinstance(notes, str) else ""
+    return {"version": tag, "assets": assets, "notes": notes.strip()[:8000],
+            "breaking": bool(re.search(r"(?im)^#{1,6} .*breaking changes", notes)),
+            "etag": response_etag if valid_etag(response_etag) else ""}
+
+
+def valid_etag(value):
+    return isinstance(value, str) and re.fullmatch(r'(?:W/)?"[a-zA-Z0-9._:-]{1,180}"', value) is not None
 
 
 def get(path, *, refresh=False):
@@ -60,14 +96,27 @@ def get(path, *, refresh=False):
         cached = json.loads(read_file(path))
     except (FileNotFoundError, ValueError):
         cached = {}
+    if not isinstance(cached, dict) or type(cached.get("checkedAt")) is not int:
+        cached = {}
+    previous = {key: cached[key] for key in ("version", "assets", "notes", "breaking", "etag") if key in cached}
+    if not (version(previous.get("version")) and isinstance(previous.get("assets"), dict)
+            and isinstance(previous.get("notes"), str)):
+        previous = {}
     age = now - cached.get("checkedAt", 0)
-    max_age = 15 if refresh or cached.get("error") else 1800
-    if 0 <= age < max_age:
+    retry_at = cached.get("retryAt")
+    if cached.get("error") and type(retry_at) is int and now < retry_at <= now + 3600:
         return cached
+    if previous and not cached.get("error") and 0 <= age < (15 if refresh else 1800):
+        return cached
+    etag = previous.get("etag")
     try:
-        result = latest()
-    except (OSError, ValueError, TypeError, AttributeError, Blocked):
-        result = {"error": "Could not check the official Immich release on GitHub."}
+        updated = latest(etag if valid_etag(etag) else None)
+        result = updated if updated is not None else previous
+    except ReleaseUnavailable as exc:
+        result = previous | {"error": str(exc), "retryAt": exc.retry_at}
+    except (OSError, ValueError, TypeError, AttributeError, Blocked) as exc:
+        message = str(exc) if isinstance(exc, Blocked) else "GitHub returned unreadable Immich release data."
+        result = previous | {"error": message, "retryAt": now + 60}
     result["checkedAt"] = now
     save(path, result)
     return result
@@ -94,7 +143,7 @@ def project_status(job, release):
         reason = "The official Compose or environment asset has no verifiable GitHub checksum."
     elif not release.get("notes"):
         reason = "This release has no release notes to review."
-    elif re.search(r"(?im)^#{1,6} .*breaking changes", release["notes"]) and not recognized_vectorchord_notice(release):
+    elif (release.get("breaking") or re.search(r"(?im)^#{1,6} .*breaking changes", release["notes"])) and not recognized_vectorchord_notice(release):
         reason = "The release notes declare breaking changes. Review the upstream steps before upgrading."
     return view | ({"state": "blocked", "message": reason} if reason else {"state": "available"})
 

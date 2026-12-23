@@ -143,13 +143,26 @@ def port_released(port):
     return app_ports.available(port)
 
 
+def cleanup_stopped(job_id, current):
+    # Podman resolves its own runtime state by exact container IDs. A
+    # listener's process name alone never establishes ownership.
+    if current:
+        require(containers(job_id) == current and stopped(current),
+                "The verified Immich containers have not finished stopping.")
+        run(PODMAN, "container", "cleanup", *current.values(), timeout=25)
+
+
 def wait_stopped(job_id, current, port):
     deadline = time.monotonic() + 25
+    cleaned = False
     while True:
         require(containers(job_id) == current, "The Immich container identities changed while stopping.")
         exited = stopped(current)
         if exited and (port is None or port_released(port)):
             return
+        if exited and not cleaned:
+            cleanup_stopped(job_id, current)
+            cleaned = True
         if time.monotonic() >= deadline:
             raise Blocked(app_ports.busy_message(port) if exited else "The Immich containers did not finish stopping.")
         time.sleep(0.5)

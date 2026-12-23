@@ -29,7 +29,7 @@ internal class DiscoverSsh(context: Context) {
                 } catch (failure: Exception) {
                     val detail = when (failure) {
                         is SshDiscoverUnavailable -> if (failure.missing)
-                            "Enable Discover deployment in the Nexora installer." else "The deployment worker returned no status."
+                            "The Discover helper is missing. Run Nexora Update or Repair on the server." else "The deployment worker returned no status."
                         is SshFailure -> when (failure.kind) {
                             SshFailure.Kind.HOST_KEY -> "The SSH host key could not be verified."
                             SshFailure.Kind.KEY_MISSING -> "The device SSH key is missing."

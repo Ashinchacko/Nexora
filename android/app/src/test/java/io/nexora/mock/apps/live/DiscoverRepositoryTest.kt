@@ -22,14 +22,13 @@ class DiscoverRepositoryTest {
         assertEquals("In progress", DiscoverSnapshot.decode(payload.put("stage", "health")).lifecycleLabel)
     }
 
-    @Test fun startWaitsForReleaseAndDeleteRequiresServerSupport() {
+    @Test fun serverRechecksPortConflictsAndDeleteRequiresServerSupport() {
         val payload = JSONObject().put("ok", true).put("state", "stopped").put("jobId", "deployment")
         assertFalse(DiscoverOperation.Delete.applicable(DiscoverSnapshot.decode(payload)))
         payload.put("canDelete", true).put("startBlocked", "The web port is busy.")
         val occupied = DiscoverSnapshot.decode(payload)
         assertTrue(DiscoverOperation.Delete.applicable(occupied))
-        assertFalse(DiscoverOperation.Start.applicable(occupied))
-        payload.remove("startBlocked")
+        assertTrue(DiscoverOperation.Start.applicable(occupied))
         val deleted = DiscoverSnapshot.decode(payload.put("state", "deleted").put("url", "https://example.test"))
         assertTrue(DiscoverOperation.Start.applicable(deleted))
         assertFalse(DiscoverOperation.Delete.applicable(deleted))
@@ -53,6 +52,8 @@ class DiscoverRepositoryTest {
         assertEquals("unavailable", DiscoverRelease.decode(payload).state)
         payload.put("state", "unavailable").put("message", "Cannot reach GitHub.")
         assertEquals("Cannot reach GitHub.", DiscoverRelease.decode(payload).message)
+        val oldHelper = JSONObject().put("ok", false).put("message", "Unknown action or deployment.")
+        assertTrue(DiscoverRelease.decode(oldHelper).message.orEmpty().contains("older Discover helper"))
     }
 
     @Test fun verifiesOpenActionOnlyForApprovedReadySnapshot() {

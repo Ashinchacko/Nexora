@@ -13,5 +13,7 @@
 - [x] Pin lifecycle and recovery checks to the saved IPv4 loopback address and Compose project.
 - [x] Discover compatible GitHub releases and check assets, configuration, migration requirements and runtime version.
 - [x] Distinguish retained-data removal from typed deletion of a verified application directory.
-- [x] Refresh the existing Discover helper through installer maintenance actions.
+- [x] Refresh the existing Discover helper and reconcile verified saved assignments through installer maintenance actions.
+- [x] Let Start and Restore recheck ownership on the server and scope Podman cleanup to verified exited containers.
+- [x] Verify GitHub release discovery, conditional caching and official release assets from a Linux worker using a disposable deployment record.
 - [ ] Exercise fresh and upgraded Nexora, the real rootless Immich stack through HTTPS, release upgrade, deletion, reinstallation and reboot in a disposable Arch environment.

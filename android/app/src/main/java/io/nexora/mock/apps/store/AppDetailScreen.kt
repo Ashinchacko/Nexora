@@ -72,7 +72,7 @@ fun AppDetailScreen(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                Text(app.description, style = MaterialTheme.typography.bodyMedium, color = StoreColors.Text)
+                AppDescription(if (app.catalogId == "immich") immichDescription else app.summary, app.description)
                 ApplicationInformationCard(app, onOpenWebsite = onOpenWebsite)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     InstallButton(

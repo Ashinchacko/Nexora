@@ -37,6 +37,18 @@ class PortTests(unittest.TestCase):
             ports.release(home, other, 2283)
             self.assertEqual(ports.reservations(ports.registry(home)), {job: 2283})
 
+    def test_verified_deployment_reclaims_a_stale_registry_entry_without_reassigning(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            home = Path(scratch)
+            path = ports.registry(home)
+            job, stale, unrelated = "a" * 32, "b" * 32, "c" * 32
+            ports.save(path, {"version": 1, "ports": {job: 2285, stale: 2283, unrelated: 2290}})
+            ports.reconcile(home, job, 2283)
+            self.assertEqual(ports.reservations(path), {job: 2283, unrelated: 2290})
+            with (patch.object(ports, "container_ports", return_value={2283}),
+                  self.assertRaisesRegex(ports.Blocked, "Another Podman container")):
+                ports.check(home, job, 2283)
+
     def test_reuses_port_after_active_close_but_rejects_a_competing_listener(self):
         with socket.socket() as first:
             first.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

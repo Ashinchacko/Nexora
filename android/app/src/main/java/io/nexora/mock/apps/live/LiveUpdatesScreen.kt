@@ -1,6 +1,7 @@
 package io.nexora.mock.apps.live
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -30,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
 import io.nexora.mock.apps.store.AppEmptyState
+import io.nexora.mock.apps.store.AppsCurrentNotice
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.PrimaryButton
@@ -60,40 +62,56 @@ internal fun LiveUpdatesScreen(
     var refresh by remember(discover) { mutableIntStateOf(0) }
     var checking by remember(discover) { mutableStateOf(discover != null) }
     var submitting by remember(discover) { mutableStateOf(false) }
-    var issue by remember(discover) { mutableStateOf<String?>(null) }
+    var statusIssue by remember(discover) { mutableStateOf<String?>(null) }
+    var releaseIssue by remember(discover) { mutableStateOf<String?>(null) }
+    fun refreshUpdates() {
+        if (discover != null && !checking && !submitting) {
+            checking = true
+            refresh++
+        }
+    }
     var notes by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
     var reviewed by remember { mutableStateOf(false) }
 
     LaunchedEffect(discover, refresh) {
         val live = discover ?: return@LaunchedEffect
-        var requestRefresh = refresh > 0
-        var finishedUpdate: String? = null
         while (true) {
             try {
                 val report = live.status()
                 if (!report.ok || report.state == DiscoverState.Unknown) {
-                    issue = report.message.ifBlank { "The app service could not be reached." }
+                    statusIssue = report.message.ifBlank { "The app service could not be reached." }
                 } else {
                     snapshot = report
-                    issue = null
-                    val finished = report.takeIf { it.operation == DiscoverActivity.Update && !it.state.installing }?.version
-                    if (release == null || requestRefresh || finished != null && finished != finishedUpdate) {
-                        release = live.release(requestRefresh)
-                        finishedUpdate = finished
-                    } else if (!report.state.installing) {
-                        release = live.release(false)
-                    }
-                    requestRefresh = false
+                    statusIssue = null
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                issue = "The app update check could not reach the server."
+            } catch (failure: Exception) {
+                statusIssue = failure.message ?: "The app service could not be reached."
+            }
+            delay(if (snapshot?.state?.installing == true) 2_000L else 30_000L)
+        }
+    }
+    val verifiedVersion = snapshot?.takeUnless { it.state.installing }?.version
+    LaunchedEffect(discover, refresh, verifiedVersion) {
+        val live = discover ?: return@LaunchedEffect
+        checking = true
+        var force = refresh > 0
+        while (true) {
+            try {
+                val result = live.release(force)
+                release = result
+                releaseIssue = result.takeIf { it.state == "unavailable" }?.message
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                releaseIssue = failure.message ?: "The server could not complete the release check."
             } finally {
                 checking = false
             }
-            delay(if (snapshot?.state?.installing == true || issue != null) 5_000L else 30_000L)
+            force = false
+            delay(60_000)
         }
     }
     LaunchedEffect(requestedCheck) {
@@ -115,55 +133,50 @@ internal fun LiveUpdatesScreen(
 
     val current = snapshot
     val candidate = release
-    val active = current?.state?.installing == true
+    val updating = current?.state?.installing == true && current.operation == DiscoverActivity.Update
+    val issue = releaseIssue ?: statusIssue
     val canUpdate = current?.state in setOf(DiscoverState.Ready, DiscoverState.AccessRequired) &&
-        candidate?.state == "available" && issue == null && !submitting && !checking
+        candidate?.state == "available" && (candidate.installedVersion == null || current?.version == candidate.installedVersion) &&
+        issue == null && !submitting && !checking
     val uri = LocalUriHandler.current
-    PullToRefreshBox(isRefreshing = checking, onRefresh = {
-        if (discover != null && !checking && !submitting) {
-            checking = true
-            refresh++
-        }
-    }, modifier = Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            item {
-                PodmanTitle("App updates")
-                candidate?.checkedAt?.let { DiscoverSecondary("Checked ${stampLabel.format(Instant.ofEpochSecond(it))}") }
-            }
-            when {
-                discover == null -> item { AppEmptyState("App updates unavailable", "Set up Discover on the server to check installed apps.", null) }
-                issue != null -> item { Text(issue.orEmpty(), color = MaterialTheme.colorScheme.error) }
-                checking && candidate == null -> item { DiscoverSecondary("Checking for app updates…") }
-            }
-            if (active && current != null) item {
-                ShadedCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("${current.lifecycleLabel} ${immich.name}", style = MaterialTheme.typography.titleMedium)
-                        if (current.message.isNotBlank()) DiscoverSecondary(current.message)
-                        if (issue == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        DiscoverSecondary(if (issue == null) "Continues on your server." else "Showing the last known stage.")
+    PullToRefreshBox(isRefreshing = checking, onRefresh = ::refreshUpdates, modifier = Modifier.fillMaxSize()) {
+        if (candidate?.state == "current" && issue == null && !updating && !checking &&
+            current?.state?.installing != true && current?.state != DiscoverState.Failed) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { AppsCurrentNotice() }
+        } else {
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item {
+                    PodmanTitle("App updates")
+                    candidate?.checkedAt?.let { DiscoverSecondary("Checked ${stampLabel.format(Instant.ofEpochSecond(it))}") }
+                }
+                when {
+                    discover == null -> item { AppEmptyState("App updates unavailable", "Set up Discover on the server to check installed apps.", null) }
+                    issue != null -> item { UpdateCheckError(issue, checking, ::refreshUpdates) }
+                    checking && candidate == null -> item { DiscoverSecondary("Checking for app updates…") }
+                }
+                if (updating && current != null && candidate?.state !in setOf("available", "blocked")) item {
+                    ShadedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(immich.name, style = MaterialTheme.typography.titleMedium)
+                            AppUpdateProgress(current, connected = statusIssue == null)
+                        }
                     }
                 }
-            }
-            if (current?.operation == DiscoverActivity.Update && current.state == DiscoverState.Failed) {
-                item { Text(current.message.ifBlank { "The Immich update failed. Review its activity in Discover." },
-                    color = MaterialTheme.colorScheme.error) }
-            }
-            when (candidate?.state) {
-                "available", "blocked" -> if (current != null) item {
-                    AppReleaseCard(immich, current, candidate, canUpdate, { reviewed = false; confirm = true },
-                        { candidate.url?.let { url -> runCatching { uri.openUri(url) }
-                            .onFailure { onMessage("No browser is available.") } } }, { notes = true })
+                if (current?.operation == DiscoverActivity.Update && current.state == DiscoverState.Failed) {
+                    item { Text(current.message.ifBlank { "The Immich update failed. Review its activity in Discover." },
+                        color = MaterialTheme.colorScheme.error) }
                 }
-                "current" -> if (issue == null && !active && !checking) {
-                    item { Text("Your apps are up to date", style = MaterialTheme.typography.titleMedium) }
-                }
-                "not_installed" -> if (issue == null && !checking) {
-                    item { AppEmptyState("No managed apps installed", "Installed Discover apps appear here.", null) }
-                }
-                "unavailable" -> if (issue == null && !checking) item {
-                    Text(candidate.message ?: "Could not check for app updates.", color = MaterialTheme.colorScheme.error)
+                when (candidate?.state) {
+                    "available", "blocked" -> if (current != null) item {
+                        AppReleaseCard(immich, current, candidate, canUpdate, statusIssue == null,
+                            { reviewed = false; confirm = true },
+                            { candidate.url?.let { url -> runCatching { uri.openUri(url) }
+                                .onFailure { onMessage("No browser is available.") } } }, { notes = true })
+                    }
+                    "not_installed" -> if (issue == null && !checking) {
+                        item { AppEmptyState("No managed apps installed", "Installed Discover apps appear here.", null) }
+                    }
                 }
             }
         }
@@ -220,18 +233,23 @@ internal fun LiveUpdatesScreen(
 
 @Composable
 private fun AppReleaseCard(listing: DiscoverListing, app: DiscoverSnapshot, release: DiscoverRelease,
-    canUpdate: Boolean, onUpdate: () -> Unit, onRelease: () -> Unit, onNotes: () -> Unit) {
+    canUpdate: Boolean, connected: Boolean, onUpdate: () -> Unit, onRelease: () -> Unit, onNotes: () -> Unit) {
+    val updating = app.state.installing && app.operation == DiscoverActivity.Update
     ShadedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 DiscoverArtwork(listing)
                 Column(Modifier.weight(1f)) {
                     Text(listing.name, style = MaterialTheme.typography.titleMedium)
-                    DiscoverSecondary(listOfNotNull(app.version.takeIf(String::isNotBlank), release.version).joinToString(" → "))
+                    DiscoverSecondary(listOfNotNull(release.installedVersion ?: app.version.takeIf(String::isNotBlank),
+                        release.version).joinToString(" → "))
                 }
-                if (release.state == "available") PrimaryButton(onUpdate, enabled = canUpdate) { Text("Update") }
+                if (release.state == "available" && !updating) {
+                    PrimaryButton(onUpdate, enabled = canUpdate) { Text("Update") }
+                }
             }
-            release.message?.let { DiscoverSecondary(it) }
+            if (updating) AppUpdateProgress(app, connected)
+            else release.message?.let { DiscoverSecondary(it) }
             if (release.state == "available" && app.state == DiscoverState.Stopped) {
                 DiscoverSecondary("Start the app before updating.")
             }
@@ -241,6 +259,28 @@ private fun AppReleaseCard(listing: DiscoverListing, app: DiscoverSnapshot, rele
             }
         }
     }
+}
+
+@Composable
+private fun UpdateCheckError(detail: String, checking: Boolean, retry: () -> Unit) {
+    var showDetails by remember(detail) { mutableStateOf(false) }
+    ShadedCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Couldn’t check for updates", style = MaterialTheme.typography.titleMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PrimaryButton(retry, enabled = !checking) { Text("Retry") }
+                MotionTextButton({ showDetails = !showDetails }) { Text(if (showDetails) "Hide details" else "Details") }
+            }
+            if (showDetails) DiscoverSecondary(detail)
+        }
+    }
+}
+
+@Composable
+private fun AppUpdateProgress(app: DiscoverSnapshot, connected: Boolean) {
+    Text(app.message.ifBlank { "Updating Immich…" }, style = MaterialTheme.typography.bodyMedium)
+    if (connected) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 5.dp))
+    else DiscoverSecondary("Showing the last known stage.")
 }
 
 internal fun manualUpdate(item: JSONObject): Boolean = when (item.string("state")) {

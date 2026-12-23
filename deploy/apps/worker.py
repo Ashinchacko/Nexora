@@ -206,8 +206,9 @@ class Worker:
             if state in ("failed", "inactive"):
                 job = job | dict(state="failed", message="The worker was interrupted. Check the server before retrying.")
         if job["state"] == "deleted":
-            if runtime.containers(job["jobId"]):
-                job = job | dict(state="failed", message="Immich containers exist after removal. Review the stack.")
+            remaining = runtime.containers(job["jobId"])
+            if remaining and not runtime.stopped(remaining):
+                job = job | dict(state="failed", message="Running Immich containers were found after removal. Review the stack.")
             elif not runtime.port_released(job["config"]["port"]):
                 job = job | dict(startBlocked=app_ports.busy_message(job["config"]["port"]))
         elif job["state"] in AVAILABLE | {"stopped"}:
@@ -237,7 +238,7 @@ class Worker:
                 return {"ok": True, "state": "not_installed"}
             with lock(self.folder / "release.lock", wait=True):
                 release = app_releases.get(self.folder / "release.json", refresh=payload["refresh"])
-            return {"ok": True, **app_releases.project_status(job, release)}
+            return {"ok": True, "installedVersion": job["version"], **app_releases.project_status(job, release)}
         with lock(self.folder / "admission.lock"):
             job = self.load()
             if action in {"install", "preflight"}:
@@ -302,7 +303,6 @@ class Worker:
                 elif action == "start":
                     require(state == "deleted" or job.get("registered") and state == "stopped",
                             "Wait for Immich to stop before starting it.")
-                    require(not status.get("startBlocked"), status.get("startBlocked"))
                     if state == "deleted":
                         action = "restore"
                 elif action == "delete":
@@ -360,7 +360,8 @@ class Worker:
                     "Permanent deletion requires the dedicated one-drive application layout.")
             require(job.get("registered") and config.get("layout") == 2
                     and current.items() <= job["ids"].items()
-                    or action == "delete-data" and not job.get("registered") and not current and not job.get("ids"),
+                    or action == "delete-data" and not job.get("registered") and not job.get("ids")
+                    and (not current or runtime.stopped(current)),
                     "The original managed Immich deployment could not be verified for removal.")
         elif job.get("registered"):
             require(job["ids"] == current, "Recorded container identities changed. Review the stack.")
@@ -401,9 +402,11 @@ class Worker:
                     stage("stop", "Stopping the registered Immich project.")
                     runtime.compose(project, "stop")
                     runtime.wait_stopped(job["jobId"], current, None)
+                    runtime.cleanup_stopped(job["jobId"], current)
                 stage("delete", "Removing Immich containers and the project network.")
                 if job.get("registered"):
                     runtime.disable(self.home)
+                if job.get("registered") or current:
                     runtime.compose(project, "down")
                 require(not runtime.containers(job["jobId"]), "Immich containers remain after removal.")
                 job.update(registered=False, ids={})
@@ -428,15 +431,23 @@ class Worker:
             if action in ("stop", "restart"):
                 stage("stop", "Stopping the registered Immich project.")
                 runtime.compose(project, "stop")
-                runtime.wait_stopped(job["jobId"], current, config["port"])
+                runtime.wait_stopped(job["jobId"], current, None if action == "stop" else config["port"])
                 if action == "stop":
+                    runtime.cleanup_stopped(job["jobId"], current)
+                    if config.get("layout") == 2:
+                        app_ports.reconcile(self.home, job["jobId"], config["port"])
                     self.record(job, "stopped", "stop", "Immich is stopped. Guarded startup remains enabled.")
                     return
             if action != "verify":
                 if config.get("layout") == 2:
+                    if job.get("registered") or action == "restore":
+                        app_ports.reconcile(self.home, job["jobId"], config["port"])
+                    if (action != "restart" and current and runtime.stopped(current)
+                            and not runtime.port_released(config["port"])):
+                        stage("network", "Releasing the old Immich network resources.")
+                        runtime.wait_stopped(job["jobId"], current, config["port"])
                     app_ports.check(self.home, job["jobId"], config["port"],
-                                    own_container=current.get(immich.CONTAINERS["immich-server"], False),
-                                    repair_missing=bool(job.get("registered") or action == "restore"))
+                                    own_container=current.get(immich.CONTAINERS["immich-server"], False))
                 stage("start", "Starting the reviewed rootless Compose project.")
                 runtime.compose(project, "up", "-d", "--no-recreate")
             stage("health", "Checking every container, the loopback binding and the Immich ping.")
@@ -498,6 +509,26 @@ class Worker:
         self.record(job, "ready" if url else "access_required", "ready",
                     "Immich update verified." if url else "Immich updated successfully. " + ACCESS_REQUIRED)
 
+    def repair_ports(self):
+        with lock(self.folder / "admission.lock"):
+            job = self.load()
+            if not job or job["config"].get("layout") != 2:
+                return
+            if job["state"] == "purged":
+                app_ports.release(self.home, job["jobId"], job["config"]["port"])
+                return
+            if job["state"] in ACTIVE or job.get("upgradeUnconfirmed") or job.get("action") == "delete-data":
+                return
+            if not (job.get("registered") or job["state"] == "deleted"):
+                return
+            with lock(DEPLOY_LOCK, system=True), self.guarded(job):
+                current = runtime.containers(job["jobId"])
+                require(not job.get("registered") or current == job["ids"],
+                        "The installed Immich project changed. Existing resources were preserved.")
+                if current and runtime.stopped(current):
+                    runtime.cleanup_stopped(job["jobId"], current)
+                app_ports.reconcile(self.home, job["jobId"], job["config"]["port"])
+
     def execute(self, args):
         # systemd-run may start us while its SSH parent still holds the admission lock.
         with lock(self.folder / "admission.lock", wait=True):
@@ -542,6 +573,8 @@ def main(args):
             line = sys.stdin.buffer.readline(8193)
             require(0 < len(line) <= 8192, "Invalid request size.")
             print(json.dumps(worker.request(json.loads(line)), separators=(",", ":")))
+        elif args == ["repair-ports"]:
+            worker.repair_ports()
         else:
             worker.execute(args)
         return 0

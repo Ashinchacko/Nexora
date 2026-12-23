@@ -40,6 +40,7 @@ class RuntimeIdentityTest(unittest.TestCase):
 class FlowTest(Fixture):
     def setUp(self):
         super().setUp()
+        self.worker.folder.parent.chmod(0o700)
         self.current = {}
         self.calls = []
         self.is_stopped = False
@@ -53,6 +54,7 @@ class FlowTest(Fixture):
         self.stub(runtime, "healthy", return_value=True)
         self.stub(runtime, "stopped", side_effect=lambda _: self.is_stopped)
         self.stub(runtime, "port_released", return_value=True)
+        self.stub(runtime, "cleanup_stopped")
         self.stub(runtime, "access", return_value="")
         self.stub(runtime, "enable")
         self.stub(worker, "run")
@@ -128,7 +130,7 @@ class FlowTest(Fixture):
         save(self.worker.job_file, self.job)
         port_check = self.stub(worker.app_ports, "check")
         self.stub(runtime, "verify_binds")
-        waiting = self.stub(runtime.time, "sleep")
+        self.stub(runtime.time, "sleep")
         url = "https://immich.example.test"
         runtime.access.return_value = url
         self.assertEqual(self.execute()["url"], url)
@@ -137,7 +139,7 @@ class FlowTest(Fixture):
             runtime.port_released.side_effect = [False, True, True]
             stopped = self.execute("stop")
             self.assertEqual((stopped["state"], stopped["operation"], stopped["url"]), ("stopped", "stop", ""))
-            self.assertTrue(waiting.called)
+            runtime.cleanup_stopped.assert_called_with(original["jobId"], self.ids)
             runtime.port_released.side_effect = None
             self.assertEqual(self.execute("start")["url"], url)
             runtime.port_released.side_effect = [False, True]
@@ -151,8 +153,8 @@ class FlowTest(Fixture):
         self.execute("stop")
         runtime.port_released.return_value = False
         self.assertIn("port is busy", self.worker.status(self.worker.load())["startBlocked"])
-        with self.assertRaisesRegex(Blocked, "port is busy"):
-            self.worker.request(dict(action="start", jobId=original["jobId"]))
+        queued = self.worker.request(dict(action="start", jobId=original["jobId"]))
+        self.assertEqual((queued["state"], queued["operation"]), ("queued", "start"))
 
     def test_delete_removes_only_compose_resources_and_can_restore_original_files(self):
         self.job["config"] = worker.options(dict(media=self.root["id"], database=self.root["id"],
@@ -172,11 +174,33 @@ class FlowTest(Fixture):
         disabled.assert_called_once_with(self.home)
         self.assertEqual(sample.read_text(), "preserved")
         self.assertFalse(self.worker.load()["registered"])
-        restored = self.execute("start")
+        registry = worker.app_ports.registry(self.home)
+        save(registry, {"version": 1, "ports": {"a" * 32: 2284}})
+        runtime.port_released.side_effect = [False]
+        accepted = self.worker.request(dict(action="start", jobId=original["jobId"]))
+        self.assertEqual((accepted["state"], accepted["operation"]), ("queued", "restore"))
+        runtime.port_released.side_effect = None
+        restored = self.execute()
+        self.assertEqual(worker.app_ports.reservations(registry), {original["jobId"]: 2284})
         self.assertEqual(restored["state"], "access_required")
         self.assertEqual(self.worker.load()["files"], original["files"])
         self.assertEqual(self.worker.load()["config"], original["config"])
         self.assertEqual(self.calls.count(("pull",)), 1)
+
+    def test_installer_repairs_saved_assignment_without_restarting_running_app(self):
+        self.job["config"] = worker.options(dict(media=self.root["id"], database=self.root["id"],
+            timezone="Etc/UTC", ml=True, port=2284, layout=2))
+        save(self.worker.job_file, self.job)
+        self.stub(worker.app_ports, "check")
+        self.stub(runtime, "verify_binds")
+        self.execute()
+        path = worker.app_ports.registry(self.home)
+        save(path, {"version": 1, "ports": {"a" * 32: 2284}})
+        original_calls = list(self.calls)
+        self.worker.repair_ports()
+        self.assertEqual(worker.app_ports.reservations(path), {self.job["jobId"]: 2284})
+        self.assertEqual(self.calls, original_calls)
+        runtime.cleanup_stopped.assert_not_called()
 
     def test_verified_update_recreates_stack_and_preserves_data(self):
         self.job["config"] = worker.options(dict(media=self.root["id"], database=self.root["id"],

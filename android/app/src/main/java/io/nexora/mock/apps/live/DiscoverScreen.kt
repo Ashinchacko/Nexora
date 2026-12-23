@@ -45,7 +45,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import io.nexora.mock.R
+import io.nexora.mock.apps.store.AppDescription
 import io.nexora.mock.apps.store.AppEmptyState
+import io.nexora.mock.apps.store.immichDescription
 import io.nexora.mock.design.MotionDestination
 import io.nexora.mock.design.MotionOutlinedButton
 import io.nexora.mock.design.MotionTextButton
@@ -354,7 +356,7 @@ internal fun DiscoverScreen(
             }
             "progress" -> DiscoverProgress(snapshot, verified, busy, statusHint, submissionIssue, ::back,
                 ::recheckOrRetry, ::open, onPodman)
-            "details" -> DiscoverPage("Immich", ::back) {
+            "details" -> DiscoverPage("Discover", ::back) {
                 val current = snapshot
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     DiscoverArtwork(immich, large = true)
@@ -367,11 +369,12 @@ internal fun DiscoverScreen(
                 }
                 statusHint?.let { DiscoverSecondary(it) }
                 current?.startBlocked?.let { DiscoverSecondary(it) }
-                if (current?.state == DiscoverState.Ready && verified) {
+                if (current?.state == DiscoverState.Ready && verified && current.url != null) {
                     VerifiedAccess(current.url, ::open, onMessage)
                 } else if (current?.state == DiscoverState.Deleted) {
                     PrimaryButton({ manage(DiscoverOperation.Start) }, Modifier.fillMaxWidth(),
                         enabled = verified && !busy && DiscoverOperation.Start.applicable(current)) { Text("Restore app") }
+                    DiscoverSecondary("Your data is preserved.")
                 } else if (current?.state?.installable == true) {
                     PrimaryButton(onClick = {
                         validation = null
@@ -384,34 +387,26 @@ internal fun DiscoverScreen(
                     PrimaryButton({ show("progress") }) { Text("View status") }
                 }
 
-                ShadedCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("About this app", style = MaterialTheme.typography.titleMedium)
-                        Text(immich.description, style = MaterialTheme.typography.bodyMedium)
-                        Text("Features", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleSmall)
-                        immich.features.forEach { DiscoverSecondary("• $it") }
-                    }
-                }
+                AppDescription(immichDescription, immich.description, immich.features)
 
-                if (current != null && current.jobId.isNotBlank() &&
-                    current.state in setOf(DiscoverState.Ready, DiscoverState.Stopped, DiscoverState.AccessRequired, DiscoverState.Deleted)
-                ) {
-                    val operations = DiscoverOperation.entries.filter { operation ->
-                        operation != DiscoverOperation.Start && operation.applicable(current) ||
-                            operation == DiscoverOperation.Start && current.state == DiscoverState.Stopped
+                val operations = current?.takeIf { it.jobId.isNotBlank() }?.let { installed ->
+                    listOf(DiscoverOperation.Restart, DiscoverOperation.Stop, DiscoverOperation.Start,
+                        DiscoverOperation.Delete, DiscoverOperation.Purge).filter { operation ->
+                        operation.applicable(installed) &&
+                            (operation != DiscoverOperation.Start || installed.state == DiscoverState.Stopped)
                     }
+                }.orEmpty()
+                if (operations.isNotEmpty()) {
                     ShadedCard(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(horizontal = 12.dp).padding(top = 12.dp)) {
+                        Column(Modifier.padding(horizontal = 12.dp).padding(top = 10.dp)) {
                             Text("Manage app", style = MaterialTheme.typography.titleMedium)
-                            operations.forEach { operation ->
-                                DiscoverManageRow(operation.label, verified && !busy && operation.applicable(current),
+                            operations.forEachIndexed { index, operation ->
+                                if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                DiscoverManageRow(operation.label, verified && !busy,
                                     destructive = operation == DiscoverOperation.Purge) {
                                     if (operation == DiscoverOperation.Start) manage(operation) else confirmOperation = operation
                                 }
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             }
-                            if (current.state == DiscoverState.Deleted) DiscoverSecondary(current.message)
-                            else DiscoverManageRow("View containers", enabled = true, onClick = onPodman)
                         }
                     }
                 }

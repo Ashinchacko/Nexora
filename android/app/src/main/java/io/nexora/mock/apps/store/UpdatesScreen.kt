@@ -53,12 +53,8 @@ fun UpdatesScreen(
         ) {
             if (rows.isEmpty()) {
                 item(key = "empty-updates") {
-                    AppEmptyState(
-                        title = "You're up to date",
-                        message = "No updates are available right now.",
-                        icon = null,
-                        modifier = Modifier.animateItem(NexoraMotion.spec(NexoraMotion.Fast), NexoraMotion.placement, NexoraMotion.spec(NexoraMotion.Fast))
-                    )
+                    AppsCurrentNotice(Modifier.animateItem(NexoraMotion.spec(NexoraMotion.Fast),
+                        NexoraMotion.placement, NexoraMotion.spec(NexoraMotion.Fast)))
                 }
             } else {
                 item(key = "update-summary") {

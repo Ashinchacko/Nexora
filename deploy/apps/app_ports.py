@@ -1,5 +1,6 @@
 """Persistent localhost port reservations for the enrolled rootless app owner."""
 
+import errno
 import json
 from pathlib import Path
 import re
@@ -103,8 +104,10 @@ def available(port):
             guard.bind(("127.0.0.1", port))
             guard.listen(1)
         return True
-    except OSError:
-        return False
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            return False
+        raise Blocked("The server could not test the Immich loopback address.") from None
 
 
 def busy_message(port):
@@ -117,7 +120,7 @@ def busy_message(port):
     except Blocked:
         owners = set()
     owner = f" ({', '.join(sorted(owners))})" if owners else ""
-    return f"The Immich port is busy at {endpoint}{owner}. Stop or reconfigure the service using that address, then retry."
+    return f"The Immich port is busy at {endpoint}{owner}. An unrelated service may be using this address. Review its published port, then retry; Nexora keeps your saved address."
 
 
 def pick(mapping):
@@ -168,6 +171,19 @@ def check(home, job_id, port, own_container=False, *, repair_missing=False):
         if job_id not in mapping:
             mapping[job_id] = port
             save(path, {"version": 1, "ports": mapping})
+
+
+def reconcile(home, job_id, port):
+    """Use only after verifying the sole durable Immich deployment and its project."""
+    require(JOB_ID.fullmatch(job_id) and type(port) is int and port in PORTS and port not in SERVICE_PORTS,
+            "The verified deployment has an unsupported port assignment.")
+    path = registry(home)
+    with lock(path.with_suffix(".lock"), wait=True):
+        mapping = reservations(path)
+        revised = {owner: assigned for owner, assigned in mapping.items() if assigned != port}
+        revised[job_id] = port
+        if mapping != revised:
+            save(path, {"version": 1, "ports": revised})
 
 
 def release(home, job_id, port):

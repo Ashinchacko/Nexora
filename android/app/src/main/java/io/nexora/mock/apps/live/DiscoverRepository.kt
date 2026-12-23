@@ -61,7 +61,7 @@ internal enum class DiscoverOperation(val action: String, val label: String) {
     Purge("delete-data", "Delete app and data");
 
     fun applicable(snapshot: DiscoverSnapshot): Boolean = when (this) {
-        Start -> snapshot.state in setOf(DiscoverState.Stopped, DiscoverState.Deleted) && snapshot.startBlocked == null
+        Start -> snapshot.state in setOf(DiscoverState.Stopped, DiscoverState.Deleted)
         Restart, Stop -> snapshot.state in setOf(DiscoverState.Ready, DiscoverState.AccessRequired)
         Delete -> snapshot.canDelete && snapshot.state in setOf(DiscoverState.Ready, DiscoverState.AccessRequired, DiscoverState.Stopped)
         Purge -> snapshot.canPurge && snapshot.state in setOf(DiscoverState.Ready, DiscoverState.AccessRequired,
@@ -233,19 +233,27 @@ internal class DiscoverRepository(private val request: suspend (JSONObject) -> J
 }
 
 internal data class DiscoverRelease(val state: String, val version: String?, val url: String?,
-    val notes: String, val message: String?, val checkedAt: Long?) {
+    val notes: String, val message: String?, val checkedAt: Long?, val installedVersion: String? = null) {
     companion object {
         fun decode(value: JSONObject): DiscoverRelease {
             val state = value.optString("state")
             val version = value.optString("version").takeIf(stableImmichVersion::matches)
             val url = version?.let(::immichReleaseUrl)?.takeIf { it == value.optString("url") }
-            if (!value.optBoolean("ok") || state !in setOf("available", "blocked", "current", "not_installed", "unavailable") ||
+            val message = value.optString("message").take(400).takeIf(String::isNotBlank)
+            if (!value.optBoolean("ok")) {
+                val detail = if (message == "Unknown action or deployment.")
+                    "This server has an older Discover helper. Run Nexora Update or Repair on the server."
+                else message ?: "The server did not complete the update check."
+                return DiscoverRelease("unavailable", null, null, "", detail, null)
+            }
+            if (state !in setOf("available", "blocked", "current", "not_installed", "unavailable") ||
                 state in setOf("available", "blocked", "current") && url == null) {
                 return DiscoverRelease("unavailable", null, null, "", "The app update check is unavailable.", null)
             }
             return DiscoverRelease(state, version, url, value.optString("notes").take(12000),
-                value.optString("message").take(400).takeIf(String::isNotBlank),
-                value.optLong("checkedAt", 0L).takeIf { it in 1..253_402_300_799 })
+                message,
+                value.optLong("checkedAt", 0L).takeIf { it in 1..253_402_300_799 },
+                value.optString("installedVersion").takeIf(stableImmichVersion::matches))
         }
     }
 }
