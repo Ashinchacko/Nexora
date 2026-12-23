@@ -407,6 +407,13 @@ internal class SshTransport(context: Context) {
         }
     }
 
+    fun discoverStorageAuthorize(
+        pairing: Pairing, drive: String, attempt: SshConnectAttempt, allowed: () -> Boolean,
+        onPassword: () -> CharArray?,
+    ): String = sudoAuthorization(pairing, attempt, allowed, onPassword) { prompt ->
+        discoverStorageAuthorizationCommand(drive, prompt)
+    }
+
     fun discoverRequest(
         pairing: Pairing,
         request: ByteArray,
@@ -674,4 +681,10 @@ internal class HostPin(fingerprint: String, private val onStage: (SshStage) -> U
     override fun getKnownHostsRepositoryID() = "Nexora pairing"
     override fun getHostKey(): Array<HostKey> = emptyArray()
     override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
+}
+
+internal fun discoverStorageAuthorizationCommand(drive: String, prompt: String): String {
+    require(Regex("[a-f0-9]{64}").matches(drive))
+    require(Regex("""\[NEXORA_SUDO_[a-f0-9]{32}\]""").matches(prompt))
+    return "/usr/bin/sudo -k -S -p '$prompt' -- /usr/local/libexec/nexora-app-storage $drive"
 }

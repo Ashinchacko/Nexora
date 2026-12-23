@@ -1,5 +1,6 @@
 """Publish a newly formatted, verified Btrfs filesystem at an approved target."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -205,8 +206,27 @@ def _ensure_empty_target(target, *, reuse=False):
     _validate_empty_target(target, protect=True)
 
 
+def _discover_owner():
+    try:
+        fd = os.open("/etc/nexora-apps.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        pool._check(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+                    and info.st_size <= 65536, "Review the Discover enrollment before preparing new storage.")
+        content = json.loads(handle.read(65537))
+    owner = content.get("owner") if isinstance(content, dict) else None
+    if owner is not None:
+        _local_account(owner)
+    return owner
+
+
 def _configure_access(target, fsid, root, mount_id, account):
-    uid, gid = _local_account(account)
+    discover_owner = _discover_owner()
+    entries = [("data", account)]
+    if discover_owner is not None and discover_owner != account:
+        entries.append(("app-data", discover_owner))
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     descriptor = os.open(target, flags)
     try:
@@ -215,16 +235,18 @@ def _configure_access(target, fsid, root, mount_id, account):
                     and _fd_mount_id(descriptor) == int(mount_id) and info.st_uid == 0
                     and not info.st_mode & 0o022, "Storage mount switched before access setup.")
         os.fchmod(descriptor, 0o755)
-        os.mkdir("data", 0o700, dir_fd=descriptor)
-        directory = os.open("data", flags, dir_fd=descriptor)
-        try:
-            pool._check(_fd_mount_id(directory) == int(mount_id), "Storage data directory changed.")
-            os.fchown(directory, uid, gid)
-            identity = os.fstat(directory)
-        finally:
-            os.close(directory)
-        run("runuser", "-u", account, "--", "/usr/bin/python3", "-I", "-B", "-c", PROBE,
-            str(target / "data"), str(identity.st_dev), str(identity.st_ino))
+        for folder, owner in entries:
+            uid, gid = _local_account(owner)
+            os.mkdir(folder, 0o700, dir_fd=descriptor)
+            directory = os.open(folder, flags, dir_fd=descriptor)
+            try:
+                pool._check(_fd_mount_id(directory) == int(mount_id), "Storage data directory changed.")
+                os.fchown(directory, uid, gid)
+                identity = os.fstat(directory)
+            finally:
+                os.close(directory)
+            run("runuser", "-u", owner, "--", "/usr/bin/python3", "-I", "-B", "-c", PROBE,
+                str(target / folder), str(identity.st_dev), str(identity.st_ino))
         pool._check(pool._mounted(target, fsid, root) == mount_id, "Storage mount switched during access verification.")
     finally:
         os.close(descriptor)

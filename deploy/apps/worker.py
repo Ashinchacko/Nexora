@@ -8,14 +8,17 @@ import pwd
 import re
 import stat
 import sys
+import tempfile
 import time
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app_common import Blocked, atomic_write, lock, private_dir, read_file, require, run, save
+import app_cancel as cancellation
 import app_runtime as runtime
 import app_storage as storage
 import app_ports
+import app_permissions
 import app_releases
 import immich
 
@@ -102,6 +105,7 @@ class Worker:
         self.project = self.folder / "project"
         private_dir(self.folder)
         self.job_file = self.folder / "job.json"
+        self.cancel_file = self.folder / "cancel.json"
 
     def load(self):
         try:
@@ -122,7 +126,7 @@ class Worker:
         if state == "queued":
             job["operationStartedAt"] = now
             job.pop("operationFinishedAt", None)
-        elif state in AVAILABLE | {"stopped", "failed", "deleted", "purged"}:
+        elif state in AVAILABLE | {"stopped", "failed", "deleted", "purged", "cancelled", "cleanup_failed"}:
             job["operationFinishedAt"] = now
             if state in AVAILABLE:
                 job.setdefault("completedAt", now)
@@ -179,6 +183,7 @@ class Worker:
         if job:
             action = job.get("action")
             public["operation"] = {"autostart": "start", "delete": "remove", "delete-data": "delete"}.get(action, action)
+            public["canCancel"] = cancellation.install_in_progress(job) and job["state"] != "cancelling"
             public["canDelete"] = bool(job.get("registered") and job["config"].get("layout") == 2)
             public["canPurge"] = bool(job["config"].get("layout") == 2 and
                                       (job.get("registered") or job["state"] == "deleted"))
@@ -191,7 +196,7 @@ class Worker:
                     manualUpdate=installed is not None and installed < app_releases.version(immich.VERSION)) | public
 
     def status(self, job):
-        if not job or job["state"] == "purged":
+        if not job or job["state"] in {"purged", "cancelled"}:
             roots = self.roots()
             checks, ml = self.checks(None, roots)
             result = self.response(job, roots=roots, checks=checks, ml=ml)
@@ -199,6 +204,11 @@ class Worker:
                 if check["name"] == "Existing installation":
                     result.update(state="unmanaged", message=check["message"])
             return result
+        if cancellation.intent(self.cancel_file) == job["jobId"]:
+            if job["state"] != "cleanup_failed":
+                job = job | dict(state="cancelling", stage="cancel",
+                                 message="Cancelling installation and removing its dedicated resources.")
+            return self.response(job)
         url = ""
         if job["state"] in ACTIVE and time.time() - job["updatedAt"] > 15:
             unit = job.get("unit", runtime.INSTALL)
@@ -230,19 +240,22 @@ class Worker:
     def request(self, payload):
         require(type(payload) is dict, "Invalid request.")
         action = payload.pop("action", None)
+        if action == "cancel":
+            return self.cancel(payload)
         if action == "status" and not payload:
             return self.status(self.load())
         if action == "release" and set(payload) == {"refresh"} and type(payload["refresh"]) is bool:
             job = self.load()
-            if not job or job["state"] in {"deleted", "purged"}:
+            if not job or job["state"] in {"deleted", "purged", "cancelled", "cancelling", "cleanup_failed"}:
                 return {"ok": True, "state": "not_installed"}
             with lock(self.folder / "release.lock", wait=True):
                 release = app_releases.get(self.folder / "release.json", refresh=payload["refresh"])
             return {"ok": True, "installedVersion": job["version"], **app_releases.project_status(job, release)}
         with lock(self.folder / "admission.lock"):
+            require(cancellation.intent(self.cancel_file) is None, "Wait for installation cleanup to finish.")
             job = self.load()
             if action in {"install", "preflight"}:
-                require(not job or job["state"] == "purged", "An Immich deployment already exists. Refresh its status.")
+                require(not job or job["state"] in {"purged", "cancelled"}, "An Immich deployment already exists. Refresh its status.")
                 require(set(payload) == {"drive"} and isinstance(payload["drive"], str)
                         and re.fullmatch("[a-f0-9]{64}", payload["drive"]), "Select one installation drive.")
                 roots = self.roots()
@@ -266,7 +279,7 @@ class Worker:
                 config["port"] = app_ports.reserve(self.home, job_id)
                 job = dict(jobId=job_id, config=config, version=immich.VERSION, registered=False,
                            owner=self.policy["owner"], application="immich", startedAt=int(time.time()),
-                           service=runtime.SERVICE)
+                           service=runtime.SERVICE, storagePreparationStarted=False)
             elif action == "delete-data":
                 require(job and payload == {"jobId": job["jobId"], "confirmation": "DELETE IMMICH"}
                         and job["config"].get("layout") == 2 and not job.get("upgradeUnconfirmed"),
@@ -316,10 +329,75 @@ class Worker:
             try:
                 run("/usr/bin/systemd-run", "--user", "--quiet", "--collect",
                     "--unit=" + runtime.INSTALL, "--property=UMask=0077",
+                    "--property=KillMode=control-group", "--property=TimeoutStopSec=15s",
                     runtime.ENTRY, "work", job["jobId"])
             except Blocked as exc:
                 self.record(job, "failed", "queued", failure(exc))
             return self.response(job)
+
+    def cancel(self, payload):
+        with lock(self.folder / "cancel.lock", wait=True):
+            job = self.load()
+            require(job and payload == {"jobId": job["jobId"]}, "The requested installation could not be verified.")
+            if job["state"] == "cancelled":
+                return self.status(job)
+            require(cancellation.install_in_progress(job), cancellation.LIMIT)
+            pending = cancellation.intent(self.cancel_file)
+            require(pending is None or pending == job["jobId"], "An earlier cleanup must finish first.")
+            if pending is None:
+                save(self.cancel_file, {"jobId": job["jobId"]})
+        try:
+            run("/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--no-block",
+                "--unit=" + cancellation.CLEANUP, "--property=UMask=0077",
+                "--property=RuntimeMaxSec=20min", runtime.ENTRY, "resume-cleanup")
+        except Blocked:
+            # Recovery timer reopens the durable intent even if SSH or the
+            # transient unit submission disappeared before acknowledgement.
+            pass
+        return self.response(job | dict(state="cancelling", stage="cancel",
+                            message="Cancelling installation and removing its dedicated resources."))
+
+    def resume_cleanup(self):
+        with lock(self.folder / "cleanup.lock", wait=True):
+            pending = cancellation.intent(self.cancel_file)
+            if pending is None:
+                return
+            job = self.load()
+            require(job and pending == job["jobId"], "The cleanup no longer matches the saved installation.")
+            if job["state"] == "cancelled":
+                cancellation.clear(self.cancel_file)
+                return
+            require(cancellation.install_in_progress(job), cancellation.LIMIT)
+            try:
+                runtime.stop_install_worker(pending)
+                with lock(self.folder / "admission.lock", wait=True), lock(DEPLOY_LOCK, system=True):
+                    job = self.load()
+                    require(job and job["jobId"] == pending and cancellation.install_in_progress(job),
+                            "The installation changed before cancellation.")
+                    self.record(job, "cancelling", "cleanup", "Removing the cancelled installation's resources.")
+                    runtime.remove_cancelled(pending)
+                    runtime.remove_owned_startup(self.home, pending)
+                    if job.get("storagePreparationStarted", True):
+                        project, mount = cancellation.project_path(job["config"], self.roots())
+
+                        def remember_witness(identity):
+                            job["cancellationStorageWitness"] = identity
+                            save(self.job_file, job)
+
+                        cancellation.remove_project(project, mount, job, runtime.PODMAN,
+                                                    HERE / "app_storage.py", remember_witness)
+                    app_ports.release(self.home, pending, job["config"]["port"], strict=True)
+                    job.update(ids={}, registered=False)
+                    self.record(job, "cancelled", "cancelled", "Installation cancelled. Dedicated files and resources were removed.")
+                    cancellation.clear(self.cancel_file)
+            except Exception as exc:
+                # Keep the intent across transient failures and require
+                # successful cleanup before any installation can be admitted.
+                job = self.load()
+                if job and job["jobId"] == pending and cancellation.install_in_progress(job):
+                    message = "Cancellation cleanup could not finish. " + failure(exc)
+                    self.record(job, "cleanup_failed", "cleanup", message)
+                raise
 
     def signatures(self, project):
         return {name: hashlib.sha256(read_file(project / name)).hexdigest()
@@ -350,6 +428,7 @@ class Worker:
 
     def deploy(self, job):
         def stage(key, message):
+            require(cancellation.intent(self.cancel_file) is None, "Installation cancellation was requested.")
             self.record(job, "running", key, message)
         config, action = job["config"], job["action"]
         stage("requirements", "Checking the Linux account, hardware and rootless provider.")
@@ -373,6 +452,8 @@ class Worker:
                     require(check["ok"], check["message"])
             stage("storage", "Verifying the selected mounted filesystems.")
             stage("directories", "Preparing private Immich directories.")
+            job["storagePreparationStarted"] = True
+            save(self.job_file, job)
             with self.guarded(job, create="inodes" not in job) as paths:
                 project = paths.get("config", self.project)
                 private_dir(project)
@@ -411,6 +492,7 @@ class Worker:
                 require(not runtime.containers(job["jobId"]), "Immich containers remain after removal.")
                 job.update(registered=False, ids={})
                 if action == "delete-data":
+                    runtime.remove_owned_startup(self.home, job["jobId"])
                     base = project.parent
                     info = base.lstat()
                     stage("purge", "Deleting the dedicated Immich database, library and settings.")
@@ -448,23 +530,29 @@ class Worker:
                         runtime.wait_stopped(job["jobId"], current, config["port"])
                     app_ports.check(self.home, job["jobId"], config["port"],
                                     own_container=current.get(immich.CONTAINERS["immich-server"], False))
+                stage("storage", "Verifying and repairing per-service storage access.")
+                app_permissions.prepare(config, paths, project, installation=job["jobId"])
                 stage("start", "Starting the reviewed rootless Compose project.")
-                runtime.compose(project, "up", "-d", "--no-recreate")
+                runtime.start_stack(project, job)
             stage("health", "Checking every container, the loopback binding and the Immich ping.")
             job["ids"] = runtime.wait_healthy(job)
             if config.get("layout") == 2:
                 runtime.verify_binds(config, job["ids"], paths)
-            if not job.get("registered"):
-                stage("autostart", "Enabling mount-guarded startup in the user manager.")
-                runtime.enable(self.home)
-                job["registered"] = True
             stage("access", "Verifying restricted HTTPS access over NetBird.")
             url = runtime.access(self.policy)
             if action == "install":
                 stage("cleanup", "Removing any temporary preparation files for this job.")
                 immich.cleanup_preparation(project, job["jobId"])
-            self.record(job, "ready" if url else "access_required", "ready" if url else "access",
-                        "Immich is ready." if url else ACCESS_REQUIRED)
+            # Commit guarded startup and registration atomically with respect
+            # to cancellation admission. A completed app is no longer eligible.
+            with lock(self.folder / "cancel.lock", wait=True):
+                require(cancellation.intent(self.cancel_file) is None, "Installation cancellation was requested.")
+                if not job.get("registered"):
+                    stage("autostart", "Enabling mount-guarded startup in the user manager.")
+                    runtime.enable(self.home, job["jobId"])
+                    job["registered"] = True
+                self.record(job, "ready" if url else "access_required", "ready" if url else "access",
+                            "Immich is ready." if url else ACCESS_REQUIRED)
 
     def upgrade(self, job, paths, current, stage):
         require(not job.get("upgradeUnconfirmed") and job["config"].get("layout") == 2
@@ -482,6 +570,13 @@ class Worker:
         except (ValueError, KeyError, TypeError):
             raise Blocked("The release configuration changed in a way Nexora cannot apply safely. Review the upstream migration instructions.") from None
         project = paths["config"]
+        stage("pull", "Downloading the reviewed update images before stopping the installed app.")
+        with tempfile.TemporaryDirectory(prefix="update-probe-", dir=self.folder) as scratch:
+            reviewed = Path(scratch)
+            atomic_write(reviewed / "compose.yaml", candidate["compose.yaml"].decode("utf-8"))
+            images = app_permissions.reviewed_images(reviewed, job["config"]["ml"])
+            for image in dict.fromkeys(images.values()):
+                run(runtime.PODMAN, "pull", image, timeout=900)
         app_releases.preserve(project, self.folder, job["version"])
         job["retainedVersions"] = sorted(set(job.get("retainedVersions", [])) | {job["version"]})
         job["upgradeUnconfirmed"] = True
@@ -497,7 +592,10 @@ class Worker:
         job["files"] = self.signatures(project)
         save(self.job_file, job)
         runtime.compose(project, "config")
-        runtime.compose(project, "up", "-d", "--no-recreate")
+        stage("storage", "Verifying and repairing per-service storage access for the update.")
+        app_permissions.prepare(job["config"], paths, project, installation=job["jobId"])
+        stage("start", "Starting the reviewed updated Immich project.")
+        runtime.start_stack(project, job)
         stage("health", "Verifying the updated containers, storage and Immich version.")
         job["ids"] = runtime.wait_healthy(job)
         runtime.verify_binds(job["config"], job["ids"], paths)
@@ -512,9 +610,9 @@ class Worker:
     def repair_ports(self):
         with lock(self.folder / "admission.lock"):
             job = self.load()
-            if not job or job["config"].get("layout") != 2:
+            if not job or job["config"].get("layout") != 2 or cancellation.intent(self.cancel_file) is not None:
                 return
-            if job["state"] == "purged":
+            if job["state"] in {"purged", "cancelled"}:
                 app_ports.release(self.home, job["jobId"], job["config"]["port"])
                 return
             if job["state"] in ACTIVE or job.get("upgradeUnconfirmed") or job.get("action") == "delete-data":
@@ -534,6 +632,8 @@ class Worker:
         with lock(self.folder / "admission.lock", wait=True):
             job = self.load()
             require(job, "No Immich deployment is registered.")
+            if cancellation.intent(self.cancel_file) == job["jobId"]:
+                return
             if args == ["autostart"]:
                 require(job.get("registered") and job["state"] not in ACTIVE,
                         "Review the unfinished deployment before automatic startup.")
@@ -546,6 +646,8 @@ class Worker:
                     maintenance()
                     self.deploy(job)
             except Exception as exc:
+                if cancellation.intent(self.cancel_file) == job["jobId"]:
+                    return
                 self.record(job, "failed", job["stage"], failure(exc))
                 raise
 
@@ -573,6 +675,8 @@ def main(args):
             line = sys.stdin.buffer.readline(8193)
             require(0 < len(line) <= 8192, "Invalid request size.")
             print(json.dumps(worker.request(json.loads(line)), separators=(",", ":")))
+        elif args == ["resume-cleanup"]:
+            worker.resume_cleanup()
         elif args == ["repair-ports"]:
             worker.repair_ports()
         else:

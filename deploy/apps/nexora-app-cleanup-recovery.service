@@ -1,0 +1,8 @@
+[Unit]
+Description=Resume pending Nexora application installation cleanup
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/bin/nexora-apps resume-cleanup
+TimeoutStartSec=20min

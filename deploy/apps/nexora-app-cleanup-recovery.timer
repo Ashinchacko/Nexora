@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover interrupted Nexora application installation cleanup
+
+[Timer]
+OnStartupSec=30s
+OnUnitInactiveSec=1min
+Unit=nexora-app-cleanup-recovery.service
+
+[Install]
+WantedBy=timers.target

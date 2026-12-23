@@ -186,10 +186,12 @@ def reconcile(home, job_id, port):
             save(path, {"version": 1, "ports": revised})
 
 
-def release(home, job_id, port):
+def release(home, job_id, port, *, strict=False):
     path = registry(home)
     with lock(path.with_suffix(".lock"), wait=True):
         mapping = reservations(path)
+        if strict:
+            require(mapping.get(job_id, port) == port, "The cancelled installation’s port reservation changed.")
         if mapping.get(job_id) == port:
             del mapping[job_id]
             save(path, {"version": 1, "ports": mapping})

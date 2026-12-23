@@ -69,6 +69,8 @@ def containers(job_id=""):
     found = {}
     for row in rows:
         labels = row.get("Labels") or {}
+        if labels.get("io.nexora.temporary") == "storage-check" and labels.get("io.nexora.installation") == job_id:
+            continue
         names = set(row["Names"] or [])
         ours = names.intersection(immich.CONTAINERS.values())
         projects = {labels[key] for key in ("io.podman.compose.project", "com.docker.compose.project") if labels.get(key)}
@@ -89,10 +91,86 @@ def containers(job_id=""):
     return found
 
 
+def stop_install_worker(job_id):
+    state = run(*SYSTEMCTL, "show", "--property=ActiveState", "--value", INSTALL)
+    if state in {"inactive", "failed"}:
+        return
+    command = run(*SYSTEMCTL, "show", "--property=ExecStart", "--value", INSTALL)
+    require(f"path={ENTRY} ;" in command and f"argv[]={ENTRY} work {job_id} ;" in command,
+            "The active installation worker does not match the cancelled job.")
+    run(*SYSTEMCTL, "stop", INSTALL, timeout=45)
+    require(run(*SYSTEMCTL, "show", "--property=ActiveState", "--value", INSTALL) in {"inactive", "failed"},
+            "The cancelled installation worker has not stopped.")
+
+
+def labelled_resources(resource, job_id):
+    flags = ("--no-trunc",) if resource == "network" else ()
+    rows = json.loads(run(PODMAN, resource, "ls", *flags, "--format", "json"))
+    result = []
+    for row in rows or []:
+        labels = row.get("Labels") or row.get("labels") or {}
+        if labels.get("io.nexora.installation") != job_id or labels.get("io.nexora.app") != "immich":
+            continue
+        identifier = ((row.get("ID") or row.get("id")) if resource == "network"
+                      else (row.get("Name") or row.get("name")))
+        require(isinstance(identifier, str) and re.fullmatch(
+            "[a-f0-9]{64}" if resource == "network" else "[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", identifier),
+            "A dedicated installation resource has an unexpected identity.")
+        result.append(identifier)
+    return result
+
+
+def cancelled_probes(job_id):
+    rows = json.loads(run(PODMAN, "ps", "--all", "--no-trunc", "--format", "json",
+                          "--filter", f"label=io.nexora.installation={job_id}",
+                          "--filter", "label=io.nexora.temporary=storage-check"))
+    probes = []
+    for row in rows or []:
+        labels = row.get("Labels") or {}
+        if labels.get("io.nexora.installation") != job_id or labels.get("io.nexora.temporary") != "storage-check":
+            continue
+        identifier = row.get("Id") or row.get("ID", "")
+        require(re.fullmatch("[a-f0-9]{64}", identifier), "A cancelled storage probe has an unexpected identity.")
+        probes.append(identifier)
+    return probes
+
+
+def remove_cancelled(job_id):
+    probes = cancelled_probes(job_id)
+    if probes:
+        # These specifically labelled, disposable probes have no shared or
+        # anonymous volumes and can be stopped by removing their exact IDs.
+        run(PODMAN, "container", "rm", "--ignore", "--force", "--time", "2", *probes, timeout=25)
+    require(not cancelled_probes(job_id), "Some cancelled storage probes remain.")
+    current = containers(job_id)
+    if current:
+        # Compose records the web container as a dependent of its backing
+        # services. Remove it first, then remove each verified dependency by ID.
+        names = ("immich-server", "immich-machine-learning", "redis", "database")
+        for name in (immich.CONTAINERS[key] for key in names):
+            if name not in current:
+                continue
+            require(containers(job_id) == current, "The cancelled installation's container identities changed.")
+            identifier = current[name]
+            state = run(PODMAN, "inspect", "--type", "container", "--format", "{{.State.Running}}", identifier)
+            require(state in {"true", "false"}, "Could not verify the cancelled installation's container state.")
+            if state == "true":
+                run(PODMAN, "container", "stop", "--time", "10", identifier, timeout=35)
+            # --volumes includes only anonymous container volumes, not named or bind mounts.
+            run(PODMAN, "container", "rm", "--volumes", identifier, timeout=35)
+            del current[name]
+    require(not containers(job_id), "Some cancelled installation containers remain.")
+    for resource in ("volume", "network"):
+        resources = labelled_resources(resource, job_id)
+        if resources:
+            run(PODMAN, resource, "rm", *resources, timeout=35)
+        require(not labelled_resources(resource, job_id), f"Some dedicated installation {resource}s remain.")
+
+
 def compose(project, *args):
     try:
         run(PODMAN, "compose", "-p", immich.PROJECT_NAME, "-f", "compose.yaml", *args,
-            timeout=3600, cwd=project, output=subprocess.DEVNULL)
+            timeout=3600 if args[0] == "pull" else 180 if args[0] == "up" else 90, cwd=project, output=subprocess.DEVNULL)
     except Blocked:
         messages = {
             "config": "The installed Podman Compose provider rejected the reviewed configuration.",
@@ -168,19 +246,71 @@ def wait_stopped(job_id, current, port):
         time.sleep(0.5)
 
 
+DEPENDENCY_CHECKS = {
+    "database": ("PostgreSQL", ("pg_isready", "-h", "127.0.0.1", "-p", "5432", "-q"), ""),
+    "redis": ("Valkey", ("redis-cli", "ping"), "PONG"),
+    "immich-machine-learning": ("Machine learning", ("python3", "-c",
+        "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:3003/ping', timeout=2).read().decode())"), "pong"),
+}
+
+
+def dependency_ready(service, identifier):
+    _, command, expected = DEPENDENCY_CHECKS[service]
+    try:
+        return run(PODMAN, "exec", identifier, *command, timeout=5) == expected
+    except Blocked:
+        return False
+
+
 def healthy(job, current):
     config = job["config"]
     expected = {immich.CONTAINERS[s] for s in immich.services(config["ml"])}
     if set(current) != expected:
         return False
-    # Avoid raw inspection output containing .env and other sensitive details.
-    running = run(PODMAN, "ps", "--no-trunc", "--filter", "status=running",
-                  "--filter", "health=healthy", "--format", "{{.ID}}").splitlines()
+    # Some OCI image imports omit the image's built-in healthcheck.
+    # Honor configured checks and prove dependency access when absent.
+    running = set(run(PODMAN, "ps", "--no-trunc", "--filter", "status=running",
+                      "--format", "{{.ID}}").splitlines())
     if not set(current.values()).issubset(running):
         return False
+    states = run(PODMAN, "inspect", "--type", "container", "--format",
+                 "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", *current.values()).split("\n")
+    if len(states) != len(current):
+        return False
+    checks = dict(zip(current, states))
+    for service in immich.services(config["ml"]):
+        name = immich.CONTAINERS[service]
+        if checks[name] not in {"healthy", "none", ""}:
+            return False
+        if checks[name] != "healthy" and service in DEPENDENCY_CHECKS and not dependency_ready(service, current[name]):
+            return False
     port = config["port"]
     bound = run(PODMAN, "port", current[immich.CONTAINERS["immich-server"]], "2283/tcp")
     return bound == f"127.0.0.1:{port}" and ping(HTTPConnection("127.0.0.1", port, timeout=3))
+
+
+def start_stack(project, job):
+    # The upstream Compose file orders container starts, but PostgreSQL
+    # initializes its cluster before accepting TCP clients.
+    compose(project, "up", "-d", "--no-recreate", "database", "redis")
+    pending = {"database", "redis"}
+    deadline = time.monotonic() + 90
+    while pending:
+        current = containers(job["jobId"])
+        for service in tuple(pending):
+            label = DEPENDENCY_CHECKS[service][0]
+            identifier = current.get(immich.CONTAINERS[service])
+            require(identifier, f"{label} container is missing after startup.")
+            state = run(PODMAN, "inspect", "--type", "container", "--format", "{{.State.Status}}", identifier)
+            require(state == "running", f"{label} stopped during startup. Check the container and its storage access.")
+            if dependency_ready(service, identifier):
+                pending.remove(service)
+        if pending:
+            require(time.monotonic() < deadline,
+                    f"{', '.join(DEPENDENCY_CHECKS[service][0] for service in sorted(pending))} did not become ready. "
+                    "Review the service status in Podman and retry.")
+            time.sleep(1)
+    compose(project, "up", "-d", "--no-recreate")
 
 
 def wait_healthy(job):
@@ -189,6 +319,18 @@ def wait_healthy(job):
         current = containers(job["jobId"])
         if healthy(job, current):
             return current
+        if current:
+            # Guarded deployments use restart: no. A terminal service state
+            # cannot spontaneously heal during this attempt.
+            states = run(PODMAN, "inspect", "--type", "container", "--format",
+                         "{{.State.Status}}", *current.values()).splitlines()
+            if len(states) == len(current):
+                for name, state in zip(current, states):
+                    if state not in {"stopped", "exited", "dead"}:
+                        continue
+                    if name == immich.CONTAINERS["database"]:
+                        raise Blocked("PostgreSQL stopped during startup. Check the database service and its storage access.")
+                    raise Blocked("An Immich service stopped during startup. Review its status in Podman.")
         time.sleep(3)
     current = containers(job["jobId"])
     database = current.get(immich.CONTAINERS["database"])
@@ -253,17 +395,23 @@ WantedBy=default.target
     return {SERVICE: base}
 
 
-def enable(home):
+def owned_unit_text(job_id):
+    require(re.fullmatch("[a-f0-9]{32}", job_id), "Invalid application installation identifier.")
+    return "# Nexora installation " + job_id + "\n" + unit_files()[SERVICE]
+
+
+def enable(home, job_id):
     folder = home / ".config/systemd/user"
     require(folder.resolve() == folder, "Review the user systemd directory.")
     folder.mkdir(parents=True, exist_ok=True)
-    for name, text in unit_files().items():
-        path = folder / name
-        if os.path.lexists(path):
-            require(not path.is_symlink() and path.is_file() and path.read_text() == text,
-                    "A conflicting user unit already exists. Review the host configuration.")
-        else:
-            atomic_write(path, text)
+    path = folder / SERVICE
+    tagged = owned_unit_text(job_id)
+    if os.path.lexists(path):
+        require(not path.is_symlink() and path.is_file()
+                and path.read_text() in {unit_files()[SERVICE], tagged},
+                "A conflicting user unit already exists. Review the host configuration.")
+    else:
+        atomic_write(path, tagged)
     run(*SYSTEMCTL, "daemon-reload")
     run(*SYSTEMCTL, "enable", SERVICE)
     require(run(*SYSTEMCTL, "is-enabled", SERVICE) == "enabled", "Enable guarded Immich startup.")
@@ -271,8 +419,32 @@ def enable(home):
 
 def disable(home):
     path = home / ".config/systemd/user" / SERVICE
-    require(path.resolve() == path and path.is_file() and path.read_text() == unit_files()[SERVICE],
+    require(path.resolve() == path and path.is_file(),
+            "The recorded Immich startup unit changed. Review it before removing the app.")
+    content = path.read_text()
+    marker, _, untagged = content.partition("\n")
+    require(content == unit_files()[SERVICE] or re.fullmatch("# Nexora installation [a-f0-9]{32}", marker)
+            and untagged == unit_files()[SERVICE],
             "The recorded Immich startup unit changed. Review it before removing the app.")
     run(*SYSTEMCTL, "disable", SERVICE)
     require(run(*SYSTEMCTL, "show", "--property=UnitFileState", "--value", SERVICE) == "disabled",
             "Guarded Immich startup could not be disabled.")
+
+
+def remove_owned_startup(home, job_id):
+    path = home / ".config/systemd/user" / SERVICE
+    if not path.resolve() == path or not path.is_file() or path.read_text() != owned_unit_text(job_id):
+        return
+    # A tagged unit could have been created just before the worker was killed,
+    # leaving no completed registration record. Older and foreign units stay.
+    witness = path.lstat()
+    disable(home)
+    require(os.path.samestat(witness, path.lstat()) and path.read_text() == owned_unit_text(job_id),
+            "The dedicated startup unit changed during cleanup.")
+    path.unlink()
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    run(*SYSTEMCTL, "daemon-reload")

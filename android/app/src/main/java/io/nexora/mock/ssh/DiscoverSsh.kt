@@ -3,15 +3,57 @@ package io.nexora.mock.ssh
 import android.content.Context
 import io.nexora.mock.auth.Pairing
 import java.io.IOException
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 internal class DiscoverSsh(context: Context) {
     private val transport = SshTransport(context.applicationContext)
+
+    suspend fun prepareStorage(
+        pairing: Pairing, drive: String, allowed: () -> Boolean, onPassword: suspend () -> CharArray?,
+    ) = withContext(Dispatchers.IO) {
+        suspendCancellableCoroutine<Unit> { continuation ->
+            val attempt = SshConnectAttempt()
+            continuation.invokeOnCancellation { attempt.close() }
+            try {
+                val response = JSONObject(transport.discoverStorageAuthorize(pairing, drive, attempt, allowed) {
+                    runBlocking(continuation.context[Job] ?: EmptyCoroutineContext) {
+                        withTimeoutOrNull(95_000) { onPassword() }
+                    }
+                })
+                if (!allowed()) throw IOException("Reconnect before continuing the installation.")
+                if (!response.optBoolean("ok")) {
+                    throw IOException(response.optString("message").take(300)
+                        .ifBlank { "Could not prepare the selected storage. Check the server and retry." })
+                }
+                continuation.resume(Unit)
+            } catch (failure: Exception) {
+                val message = when (failure) {
+                    is SshBackupAuthorizationFailure -> when (failure.kind) {
+                        SshBackupAuthorizationFailure.Kind.CANCELLED -> "Storage authorization was cancelled."
+                        SshBackupAuthorizationFailure.Kind.REJECTED -> "The server rejected the sudo password or access."
+                        SshBackupAuthorizationFailure.Kind.UNAVAILABLE ->
+                            "Run Nexora Update or Repair on the server to enable storage authorization."
+                        SshBackupAuthorizationFailure.Kind.UNCONFIRMED ->
+                            "Storage authorization could not be confirmed. Recheck this drive before retrying."
+                    }
+                    is IOException -> failure.message ?: "The storage authorization service could not be reached."
+                    else -> "The server returned an invalid storage authorization response."
+                }
+                continuation.resumeWithException(IOException(message))
+            } finally {
+                attempt.close()
+            }
+        }
+    }
 
     suspend fun request(pairing: Pairing, request: JSONObject, allowed: () -> Boolean): JSONObject =
         withContext(Dispatchers.IO) {

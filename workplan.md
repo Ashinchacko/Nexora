@@ -18,6 +18,12 @@
 - [x] Verify GitHub release discovery, conditional caching and official release assets from a Linux worker using a disposable deployment record.
 - [ ] Exercise fresh and upgraded Nexora, the real rootless Immich stack through HTTPS, release upgrade, deletion, reinstallation and reboot in a disposable Arch environment.
 
+- [x] Reproduce the PostgreSQL rootless data-directory failure and repair verified service directories using the mapped user discovered from each reviewed image.
+- [x] Prepare private application storage through the enrolled SSH account and refresh the helper during installer maintenance.
+- [x] Persist fresh-install cancellation and retry cleanup of verified job-owned resources through the user manager.
+- [x] Start the four pinned containers in a separate rootless Compose project, register a disposable account, upload and retrieve a test photo, and verify scoped Podman cleanup.
+- [ ] Verify cancellation at each stage on disposable Arch RAID and standalone volumes, with phone disconnection and a worker or host restart.
+
 ## Administrators and notifications
 
 - [x] Migrate legacy credentials and sessions, add single-use administrator invitations, expose registered devices, and guard revocation.

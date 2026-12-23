@@ -1,0 +1,8 @@
+#!/usr/bin/python3 -I
+"""Prepare one reviewed, enrolled owner's private directory on a data mount."""
+import sys
+
+sys.path.insert(0, "/usr/local/lib/nexora/apps")
+from app_mount_prepare import main
+
+sys.exit(main(sys.argv[1:]))

@@ -19,8 +19,9 @@ netbird_ip=$2
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd -- "$source_dir/../.." && pwd -P)
 entry=$(/usr/bin/getent -s files passwd "$owner") || fail 'The paired account does not exist.'
-IFS=: read -r login _ uid _ _ user_home shell <<< "$entry"
-[[ $login == "$owner" && $uid =~ ^[1-9][0-9]*$ && $uid -ge 1000 && $uid -ne 65534 && $user_home == /* && $user_home != / &&
+IFS=: read -r login _ uid gid _ user_home shell <<< "$entry"
+[[ $login == "$owner" && $uid =~ ^[1-9][0-9]*$ && $uid -ge 1000 && $uid -ne 65534 &&
+    $gid =~ ^[1-9][0-9]*$ && $user_home == /* && $user_home != / &&
     -d $user_home && ! -L $user_home && $(stat -c %u -- "$user_home") == "$uid" &&
     $shell != */nologin && $shell != */false ]] || fail 'The paired account or its home directory cannot be used.'
 for file in /etc/subuid /etc/subgid; do
@@ -69,6 +70,15 @@ as_owner /usr/bin/systemctl --user show-environment > /dev/null ||
 rootless=$(as_owner /usr/bin/podman info --format '{{.Host.Security.Rootless}}') ||
     fail 'Podman could not initialize for the paired account.'
 [[ $rootless == true ]] || fail 'The paired account did not initialize rootless Podman.'
+verify_namespace() {
+    local map_file=$1 host_id=$2 table
+    table=$(as_owner /usr/bin/podman unshare /usr/bin/cat "$map_file") || return 1
+    awk -v host="$host_id" 'NF == 3 && $1 == 0 && $2 == host && $3 == 1 { owner=1 }
+        NF == 3 && $1 > 0 && $2 > 0 && $3 > 0 { subordinate=1 }
+        END { exit !(owner && subordinate) }' <<< "$table"
+}
+verify_namespace /proc/self/uid_map "$uid" && verify_namespace /proc/self/gid_map "$gid" ||
+    fail 'Podman cannot map the enrolled account and subordinate UID and GID ranges.'
 compose_version=$(as_owner /usr/bin/env PODMAN_COMPOSE_PROVIDER=/usr/bin/podman-compose /usr/bin/podman compose version) ||
     fail 'The rootless Podman Compose provider could not be verified.'
 compose_pattern='^podman-compose version ([0-9]+)\.([0-9]+)\.([0-9]+)'
@@ -157,6 +167,17 @@ for asset in "${catalog[@]}"; do
     replace_file "$asset" "$lib/catalog/immich/${asset##*/}" 0644
 done
 replace_file "$source_dir/nexora-apps" "$bin" 0755
+secure_directory /usr/local/libexec
+replace_file "$repo/deploy/storage/storage_access.py" "$lib/app_mount_access.py" 0644
+replace_file "$source_dir/nexora-app-storage" /usr/local/libexec/nexora-app-storage 0755
+secure_directory /etc/systemd/user
+for unit in nexora-app-cleanup-recovery.service nexora-app-cleanup-recovery.timer; do
+    replace_file "$source_dir/$unit" "/etc/systemd/user/$unit" 0644
+done
+as_owner /usr/bin/systemctl --user daemon-reload
+as_owner /usr/bin/systemctl --user enable --now nexora-app-cleanup-recovery.timer
+as_owner /usr/bin/systemctl --user is-active --quiet nexora-app-cleanup-recovery.timer ||
+    fail 'The Discover cleanup recovery timer did not start.'
 
 repair_saved_ports() {
     # The worker acquires admission and deployment locks in that order.

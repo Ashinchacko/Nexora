@@ -208,11 +208,45 @@ class HostTest(Fixture):
         run = self.stub(runtime, "run")
         ping = self.stub(runtime, "ping", return_value=True)
         states = "\n".join(self.ids.values())
-        run.side_effect = [states, "0.0.0.0:2283", "running unhealthy", states, "127.0.0.1:2283"]
+        healthy = "\n".join("healthy" for _ in self.ids)
+        run.side_effect = [states, healthy, "0.0.0.0:2283", "not running",
+                           states, healthy, "127.0.0.1:2283"]
         self.assertFalse(runtime.healthy(self.job, self.ids))
         self.assertFalse(runtime.healthy(self.job, self.ids))
         self.assertTrue(runtime.healthy(self.job, self.ids))
         ping.assert_called_once()
+
+    def test_missing_image_healthcheck_requires_direct_probe(self):
+        run = self.stub(runtime, "run")
+        ready = self.stub(runtime, "dependency_ready", return_value=False)
+        self.stub(runtime, "ping", return_value=True)
+        states = "\n".join(self.ids.values())
+        database = runtime.immich.CONTAINERS["database"]
+        probes = "\n".join("none" if name == database else "healthy" for name in self.ids)
+        run.side_effect = [states, probes, states, probes, "127.0.0.1:2283"]
+        self.assertFalse(runtime.healthy(self.job, self.ids))
+        ready.return_value = True
+        self.assertTrue(runtime.healthy(self.job, self.ids))
+        ready.assert_called_with("database", self.ids[database])
+
+    def test_starts_frontend_only_after_database_and_cache_answer(self):
+        compose = self.stub(runtime, "compose")
+        self.stub(runtime, "containers", return_value=self.ids)
+        self.stub(runtime, "run", return_value="running")
+        self.stub(runtime.time, "sleep")
+        database_polls = []
+        def ready(service, identifier):
+            if service == "database":
+                database_polls.append(identifier)
+                self.assertEqual(compose.call_count, 1)
+                return len(database_polls) == 2
+            return True
+        self.stub(runtime, "dependency_ready", side_effect=ready)
+        runtime.start_stack(self.home, self.job)
+        self.assertEqual([call.args[1:] for call in compose.call_args_list],
+                         [("up", "-d", "--no-recreate", "database", "redis"),
+                          ("up", "-d", "--no-recreate")])
+
 
 
 if __name__ == "__main__":

@@ -292,8 +292,10 @@ internal fun NexoraApp(
     val currentDiscoverAccess by rememberUpdatedState(allowTerminal)
     val discover = remember(discoverSsh, auth.session.id, connection.pairing) {
         val pairing = connection.pairing
-        pairing.ssh?.let {
-            DiscoverRepository { request ->
+        pairing.ssh?.let { target ->
+            DiscoverRepository(storageAccount = target.username, authorizeStorage = { drive, onPassword ->
+                discoverSsh.prepareStorage(pairing, drive, { currentDiscoverAccess() }, onPassword)
+            }) { request ->
                 val response = discoverSsh.request(pairing, request) { currentDiscoverAccess() }
                 if (request.optString("action") == "status" && response.optBoolean("ok") &&
                     response.optString("state") in setOf("access_required", "ready")) {

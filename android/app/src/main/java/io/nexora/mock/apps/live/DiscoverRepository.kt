@@ -11,6 +11,9 @@ internal enum class DiscoverState(val label: String) {
     Idle("Available"),
     Queued("Queued"),
     Running("In progress"),
+    Cancelling("Cancelling installation"),
+    Cancelled("Installation cancelled"),
+    CleanupFailed("Cleanup needs attention"),
     Failed("Failed"),
     AccessRequired("Running locally"),
     Ready("Running"),
@@ -20,14 +23,17 @@ internal enum class DiscoverState(val label: String) {
     Unmanaged("Configuration required"),
     Unknown("Status unavailable");
 
-    val installing: Boolean get() = this == Queued || this == Running
-    val installable: Boolean get() = this == Idle || this == Purged
+    val installing: Boolean get() = this == Queued || this == Running || this == Cancelling
+    val installable: Boolean get() = this == Idle || this == Purged || this == Cancelled
 
     companion object {
         fun decode(value: String): DiscoverState = when (value) {
             "idle" -> Idle
             "queued" -> Queued
             "running" -> Running
+            "cancelling" -> Cancelling
+            "cancelled" -> Cancelled
+            "cleanup_failed" -> CleanupFailed
             "failed" -> Failed
             "access_required" -> AccessRequired
             "ready" -> Ready
@@ -51,6 +57,7 @@ internal data class DiscoverMount(
     val deviceGroup: String,
     val installPath: String? = null,
     val ssd: Boolean? = null,
+    val needsStorageAccess: Boolean = false,
 )
 
 internal enum class DiscoverOperation(val action: String, val label: String) {
@@ -110,9 +117,10 @@ internal data class DiscoverSnapshot(
     val startBlocked: String? = null,
     val canDelete: Boolean = false,
     val canPurge: Boolean = false,
+    val canCancel: Boolean = false,
 ) {
     val lifecycleLabel: String get() {
-        if (!state.installing) return state.label
+        if (!state.installing || state == DiscoverState.Cancelling) return state.label
         return operation?.title ?: when (stage) {
             "directories", "release", "credentials", "validate", "pull" -> "Installing"
             "stop" -> "Stopping"
@@ -150,7 +158,7 @@ internal data class DiscoverSnapshot(
                         mount.optBoolean("database"), mount.optString("raid").take(32),
                         mount.optString("deviceGroup").take(128),
                         mount.optString("installPath").takeIf(::absoluteDiscoverPath),
-                        mount.opt("ssd") as? Boolean)
+                        mount.opt("ssd") as? Boolean, mount.optBoolean("needsStorageAccess"))
                 }.distinctBy(DiscoverMount::id),
                 value.optString("defaultTimezone").takeIf { it in ZoneId.getAvailableZoneIds() } ?: "Etc/UTC",
                 if (value.has("mlSupported") && !value.isNull("mlSupported")) value.optBoolean("mlSupported") else null,
@@ -167,6 +175,7 @@ internal data class DiscoverSnapshot(
                 value.optString("startBlocked").trim().take(240).takeIf(String::isNotEmpty),
                 value.optBoolean("canDelete"),
                 value.optBoolean("canPurge"),
+                value.optBoolean("canCancel"),
             )
         }
     }
@@ -185,14 +194,49 @@ internal data class ImmichSetup(val drive: String) {
     private companion object { val driveId = Regex("[0-9a-f]{64}") }
 }
 
-/** One repository per verified account and pairing. A missing response never replays an install request. */
-internal class DiscoverRepository(private val request: suspend (JSONObject) -> JSONObject) {
+/** One repository per verified account and pairing. Mutations are never replayed automatically. */
+internal class DiscoverRepository(
+    val storageAccount: String? = null,
+    private val authorizeStorage: (suspend (String, suspend () -> CharArray?) -> Unit)? = null,
+    private val request: suspend (JSONObject) -> JSONObject,
+) {
     private val lock = Mutex()
     @Volatile private var cached: DiscoverSnapshot? = null
+    @Volatile private var cancellationAwaitingStatus: String? = null
 
     fun cached(): DiscoverSnapshot? = cached
 
-    suspend fun status(): DiscoverSnapshot = exchange(JSONObject().put("action", "status"), cache = true)
+    fun pendingCancellation(): String? = cancellationAwaitingStatus
+
+    suspend fun status(): DiscoverSnapshot = lock.withLock {
+        val result = DiscoverSnapshot.decode(request(JSONObject().put("action", "status")))
+        if (result.ok && result.state != DiscoverState.Unknown) {
+            cached = result
+            cancellationAwaitingStatus = null
+        }
+        result
+    }
+
+    suspend fun cancel(snapshot: DiscoverSnapshot): DiscoverSnapshot = lock.withLock {
+        require(snapshot.ok && snapshot.canCancel && cancelJobId.matches(snapshot.jobId))
+        cancellationAwaitingStatus = snapshot.jobId
+        val response = DiscoverSnapshot.decode(request(JSONObject()
+            .put("action", "cancel").put("jobId", snapshot.jobId)))
+        if (response.ok) {
+            require(response.jobId == snapshot.jobId && response.state in setOf(
+                DiscoverState.Cancelling, DiscoverState.Cancelled, DiscoverState.CleanupFailed))
+            cached = response
+        }
+        cancellationAwaitingStatus = null
+        response
+    }
+
+    suspend fun prepareStorage(setup: ImmichSetup, onPassword: suspend () -> CharArray?) {
+        val mounts = cached?.mounts.orEmpty()
+        require(setup.validFor(mounts) && mounts.any { it.id == setup.drive && it.needsStorageAccess })
+        val authorize = requireNotNull(authorizeStorage) { "Storage authorization is unavailable. Reconnect and retry." }
+        authorize(setup.drive, onPassword)
+    }
 
     suspend fun preflight(setup: ImmichSetup): DiscoverSnapshot = exchange(setup.encode("preflight"), cache = false)
 
@@ -257,6 +301,8 @@ internal data class DiscoverRelease(val state: String, val version: String?, val
         }
     }
 }
+
+private val cancelJobId = Regex("[a-f0-9]{32}")
 
 private val stableImmichVersion = Regex("v[0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6}")
 

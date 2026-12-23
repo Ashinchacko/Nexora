@@ -46,14 +46,15 @@ internal fun ImmichSetupScreen(
     var preview by remember(selectedId) { mutableStateOf<DiscoverSnapshot?>(null) }
     var previewFailed by remember(selectedId) { mutableStateOf(false) }
     val selected = snapshot.mounts.firstOrNull { it.id == selectedId }
-    val setup = selected?.takeIf { it.installPath != null }?.let { ImmichSetup(it.id) }
+    val needsStorageAccess = selected?.needsStorageAccess == true
+    val setup = selected?.takeIf { it.installPath != null || it.needsStorageAccess }?.let { ImmichSetup(it.id) }
         ?.takeIf { it.validFor(snapshot.mounts) }
     val latestCheck by rememberUpdatedState(checkDrive)
 
-    LaunchedEffect(setup, verified, checkAttempt) {
+    LaunchedEffect(setup, verified, checkAttempt, needsStorageAccess) {
         preview = null
         previewFailed = false
-        if (verified && setup != null) {
+        if (verified && setup != null && !needsStorageAccess) {
             try {
                 preview = latestCheck(setup)
             } catch (cancelled: CancellationException) {
@@ -66,13 +67,14 @@ internal fun ImmichSetupScreen(
     val currentCheck = validation ?: preview
     val checks = currentCheck?.checks ?: snapshot.checks
     val blocked = checks.firstOrNull { it.required && !it.ok }
-    val canInstall = verified && !busy && setup != null && preview?.ok == true &&
-        preview?.port != null && blocked == null
+    val canInstall = verified && !busy && setup != null &&
+        (needsStorageAccess || preview?.ok == true && preview?.port != null && blocked == null)
 
     DiscoverPage("Set up Immich", back) {
         val compatibility = when {
             !verified -> statusHint ?: "Checking server status..."
             selectedId != null && setup == null -> "Select a compatible drive"
+            needsStorageAccess -> "Administrator authorization required"
             previewFailed -> "Could not check this drive"
             blocked != null -> "Setup needs attention"
             setup != null && preview == null -> "Checking selected drive..."
@@ -87,7 +89,9 @@ internal fun ImmichSetupScreen(
                 Text(if (expanded) "Hide details" else "Details")
             }
         }
-        blocked?.message?.takeIf { it.isNotBlank() }?.let { DiscoverSecondary(it) }
+        if (needsStorageAccess) {
+            DiscoverSecondary("Authorize Nexora to prepare an app folder on this drive. Existing data stays in place.")
+        } else blocked?.message?.takeIf { it.isNotBlank() }?.let { DiscoverSecondary(it) }
         if (expanded) checks.forEach { check ->
             DiscoverSecondary(listOf(check.name, check.message).filter(String::isNotBlank).joinToString(" · "))
         }
@@ -96,7 +100,7 @@ internal fun ImmichSetupScreen(
         if (snapshot.mounts.isEmpty()) DiscoverSecondary("No compatible mounted storage is available.")
         snapshot.mounts.forEach { drive ->
             val checked = drive.id == selectedId
-            val suitable = drive.database && drive.installPath != null
+            val suitable = drive.database && (drive.installPath != null || drive.needsStorageAccess)
             Row(
                 Modifier.fillMaxWidth().shadedSurface().selectable(
                     selected = checked, enabled = verified && !busy && suitable,
@@ -120,12 +124,12 @@ internal fun ImmichSetupScreen(
             path?.let { DiscoverSecondary("Location · $it") }
             val port = currentCheck?.port
             if (port != null) DiscoverSecondary("Host port · $port")
-            else if (verified && !previewFailed && currentCheck == null) DiscoverSecondary("Checking host port availability...")
+            else if (verified && !needsStorageAccess && !previewFailed && currentCheck == null) DiscoverSecondary("Checking host port availability...")
         }
         validation?.message?.takeIf { message -> message.isNotBlank() && message != blocked?.message }
             ?.let { DiscoverSecondary(it) }
         issue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        if (setup != null && (previewFailed || preview?.ok == false || validation != null)) {
+        if (setup != null && !needsStorageAccess && (previewFailed || preview?.ok == false || validation != null)) {
             MotionTextButton({ checkAttempt++ }, enabled = verified && !busy) { Text("Retry compatibility check") }
         }
         PrimaryButton({ setup?.let(install) }, enabled = canInstall, modifier = Modifier.fillMaxWidth()) {

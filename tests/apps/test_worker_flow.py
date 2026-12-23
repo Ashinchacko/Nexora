@@ -49,6 +49,7 @@ class FlowTest(Fixture):
         self.stub(worker, "lock", return_value=nullcontext())
         self.stub(self.worker, "checks", return_value=([], True))
         self.stub(runtime, "prerequisites")
+        self.permission_probe = self.stub(worker.app_permissions, "prepare")
         self.stub(runtime, "containers", side_effect=lambda _: self.current)
         self.stub(runtime, "wait_healthy", return_value=self.ids)
         self.stub(runtime, "healthy", return_value=True)
@@ -60,6 +61,7 @@ class FlowTest(Fixture):
         self.stub(worker, "run")
         self.stub(immich, "download_asset", side_effect=self.asset)
         self.stub(runtime, "compose", side_effect=self.compose)
+        self.stub(runtime, "start_stack", side_effect=lambda project, _: self.compose(project, "up", "-d", "--no-recreate"))
         save(self.worker.job_file, self.job)
 
     def asset(self, asset):
@@ -85,6 +87,7 @@ class FlowTest(Fixture):
     def test_release_to_access_gate_and_lifecycle_without_recreating(self):
         response = self.execute()
         self.assertEqual(self.calls, [("config",), ("pull",), ("up", "-d", "--no-recreate")])
+        self.permission_probe.assert_called_once()
         self.assertEqual(response["state"], "access_required")
         self.assertFalse(response["url"])
         self.assertNotIn((self.worker.project / ".db-password").read_text().strip(), json.dumps(response))
@@ -239,6 +242,7 @@ class FlowTest(Fixture):
         release_port = self.stub(worker.app_ports, "release")
         self.stub(runtime, "verify_binds")
         self.stub(runtime, "disable")
+        remove_startup = self.stub(runtime, "remove_owned_startup")
         self.execute()
         base = self.home / "Applications/Immich"
         unrelated = base.parent / "Other app"
@@ -258,6 +262,7 @@ class FlowTest(Fixture):
         self.assertFalse(base.exists())
         self.assertEqual((unrelated / "data").read_text(), "keep")
         release_port.assert_called_once_with(self.home, self.job["jobId"], 2284)
+        remove_startup.assert_called_once_with(self.home, self.job["jobId"])
         self.stub(worker.app_ports, "preview", return_value=2284)
         self.stub(worker.app_ports, "reserve", return_value=2284)
         accepted = self.worker.request(dict(action="install", drive=self.root["id"]))

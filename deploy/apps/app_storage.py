@@ -1,5 +1,6 @@
 """Identify approved roots and guard all Immich bind mounts before each use."""
 from contextlib import contextmanager, ExitStack
+import ctypes
 import hashlib
 import json
 import os
@@ -110,12 +111,41 @@ def install_base(path, mount):
         info = os.fstat(root)
         require(info.st_uid == 0 and not info.st_mode & 0o022,
                 "The selected drive does not provide a safe writable application directory.")
-        child = path / "data"
-        with directory(child.name, mount, parent=root) as descriptor:
-            writable_base(child, mount, owner=os.getuid())
-            require(os.path.samestat(os.fstat(descriptor), child.lstat()),
-                    "The managed storage directory changed.")
-    return child
+        for name in ("data", "app-data"):
+            child = path / name
+            try:
+                entry = os.stat(child.name, dir_fd=root, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(entry.st_mode):
+                continue
+            with directory(child.name, mount, parent=root) as descriptor:
+                try:
+                    writable_base(child, mount, owner=os.getuid())
+                except (OSError, Blocked):
+                    continue
+                require(os.path.samestat(os.fstat(descriptor), child.lstat()),
+                        "The managed storage directory changed.")
+                return child
+    raise Blocked("The selected drive does not provide a safe writable application directory.")
+
+
+def needs_storage_access(path, mount):
+    """Allow sudo to create app-data only on a protected, actually mounted root."""
+    try:
+        with directory(path, mount) as root:
+            info = os.fstat(root)
+            if info.st_uid != 0 or info.st_mode & 0o022 or not os.access(path, os.X_OK):
+                return False
+            # lstat distinguishes an occupied path (including a broken symlink)
+            # from a missing path. Never propose replacing an existing child.
+            try:
+                os.stat("app-data", dir_fd=root, follow_symlinks=False)
+            except FileNotFoundError:
+                return True
+    except (OSError, Blocked):
+        pass
+    return False
 
 
 def inventory(home, extra):
@@ -146,6 +176,8 @@ def inventory(home, extra):
                     root["installPath"] = str(base / "Applications" / "Immich")
                 except (OSError, Blocked):
                     root["installPath"] = None
+                    if path == target and path != home and needs_storage_access(path, root["_mount"]):
+                        root["needsStorageAccess"] = True
                 if path == home and not row.get("label"):
                     root["name"] = "System storage" if target == Path("/") else "Home storage"
                 candidates.append(root)
@@ -182,6 +214,63 @@ def directory(path, mount, *, parent=None, create=False):
         os.close(fd)
 
 
+def staged_project_name(claim):
+    require(re.fullmatch(r"[a-f0-9]{32}", claim["jobId"]), "Invalid Immich installation identity.")
+    return ".nexora-immich-" + claim["jobId"]
+
+
+def sync_directory(fd):
+    descriptor = os.open(".", os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def clear_staged_project(parent_fd, mount, claim):
+    name = staged_project_name(claim)
+    try:
+        os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    with directory(name, mount, parent=parent_fd) as staged:
+        info = os.fstat(staged)
+        require(info.st_uid == os.getuid() and not info.st_mode & 0o077,
+                "The unpublished Immich directory is not owned by the enrolled account.")
+        names = os.listdir(f"/proc/self/fd/{staged}")
+        require(not names or names == [".nexora-installation"],
+                "Unexpected contents in the unpublished Immich directory.")
+        if names:
+            marker = Path(f"/proc/self/fd/{staged}/.nexora-installation")
+            expected = json.dumps(claim, separators=(",", ":")).encode()
+            require(expected.startswith(read_file(marker)), "The unpublished Immich marker does not match.")
+            os.unlink(marker.name, dir_fd=staged)
+        require(os.path.samestat(info, os.stat(name, dir_fd=parent_fd, follow_symlinks=False)),
+                "The unpublished Immich directory changed during cleanup.")
+        os.rmdir(name, dir_fd=parent_fd)
+        sync_directory(parent_fd)
+
+
+def publish_project(parent_fd, mount, name, claim):
+    # Do not expose the final path until its ownership marker has reached disk.
+    # RENAME_NOREPLACE protects an existing directory even if it appeared since preflight.
+    staging = staged_project_name(claim)
+    clear_staged_project(parent_fd, mount, claim)
+    with directory(staging, mount, parent=parent_fd, create=True) as staged:
+        marker = Path(f"/proc/self/fd/{staged}/.nexora-installation")
+        with marker.open("x") as file:
+            os.fchmod(file.fileno(), 0o600)
+            json.dump(claim, file, separators=(",", ":"))
+            file.flush()
+            os.fsync(file.fileno())
+        sync_directory(staged)
+        rename_noreplace = ctypes.CDLL(None, use_errno=True).renameat2
+        if rename_noreplace(parent_fd, os.fsencode(staging), parent_fd, os.fsencode(name), 1):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        sync_directory(parent_fd)
+
+
 @contextmanager
 def single_locations(config, roots, job_id, *, create):
     require(config["media"] == config["database"],
@@ -213,26 +302,14 @@ def single_locations(config, roots, job_id, *, create):
             require(not os.path.lexists(project), "Immich already has data on this drive.")
             yield paths
             return
-        fresh = create and not os.path.lexists(project)
-        project_fd = stack.enter_context(directory(project.name, mount, parent=parent_fd, create=fresh))
+        claim = {"jobId": job_id, "mount": root["id"]}
+        if create and not os.path.lexists(project):
+            publish_project(parent_fd, mount, project.name, claim)
+        project_fd = stack.enter_context(directory(project.name, mount, parent=parent_fd))
         info = os.fstat(project_fd)
         require(info.st_uid == os.getuid() and not info.st_mode & 0o077
                 and os.path.samestat(info, project.lstat()), "Unsafe Immich application directory.")
         marker = Path(f"/proc/self/fd/{project_fd}/.nexora-installation")
-        claim = {"jobId": job_id, "mount": root["id"]}
-        if fresh:
-            with marker.open("x") as file:
-                os.fchmod(file.fileno(), 0o600)
-                json.dump(claim, file)
-                file.flush()
-                os.fsync(file.fileno())
-            for path in (project, parent):
-                descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    require(mounted_id(descriptor) == mount, "The selected drive changed during directory creation.")
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
         require(json.loads(read_file(marker)) == claim, "Existing data belongs to another Immich installation.")
         for path in paths.values():
             child = stack.enter_context(directory(path.name, mount, parent=project_fd,

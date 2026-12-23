@@ -116,7 +116,7 @@ def replace_once(text: str, old: str, new: str) -> str:
 
 def render_compose(
     upstream: str, images: dict, port: int, machine_learning: bool, installation: str,
-    *, model_cache: Path | None = None,
+    *, model_cache: Path | None = None, owned_network: bool = False,
 ) -> bytes:
     enabled = services(machine_learning)
     compose = replace_once(upstream, "name: immich\n", f"name: {PROJECT_NAME}\n")
@@ -182,6 +182,14 @@ def render_compose(
         compose = replace_once(
             compose, f"    image: {UPSTREAM_IMAGES[service]}\n", f"    image: {images[service]}\n",
         )
+    if owned_network:
+        if not re.fullmatch(r"[a-f0-9]{32}", installation) or re.search(r"(?m)^networks:", compose):
+            raise ValueError("Unexpected Immich network definition")
+        compose = (compose.rstrip("\n") + "\n\nnetworks:\n  default:\n"
+                   f'    name: "{PROJECT_NAME}-{installation}-default"\n'
+                   "    labels:\n"
+                   '      io.nexora.app: "immich"\n'
+                   f'      io.nexora.installation: "{installation}"\n')
     return compose.encode("utf-8")
 
 
@@ -291,7 +299,7 @@ def prepare_release(
     catalog = load_catalog(catalog_dir)
     upstream_compose, upstream_env = (download_asset(catalog["assets"][name]) for name in ASSETS)
     compose = render_compose(upstream_compose, catalog["images"], port, machine_learning, installation,
-                             model_cache=model_cache)
+                             model_cache=model_cache, owned_network=True)
 
     cleanup_preparation(project_dir, installation)
     env_path, compose_path, password_path = (project_dir / name for name in PROJECT_FILES)

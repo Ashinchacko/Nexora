@@ -192,8 +192,9 @@ def prepare(job, release, paths, podman):
     previous_env = previous_env.replace(f"IMMICH_VERSION={immich.VERSION}\n".encode(),
                                         f"IMMICH_VERSION={job['version']}\n".encode(), 1)
     require(previous_env == old_env, "The release changes Immich environment requirements. Review its migration instructions.")
+    owned_network = bool(previous.get("networks"))
     comparable = immich.render_compose(upstream, images, config["port"], config["ml"], job["jobId"],
-                                       model_cache=paths["model_cache"])
+                                       model_cache=paths["model_cache"], owned_network=owned_network)
     # Force review of any upstream shape change, including database/cache images.
     require(yaml.safe_load(comparable) == previous,
             "The release changes Compose services, networking or storage. Review its migration instructions.")
@@ -201,7 +202,7 @@ def prepare(job, release, paths, podman):
         if service in images:
             images[service] = pinned_image(service, release["version"], podman)
     new_compose = immich.render_compose(upstream, images, config["port"], config["ml"], job["jobId"],
-                                        model_cache=paths["model_cache"])
+                                        model_cache=paths["model_cache"], owned_network=owned_network)
     new_env = previous_env.replace(f"IMMICH_VERSION={job['version']}\n".encode(),
                                    f"IMMICH_VERSION={release['version']}\n".encode(), 1)
     return {"compose.yaml": new_compose, ".env": new_env}

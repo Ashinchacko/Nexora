@@ -1,5 +1,6 @@
 package io.nexora.mock.apps.live
 
+import io.nexora.mock.ssh.discoverStorageAuthorizationCommand
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -144,4 +145,76 @@ class DiscoverRepositoryTest {
         assertEquals(listOf("status", "start"), requests.map { it.getString("action") })
         assertEquals("immich-12", requests.last().getString("jobId"))
     }
+    @Test fun cancellationReconcilesAfterConnectionLossUsingOnlyStatus() = runBlocking {
+        val job = "aa".repeat(16)
+        val commands = mutableListOf<JSONObject>()
+        val repository = DiscoverRepository { command ->
+            commands += command
+            when (commands.size) {
+                1 -> JSONObject().put("ok", true).put("state", "running")
+                    .put("jobId", job).put("canCancel", true).put("operation", "install")
+                2 -> throw IOException("Connection dropped after submission")
+                else -> JSONObject().put("ok", true).put("state", "cancelled").put("jobId", job)
+            }
+        }
+        val active = repository.status()
+        assertTrue(active.canCancel)
+        assertTrue(runCatching { repository.cancel(active) }.isFailure)
+        assertEquals(job, repository.pendingCancellation())
+        assertEquals(active, repository.cached())
+        val cancelled = repository.status()
+        assertEquals(DiscoverState.Cancelled, cancelled.state)
+        assertTrue(cancelled.state.installable)
+        assertNull(repository.pendingCancellation())
+        assertEquals(listOf("status", "cancel", "status"), commands.map { it.getString("action") })
+        assertEquals(setOf("action", "jobId"), commands[1].keys().asSequence().toSet())
+        assertEquals(job, commands[1].getString("jobId"))
+    }
+
+    @Test fun cancellingReceiptOverridesOperationLabelAndCleanupFailureBlocksInstall() {
+        val receipt = JSONObject().put("ok", true).put("state", "cancelling").put("operation", "install")
+        val cancelling = DiscoverSnapshot.decode(receipt)
+        assertTrue(cancelling.state.installing)
+        assertEquals("Cancelling installation", cancelling.lifecycleLabel)
+        assertFalse(cancelling.state.installable)
+        val cleanupFailed = DiscoverSnapshot.decode(receipt.put("state", "cleanup_failed").put("canCancel", true))
+        assertEquals(DiscoverState.CleanupFailed, cleanupFailed.state)
+        assertTrue(cleanupFailed.canCancel)
+        assertFalse(cleanupFailed.state.installable)
+    }
+
+    @Test fun preparesOnlyTheBackendFlaggedDrive() = runBlocking {
+        val drive = "aa".repeat(32)
+        val other = "bb".repeat(32)
+        val prepared = mutableListOf<String>()
+        val repository = DiscoverRepository(authorizeStorage = { id, _ -> prepared += id }) {
+            JSONObject("""{"ok":true,"state":"idle","mounts":[
+                {"id":"$drive","path":"/srv/storage","database":true,"needsStorageAccess":true},
+                {"id":"$other","path":"/srv/other","database":true,"needsStorageAccess":false}
+            ]}""")
+        }
+        assertTrue(runCatching { repository.prepareStorage(ImmichSetup(drive)) { null } }.isFailure)
+        repository.status()
+        repository.prepareStorage(ImmichSetup(drive)) { null }
+        assertTrue(runCatching { repository.prepareStorage(ImmichSetup(other)) { null } }.isFailure)
+        assertEquals(listOf(drive), prepared)
+    }
+
+    @Test fun installationStageLabelsKeepStorageAndHealthChecksInTheExpectedPhases() {
+        assertEquals("Preparing storage", installStageLabel("permissions"))
+        assertEquals("Downloading app", installStageLabel("pull"))
+        assertEquals("Configuring app", installStageLabel("validate"))
+        assertEquals("Starting services", installStageLabel("health"))
+        assertEquals("Ready", installStageLabel("ready"))
+    }
+
+    @Test fun storageAuthorizationAcceptsOnlyTheFixedHelperAndVerifiedDriveId() {
+        val drive = "aa".repeat(32)
+        val prompt = "[NEXORA_SUDO_${"bb".repeat(16)}]"
+        assertEquals("/usr/bin/sudo -k -S -p '$prompt' -- /usr/local/libexec/nexora-app-storage $drive",
+            discoverStorageAuthorizationCommand(drive, prompt))
+        assertTrue(runCatching { discoverStorageAuthorizationCommand("$drive;id", prompt) }.isFailure)
+        assertTrue(runCatching { discoverStorageAuthorizationCommand(drive, "unsafe'") }.isFailure)
+    }
+
 }

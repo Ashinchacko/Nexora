@@ -10,7 +10,7 @@ Discover offers the Immich v4.0.0 deployment defined in the [reviewed catalog](.
 
 Hosts need supported 64-bit Linux, two CPU cores, at least 6 GB of RAM, and sufficient local storage. 8 GB of RAM and SSD database storage are recommended. CPU machine learning requires the instruction support specified by the pinned Immich release. Machine learning enables facial recognition and smart search.
 
-PostgreSQL requires local writable Btrfs, ext4 or XFS. Configuration, photo and video library, database and model cache use separate directories under `Applications/Immich` on the selected filesystem. A volume with a protected mount root can use its existing owner-writable `data` directory. System storage uses a safe directory in the enrolled account's home. Nexora preserves Immich's native backup defaults for new installations. Existing deployments retain their directory layout. Review the native Immich backup setting before approving retirement of an earlier Nexora-owned database dump timer. Retirement preserves saved dumps and application settings.
+PostgreSQL requires local writable Btrfs, ext4 or XFS. Configuration, photo and video library, database and model cache use separate directories under `Applications/Immich` on the selected filesystem. A volume with a protected mount root can use its existing owner-writable `data` directory. When Discover offers **Prepare storage**, authorize the proposed private `app-data` directory with the paired Linux account in the app. The helper verifies the selected mount and creates access only for that account. The worker checks the reviewed containers' effective identities before startup and repairs verified application directories using rootless Podman's mappings. System storage uses a safe directory in the enrolled account's home. Nexora preserves Immich's native backup defaults for new installations. Existing deployments retain their directory layout. Review the native Immich backup setting before approving retirement of an earlier Nexora-owned database dump timer. Retirement preserves saved dumps and application settings.
 
 ## Private HTTPS access
 
@@ -25,6 +25,8 @@ Enter the existing trusted origin in the installer and type the private-access c
 ## Installation and recovery
 
 The SSH command submits a typed request to the worker running under the existing rootless Podman account. Deployment continues in the systemd user manager when the phone or SSH disconnects. The installer worker records the latest job and its stage in private server-side state under `~/.local/state/nexora-apps/immich`. The app checks that record before submitting another installation. It never starts a second job after an uncertain acknowledgement.
+
+Use **Cancel installation** to stop a fresh installation and clean up resources belonging to that job. Server-side cleanup continues after leaving Discover. Discover blocks reinstallation while cleanup is pending and shows the recorded error if cleanup needs another attempt. Shared Podman images, independent proxy configuration and pre-existing application data are preserved.
 
 If a job fails, open Discover to see the last recorded stage. Correct the underlying problem before retrying. The worker stops when an unrelated deployment is detected and leaves the Podman image store in place. Use the rootless account's user manager for troubleshooting.
 
