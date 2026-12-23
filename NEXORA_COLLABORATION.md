@@ -25,6 +25,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
 | Codex/pcheck | Podman Updates and Immich | server/internal/podman and nexora/podman*, Android Apps Updates and live models/tests, deploy/podman and tests/podman, docs/podman.md, deploy/apps Immich update helper and worker.py, tests/apps/test_immich_update.py, server/cmd/nexora/main.go Podman checker only; install.sh, NEXORA_CONTEXT.md and NEXORA_COLLABORATION.md Updates only cleared by owner | codex/podman-check-repair | Active. Supplemental work on codex/podman-digest-recovery covers deploy/podman/install.sh, registry_release.go, registry_test.go and NEXORA_CONTEXT.md while the unpublished worktree is recovered. | 2026-12-21 08:34 UTC |
+| Codex/rinto-app-recovery | Continue the reported Apps lifecycle and Updates regressions (2026-12-23 13:56 UTC) | deploy/apps and tests/apps including descendants; Android apps/live Discover and Updates, apps/store Discover and Updates, shared app metadata, matching JVM tests and DiscoverSsh.kt; install.sh, docs/immich.md, NEXORA_CONTEXT.md and workplan.md | rinto | Active. Continues the owner-cleared Apps follow-up on rinto. Separate Podman broker and checker untouched. | 2026-12-23 13:56 UTC |
 
 ## Handle conflicts
 
