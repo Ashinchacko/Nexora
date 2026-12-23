@@ -13,6 +13,30 @@ import app_ports as ports
 
 
 class PortTests(unittest.TestCase):
+    def test_proxy_on_another_address_does_not_claim_immich_loopback(self):
+        with socket.socket() as proxy:
+            proxy.bind(("127.0.0.2", 0))
+            proxy.listen()
+            port = proxy.getsockname()[1]
+            self.assertIn(port, ports.listeners())
+            self.assertTrue(ports.available(port))
+        with socket.socket() as wildcard:
+            wildcard.bind(("0.0.0.0", 0))
+            wildcard.listen()
+            self.assertFalse(ports.available(wildcard.getsockname()[1]))
+
+    def test_original_reservation_can_be_recovered_but_never_taken_from_another_job(self):
+        with (tempfile.TemporaryDirectory() as scratch, patch.object(ports, "available", return_value=True),
+              patch.object(ports, "container_ports", return_value=set())):
+            home = Path(scratch)
+            job, other = "a" * 32, "b" * 32
+            ports.check(home, job, 2283, repair_missing=True)
+            self.assertEqual(ports.reservations(ports.registry(home)), {job: 2283})
+            with self.assertRaisesRegex(ports.Blocked, "reservation changed"):
+                ports.check(home, other, 2283, repair_missing=True)
+            ports.release(home, other, 2283)
+            self.assertEqual(ports.reservations(ports.registry(home)), {job: 2283})
+
     def test_reuses_port_after_active_close_but_rejects_a_competing_listener(self):
         with socket.socket() as first:
             first.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -90,12 +114,14 @@ class PortTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as scratch,
               patch.object(ports, "listeners", return_value=set()) as bound,
               patch.object(ports, "container_ports", return_value=set()),
-              patch.object(ports, "available", return_value=True)):
+              patch.object(ports, "available", return_value=True) as probe,
+              patch.object(ports, "busy_message", return_value="The Immich port is busy.")):
             home = Path(scratch)
             job = "a" * 32
             port = ports.reserve(home, job)
             ports.check(home, job, port)
             bound.return_value = {port}
+            probe.return_value = False
             with self.assertRaisesRegex(ports.Blocked, "port is busy"):
                 ports.check(home, job, port)
             with patch.object(ports, "run", side_effect=["true", f"127.0.0.1:{port}"]):

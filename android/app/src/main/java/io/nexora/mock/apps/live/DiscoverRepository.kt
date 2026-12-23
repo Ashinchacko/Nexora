@@ -16,10 +16,12 @@ internal enum class DiscoverState(val label: String) {
     Ready("Running"),
     Stopped("Stopped"),
     Deleted("Removed"),
+    Purged("Deleted"),
     Unmanaged("Configuration required"),
     Unknown("Status unavailable");
 
     val installing: Boolean get() = this == Queued || this == Running
+    val installable: Boolean get() = this == Idle || this == Purged
 
     companion object {
         fun decode(value: String): DiscoverState = when (value) {
@@ -31,6 +33,7 @@ internal enum class DiscoverState(val label: String) {
             "ready" -> Ready
             "stopped" -> Stopped
             "deleted" -> Deleted
+            "purged" -> Purged
             "unmanaged" -> Unmanaged
             else -> Unknown
         }
@@ -54,12 +57,15 @@ internal enum class DiscoverOperation(val action: String, val label: String) {
     Start("start", "Start"),
     Restart("restart", "Restart"),
     Stop("stop", "Stop"),
-    Delete("delete", "Delete app");
+    Delete("delete", "Remove app"),
+    Purge("delete-data", "Delete app and data");
 
     fun applicable(snapshot: DiscoverSnapshot): Boolean = when (this) {
         Start -> snapshot.state in setOf(DiscoverState.Stopped, DiscoverState.Deleted) && snapshot.startBlocked == null
         Restart, Stop -> snapshot.state in setOf(DiscoverState.Ready, DiscoverState.AccessRequired)
         Delete -> snapshot.canDelete && snapshot.state in setOf(DiscoverState.Ready, DiscoverState.AccessRequired, DiscoverState.Stopped)
+        Purge -> snapshot.canPurge && snapshot.state in setOf(DiscoverState.Ready, DiscoverState.AccessRequired,
+            DiscoverState.Stopped, DiscoverState.Deleted)
     }
 }
 
@@ -69,6 +75,8 @@ internal enum class DiscoverActivity(val token: String, val title: String) {
     Stop("stop", "Stopping"),
     Restart("restart", "Restarting"),
     Update("update", "Updating"),
+    Remove("remove", "Removing"),
+    Restore("restore", "Restoring"),
     Delete("delete", "Deleting"),
     Verify("verify", "Checking access");
 
@@ -101,6 +109,7 @@ internal data class DiscoverSnapshot(
     val catalogVersion: String? = null,
     val startBlocked: String? = null,
     val canDelete: Boolean = false,
+    val canPurge: Boolean = false,
 ) {
     val lifecycleLabel: String get() {
         if (!state.installing) return state.label
@@ -157,6 +166,7 @@ internal data class DiscoverSnapshot(
                 value.optString("catalogVersion").takeIf { stableImmichVersion.matches(it) },
                 value.optString("startBlocked").trim().take(240).takeIf(String::isNotEmpty),
                 value.optBoolean("canDelete"),
+                value.optBoolean("canPurge"),
             )
         }
     }
@@ -193,15 +203,50 @@ internal class DiscoverRepository(private val request: suspend (JSONObject) -> J
         return exchange(JSONObject().put("action", "retry").put("jobId", jobId), cache = true)
     }
 
-    suspend fun operate(operation: DiscoverOperation, snapshot: DiscoverSnapshot): DiscoverSnapshot {
+    suspend fun operate(operation: DiscoverOperation, snapshot: DiscoverSnapshot, confirmation: String? = null): DiscoverSnapshot {
         require(snapshot.ok && snapshot.jobId.isNotBlank() && operation.applicable(snapshot))
-        return exchange(JSONObject().put("action", operation.action).put("jobId", snapshot.jobId), cache = true)
+        val payload = JSONObject().put("action", operation.action).put("jobId", snapshot.jobId)
+        if (operation == DiscoverOperation.Purge) {
+            require(confirmation == "DELETE IMMICH")
+            payload.put("confirmation", confirmation)
+        }
+        return exchange(payload, cache = true)
+    }
+
+    suspend fun release(refresh: Boolean): DiscoverRelease = lock.withLock {
+        DiscoverRelease.decode(request(JSONObject().put("action", "release").put("refresh", refresh)))
+    }
+
+    suspend fun update(snapshot: DiscoverSnapshot, release: DiscoverRelease): DiscoverSnapshot {
+        val version = requireNotNull(release.version)
+        require(snapshot.ok && snapshot.jobId.isNotBlank() &&
+            snapshot.state in setOf(DiscoverState.Ready, DiscoverState.AccessRequired) && release.state == "available")
+        return exchange(JSONObject().put("action", "update").put("jobId", snapshot.jobId)
+            .put("version", version).put("reviewed", true), cache = true)
     }
 
     private suspend fun exchange(payload: JSONObject, cache: Boolean): DiscoverSnapshot = lock.withLock {
         val response = DiscoverSnapshot.decode(request(payload))
         if (cache && response.ok && response.state != DiscoverState.Unknown) cached = response
         response
+    }
+}
+
+internal data class DiscoverRelease(val state: String, val version: String?, val url: String?,
+    val notes: String, val message: String?, val checkedAt: Long?) {
+    companion object {
+        fun decode(value: JSONObject): DiscoverRelease {
+            val state = value.optString("state")
+            val version = value.optString("version").takeIf(stableImmichVersion::matches)
+            val url = version?.let(::immichReleaseUrl)?.takeIf { it == value.optString("url") }
+            if (!value.optBoolean("ok") || state !in setOf("available", "blocked", "current", "not_installed", "unavailable") ||
+                state in setOf("available", "blocked", "current") && url == null) {
+                return DiscoverRelease("unavailable", null, null, "", "The app update check is unavailable.", null)
+            }
+            return DiscoverRelease(state, version, url, value.optString("notes").take(12000),
+                value.optString("message").take(400).takeIf(String::isNotBlank),
+                value.optLong("checkedAt", 0L).takeIf { it in 1..253_402_300_799 })
+        }
     }
 }
 

@@ -15,6 +15,8 @@ Nexora is an Android home server manager for Arch Linux. The Go service provides
 
 The wizard preserves existing drives, RAID, applications and data. Rerun it to update, repair, check, or remove the core backend. [Installer requirements, optional features, and troubleshooting](docs/installer.md)
 
+**Update Nexora** and **Repair installation** also refresh the helper for enrolled Discover installations. On the phone, open **Apps → Discover** to manage Immich, or **Apps → Updates** to review a compatible official release. [Application recovery and updates](docs/immich.md)
+
 ## Arch System Updates
 
 The installer offers System Updates setup for the paired SSH account. It checks package dependencies and asks before enrolling the account for a persistent systemd user manager. The Android **Updates** screen checks Arch packages over the existing administrator HTTPS connection. After confirmation it opens an interactive SSH upgrade that continues on the server if the phone disconnects. The upgrade result is available from the same Updates screen after reconnecting. [Setup, recovery, and operating limits](docs/system-updates.md)

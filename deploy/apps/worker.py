@@ -12,13 +12,15 @@ import time
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app_common import Blocked, lock, private_dir, read_file, require, run, save
+from app_common import Blocked, atomic_write, lock, private_dir, read_file, require, run, save
 import app_runtime as runtime
 import app_storage as storage
 import app_ports
+import app_releases
 import immich
 
 POLICY = Path("/etc/nexora-apps.json")
+HERE = Path(__file__).resolve().parent
 CATALOG = Path("/usr/local/lib/nexora/apps/catalog/immich")
 DEPLOY_LOCK = Path("/run/nexora-deploy.lock")
 ACTIVE = {"queued", "running"}
@@ -120,7 +122,7 @@ class Worker:
         if state == "queued":
             job["operationStartedAt"] = now
             job.pop("operationFinishedAt", None)
-        elif state in AVAILABLE | {"stopped", "failed", "deleted"}:
+        elif state in AVAILABLE | {"stopped", "failed", "deleted", "purged"}:
             job["operationFinishedAt"] = now
             if state in AVAILABLE:
                 job.setdefault("completedAt", now)
@@ -171,24 +173,28 @@ class Worker:
                   if job and key in job}
         mounts = [{k: v for k, v in r.items() if not k.startswith("_")} for r in roots]
         ids = job.get("ids", {}) if job else {}
+        installed = app_releases.version(job["version"]) if job else None
         if job and "config" in job:
             public["config"] = {key: job["config"][key] for key in ("port", "timezone", "ml") if key in job["config"]}
         if job:
-            public["operation"] = "start" if job.get("action") == "autostart" else job.get("action")
+            action = job.get("action")
+            public["operation"] = {"autostart": "start", "delete": "remove", "delete-data": "delete"}.get(action, action)
             public["canDelete"] = bool(job.get("registered") and job["config"].get("layout") == 2)
+            public["canPurge"] = bool(job["config"].get("layout") == 2 and
+                                      (job.get("registered") or job["state"] == "deleted"))
             if job.get("startBlocked"):
                 public["startBlocked"] = job["startBlocked"]
         return dict(ok=ok, state="idle", message="", version=immich.VERSION, mounts=mounts,
                     containers=[dict(name=name, id=value) for name, value in ids.items()],
                     checks=checks, defaultTimezone=default_timezone(), mlSupported=ml, url=url,
                     catalogVersion=immich.VERSION,
-                    manualUpdate=bool(job and job["version"] != immich.VERSION)) | public
+                    manualUpdate=installed is not None and installed < app_releases.version(immich.VERSION)) | public
 
     def status(self, job):
-        if not job:
+        if not job or job["state"] == "purged":
             roots = self.roots()
             checks, ml = self.checks(None, roots)
-            result = self.response(roots=roots, checks=checks, ml=ml)
+            result = self.response(job, roots=roots, checks=checks, ml=ml)
             for check in checks:
                 if check["name"] == "Existing installation":
                     result.update(state="unmanaged", message=check["message"])
@@ -203,7 +209,7 @@ class Worker:
             if runtime.containers(job["jobId"]):
                 job = job | dict(state="failed", message="Immich containers exist after removal. Review the stack.")
             elif not runtime.port_released(job["config"]["port"]):
-                job = job | dict(startBlocked="Immich’s assigned web port is in use. Free it before restoring the app.")
+                job = job | dict(startBlocked=app_ports.busy_message(job["config"]["port"]))
         elif job["state"] in AVAILABLE | {"stopped"}:
             current = runtime.containers(job["jobId"])
             if current != job.get("ids"):
@@ -211,7 +217,7 @@ class Worker:
             elif runtime.stopped(current):
                 job = job | dict(state="stopped", message="Immich is stopped. Guarded startup remains enabled.")
                 if not runtime.port_released(job["config"]["port"]):
-                    job["startBlocked"] = "Immich’s assigned web port is still in use. Check for another service or wait for shutdown to finish."
+                    job["startBlocked"] = app_ports.busy_message(job["config"]["port"])
             elif not runtime.healthy(job, current):
                 job = job | dict(state="failed", message="The recorded Immich stack is unhealthy.")
             else:
@@ -225,10 +231,17 @@ class Worker:
         action = payload.pop("action", None)
         if action == "status" and not payload:
             return self.status(self.load())
+        if action == "release" and set(payload) == {"refresh"} and type(payload["refresh"]) is bool:
+            job = self.load()
+            if not job or job["state"] in {"deleted", "purged"}:
+                return {"ok": True, "state": "not_installed"}
+            with lock(self.folder / "release.lock", wait=True):
+                release = app_releases.get(self.folder / "release.json", refresh=payload["refresh"])
+            return {"ok": True, **app_releases.project_status(job, release)}
         with lock(self.folder / "admission.lock"):
             job = self.load()
             if action in {"install", "preflight"}:
-                require(not job, "An Immich deployment already exists. Refresh its status.")
+                require(not job or job["state"] == "purged", "An Immich deployment already exists. Refresh its status.")
                 require(set(payload) == {"drive"} and isinstance(payload["drive"], str)
                         and re.fullmatch("[a-f0-9]{64}", payload["drive"]), "Select one installation drive.")
                 roots = self.roots()
@@ -253,12 +266,32 @@ class Worker:
                 job = dict(jobId=job_id, config=config, version=immich.VERSION, registered=False,
                            owner=self.policy["owner"], application="immich", startedAt=int(time.time()),
                            service=runtime.SERVICE)
+            elif action == "delete-data":
+                require(job and payload == {"jobId": job["jobId"], "confirmation": "DELETE IMMICH"}
+                        and job["config"].get("layout") == 2 and not job.get("upgradeUnconfirmed"),
+                        "Type DELETE IMMICH to confirm permanent deletion of this dedicated installation.")
+                require(self.status(job)["state"] in AVAILABLE | {"stopped", "deleted"},
+                        "Verify the Immich installation before permanently deleting its data.")
+            elif action == "update":
+                require(job and job["state"] not in ACTIVE and not job.get("upgradeUnconfirmed")
+                        and set(payload) == {"jobId", "version", "reviewed"}
+                        and payload["jobId"] == job["jobId"] and payload["reviewed"] is True,
+                        "Review the release notes and confirm that your Immich data is backed up.")
+                require(self.status(job)["state"] in AVAILABLE, "Start Immich and verify its health before updating.")
+                with lock(self.folder / "release.lock", wait=True):
+                    release = app_releases.get(self.folder / "release.json")
+                report = app_releases.project_status(job, release)
+                require(report["state"] == "available" and report["version"] == payload["version"],
+                        report.get("message", "Refresh the app release before updating."))
+                job["updateVersion"] = payload["version"]
             else:
                 require(action in {"start", "stop", "restart", "delete", "retry"} and job
                         and payload == {"jobId": job["jobId"]}, "Unknown action or deployment.")
                 status = self.status(job)
                 state = status["state"]
                 if action == "retry":
+                    require(not job.get("upgradeUnconfirmed"), "An earlier upgrade may have changed the database. Review the retained backup and activity before continuing.")
+                    require(job.get("action") != "delete-data", "Permanent deletion did not complete. Review the dedicated directory and activity before attempting recovery.")
                     require(state in {"failed", "access_required"}, "This deployment cannot be retried.")
                     if state == "access_required":
                         action = "verify"
@@ -270,6 +303,8 @@ class Worker:
                     require(state == "deleted" or job.get("registered") and state == "stopped",
                             "Wait for Immich to stop before starting it.")
                     require(not status.get("startBlocked"), status.get("startBlocked"))
+                    if state == "deleted":
+                        action = "restore"
                 elif action == "delete":
                     require(status["canDelete"] and state in AVAILABLE | {"stopped"},
                             "Verify the registered Immich installation before removing it.")
@@ -320,9 +355,12 @@ class Worker:
         stage("requirements", "Checking the Linux account, hardware and rootless provider.")
         runtime.prerequisites(self.policy["owner"])
         current = runtime.containers(job["jobId"])
-        if action == "delete":
+        if action in {"delete", "delete-data"}:
+            require(action != "delete-data" or config.get("layout") == 2,
+                    "Permanent deletion requires the dedicated one-drive application layout.")
             require(job.get("registered") and config.get("layout") == 2
-                    and current.items() <= job["ids"].items(),
+                    and current.items() <= job["ids"].items()
+                    or action == "delete-data" and not job.get("registered") and not current and not job.get("ids"),
                     "The original managed Immich deployment could not be verified for removal.")
         elif job.get("registered"):
             require(job["ids"] == current, "Recorded container identities changed. Review the stack.")
@@ -355,16 +393,36 @@ class Worker:
             require("files" in job and project.resolve(strict=True) == project,
                     "Missing or unsafe Compose project.")
             require(runtime.containers(job["jobId"]) == current, "Container inventory changed. Refresh the stack.")
-            if action == "delete":
+            if action == "update":
+                self.upgrade(job, paths, current, stage)
+                return
+            if action in {"delete", "delete-data"}:
                 if current:
                     stage("stop", "Stopping the registered Immich project.")
                     runtime.compose(project, "stop")
                     runtime.wait_stopped(job["jobId"], current, None)
                 stage("delete", "Removing Immich containers and the project network.")
-                runtime.disable(self.home)
-                runtime.compose(project, "down")
+                if job.get("registered"):
+                    runtime.disable(self.home)
+                    runtime.compose(project, "down")
                 require(not runtime.containers(job["jobId"]), "Immich containers remain after removal.")
                 job.update(registered=False, ids={})
+                if action == "delete-data":
+                    base = project.parent
+                    info = base.lstat()
+                    stage("purge", "Deleting the dedicated Immich database, library and settings.")
+                    run(runtime.PODMAN, "unshare", "/usr/bin/python3", "-I", "-B", "-c",
+                        "import runpy,sys; path=sys.argv.pop(1); sys.path.insert(0,path.rsplit('/',1)[0]); "
+                        "runpy.run_path(path,run_name='__main__')", str(HERE / "app_storage.py"),
+                        str(base), str(info.st_dev), str(info.st_ino), job["jobId"], config["media"], timeout=3600)
+                    require(not os.path.lexists(base), "Part of the dedicated Immich data could not be removed.")
+                    app_ports.release(self.home, job["jobId"], config["port"])
+                    for version_tag in job.get("retainedVersions", []):
+                        if app_releases.version(version_tag) is not None:
+                            for name in ("compose.yaml", "env"):
+                                (self.folder / f"before-{version_tag}-{name}").unlink(missing_ok=True)
+                    self.record(job, "purged", "deleted", "The dedicated Immich installation and its data were deleted.")
+                    return
                 self.record(job, "deleted", "deleted", "Immich was removed. Saved photos, database and settings were kept.")
                 return
             if action in ("stop", "restart"):
@@ -377,7 +435,8 @@ class Worker:
             if action != "verify":
                 if config.get("layout") == 2:
                     app_ports.check(self.home, job["jobId"], config["port"],
-                                    own_container=current.get(immich.CONTAINERS["immich-server"], False))
+                                    own_container=current.get(immich.CONTAINERS["immich-server"], False),
+                                    repair_missing=bool(job.get("registered") or action == "restore"))
                 stage("start", "Starting the reviewed rootless Compose project.")
                 runtime.compose(project, "up", "-d", "--no-recreate")
             stage("health", "Checking every container, the loopback binding and the Immich ping.")
@@ -396,6 +455,49 @@ class Worker:
             self.record(job, "ready" if url else "access_required", "ready" if url else "access",
                         "Immich is ready." if url else ACCESS_REQUIRED)
 
+    def upgrade(self, job, paths, current, stage):
+        require(not job.get("upgradeUnconfirmed") and job["config"].get("layout") == 2
+                and job.get("registered") and runtime.healthy(job, current),
+                "The recorded Immich stack must be healthy before it can be updated.")
+        with lock(self.folder / "release.lock", wait=True):
+            release = app_releases.get(self.folder / "release.json")
+        report = app_releases.project_status(job, release)
+        require(report["state"] == "available" and report["version"] == job["updateVersion"],
+                report.get("message", "A different Immich release is now available. Review it before updating."))
+        stage("verify_release", "Checking the official release assets and deployment compatibility.")
+        app_releases.verify_database(release, current[immich.CONTAINERS["database"]], runtime.PODMAN)
+        try:
+            candidate = app_releases.prepare(job, release, paths, runtime.PODMAN)
+        except (ValueError, KeyError, TypeError):
+            raise Blocked("The release configuration changed in a way Nexora cannot apply safely. Review the upstream migration instructions.") from None
+        project = paths["config"]
+        app_releases.preserve(project, self.folder, job["version"])
+        job["retainedVersions"] = sorted(set(job.get("retainedVersions", [])) | {job["version"]})
+        job["upgradeUnconfirmed"] = True
+        stage("stop", "Stopping the registered Immich project for the update.")
+        runtime.compose(project, "stop")
+        runtime.wait_stopped(job["jobId"], current, job["config"]["port"])
+        runtime.compose(project, "down")
+        require(not runtime.containers(job["jobId"]), "The old Immich containers could not be fully removed.")
+        # Persist before replacing files or starting containers that can migrate PostgreSQL.
+        stage("start", "Applying the reviewed release to the complete Immich stack.")
+        for name, content in candidate.items():
+            atomic_write(project / name, content.decode("utf-8"))
+        job["files"] = self.signatures(project)
+        save(self.job_file, job)
+        runtime.compose(project, "config")
+        runtime.compose(project, "up", "-d", "--no-recreate")
+        stage("health", "Verifying the updated containers, storage and Immich version.")
+        job["ids"] = runtime.wait_healthy(job)
+        runtime.verify_binds(job["config"], job["ids"], paths)
+        require(runtime.server_version(job["config"]["port"]) == app_releases.version(release["version"]),
+                "The running Immich version did not match the reviewed release.")
+        job["version"] = release["version"]
+        job.pop("upgradeUnconfirmed")
+        url = runtime.access(self.policy)
+        self.record(job, "ready" if url else "access_required", "ready",
+                    "Immich update verified." if url else "Immich updated successfully. " + ACCESS_REQUIRED)
+
     def execute(self, args):
         # systemd-run may start us while its SSH parent still holds the admission lock.
         with lock(self.folder / "admission.lock", wait=True):
@@ -404,6 +506,7 @@ class Worker:
             if args == ["autostart"]:
                 require(job.get("registered") and job["state"] not in ACTIVE,
                         "Review the unfinished deployment before automatic startup.")
+                require(not job.get("upgradeUnconfirmed"), "An earlier Immich upgrade still needs verification.")
                 job.update(action="autostart", unit=runtime.SERVICE)
             else:
                 require(args == ["work", job["jobId"]] and job["state"] == "queued", "Unexpected job.")

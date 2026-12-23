@@ -13,7 +13,8 @@ class DiscoverRepositoryTest {
     @Test fun operationLabelsFollowThePersistedActionEvenWhenTheStageIsShared() {
         val payload = JSONObject().put("ok", true).put("state", "running").put("stage", "health")
         for ((operation, label) in mapOf("install" to "Installing", "start" to "Starting", "stop" to "Stopping",
-            "restart" to "Restarting", "update" to "Updating", "delete" to "Deleting")) {
+            "restart" to "Restarting", "update" to "Updating", "remove" to "Removing",
+            "restore" to "Restoring", "delete" to "Deleting")) {
             assertEquals(label, DiscoverSnapshot.decode(payload.put("operation", operation)).lifecycleLabel)
         }
         payload.remove("operation")
@@ -42,6 +43,16 @@ class DiscoverRepositoryTest {
         assertNull(newerImmichCatalogVersion("v4.10.0", "v4.2.0"))
         assertNull(immichReleaseUrl("v4.1.0?redirect=elsewhere"))
         assertNull(DiscoverSnapshot.decode(JSONObject().put("catalogVersion", "https://elsewhere.test")).catalogVersion)
+    }
+
+    @Test fun releaseStatusKeepsCheckFailureSeparateFromCurrent() {
+        val payload = JSONObject().put("ok", true).put("state", "current").put("version", "v4.0.1")
+            .put("url", "https://github.com/immich-app/immich/releases/tag/v4.0.1")
+        assertEquals("current", DiscoverRelease.decode(payload).state)
+        payload.put("url", "https://elsewhere.test/v4.0.1")
+        assertEquals("unavailable", DiscoverRelease.decode(payload).state)
+        payload.put("state", "unavailable").put("message", "Cannot reach GitHub.")
+        assertEquals("Cannot reach GitHub.", DiscoverRelease.decode(payload).message)
     }
 
     @Test fun verifiesOpenActionOnlyForApprovedReadySnapshot() {

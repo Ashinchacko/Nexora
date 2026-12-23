@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -65,20 +66,27 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private data class DiscoverListing(
+internal data class DiscoverListing(
     val id: String,
     val name: String,
     val description: String,
     val category: String,
     val artwork: Int,
+    val summary: String,
+    val features: List<String>,
+    val repository: String,
 )
 
-private val immich = DiscoverListing(
+internal val immich = DiscoverListing(
     id = "immich",
     name = "Immich",
-    description = "Self-hosted photo and video backup with albums, facial recognition and smart search.",
+    description = "Give your photos and videos a home of their own. Immich can back up memories from your phone automatically and make your library available from your personal server.",
     category = "Photos & Media",
     artwork = R.drawable.immich_official,
+    summary = "Photo and video backup",
+    features = listOf("Automatic photo and video backup", "Albums and timeline browsing", "Facial recognition",
+        "Smart photo search", "Access your library across devices", "Keep control of your personal media"),
+    repository = "https://github.com/immich-app/immich",
 )
 
 private val catalog = listOf(immich)
@@ -99,6 +107,8 @@ private fun stageName(stage: String): String = when (stage) {
     "cleanup" -> "Cleaning up temporary files"
     "ready" -> "Application verified"
     "delete" -> "Removing the app containers"
+    "purge" -> "Deleting dedicated app data"
+    "verify_release" -> "Verifying release files and downloading images"
     "deleted" -> "Application removed"
     "failed" -> "Failed"
     else -> stage
@@ -198,7 +208,7 @@ internal fun DiscoverScreen(
 
     fun install(setup: ImmichSetup) {
         val active = discover ?: return
-        if (!verified || busy || snapshot?.state != DiscoverState.Idle) return
+        if (!verified || busy || snapshot?.state?.installable != true) return
         busy = true
         validation = null
         submissionIssue = null
@@ -258,7 +268,7 @@ internal fun DiscoverScreen(
         }
     }
 
-    fun manage(operation: DiscoverOperation) {
+    fun manage(operation: DiscoverOperation, confirmation: String? = null) {
         val active = discover ?: return
         val current = snapshot ?: return
         if (!verified || busy || !operation.applicable(current) || current.jobId.isBlank()) return
@@ -266,7 +276,7 @@ internal fun DiscoverScreen(
         submissionIssue = null
         scope.launch {
             try {
-                val result = active.operate(operation, current)
+                val result = active.operate(operation, current, confirmation)
                 if (result.ok && result.state != DiscoverState.Unknown) snapshot = result
                 else submissionIssue = result.message.ifBlank { "The server did not accept the request." }
                 show("progress")
@@ -295,17 +305,30 @@ internal fun DiscoverScreen(
         else -> null
     }
     confirmOperation?.let { operation ->
+        var confirmation by remember(operation) { mutableStateOf("") }
         NexoraDialog(
             onDismissRequest = { confirmOperation = null },
-            title = { Text(if (operation == DiscoverOperation.Delete) "Delete Immich?" else "${operation.label} Immich?") },
-            text = { Text(if (operation == DiscoverOperation.Delete)
-                "This removes the managed containers and disables automatic startup. Your photos, database, and saved settings will be kept."
-                else "This applies to the entire Immich deployment.") },
+            title = { Text(if (operation == DiscoverOperation.Purge) "Permanently delete Immich?"
+                else if (operation == DiscoverOperation.Delete) "Remove Immich?" else "${operation.label} Immich?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(when (operation) {
+                        DiscoverOperation.Delete -> "This removes the managed containers and disables automatic startup. Your photos, database and settings stay available for restoration."
+                        DiscoverOperation.Purge -> "This permanently deletes the verified Immich media, database and settings. Type DELETE IMMICH to continue."
+                        else -> "This applies to the entire Immich deployment."
+                    })
+                    if (operation == DiscoverOperation.Purge) {
+                        OutlinedTextField(confirmation, { confirmation = it.take(20) }, singleLine = true,
+                            label = { Text("DELETE IMMICH") })
+                    }
+                }
+            },
             confirmButton = {
                 MotionTextButton({
                     confirmOperation = null
-                    manage(operation)
-                }, enabled = verified && !busy) { Text(operation.label) }
+                    manage(operation, confirmation)
+                }, enabled = verified && !busy &&
+                    (operation != DiscoverOperation.Purge || confirmation == "DELETE IMMICH")) { Text(operation.label) }
             },
             dismissButton = { MotionTextButton({ confirmOperation = null }) { Text("Cancel") } },
         )
@@ -318,7 +341,7 @@ internal fun DiscoverScreen(
             }
             "setup" -> {
                 val current = snapshot
-                if (current?.state == DiscoverState.Idle) {
+                if (current != null && current.state.installable) {
                     ImmichSetupScreen(current, verified, busy, validation, submissionIssue, statusHint,
                         checkDrive = { setup ->
                             validation = null
@@ -334,7 +357,7 @@ internal fun DiscoverScreen(
             "details" -> DiscoverPage("Immich", ::back) {
                 val current = snapshot
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    DiscoverArtwork(immich)
+                    DiscoverArtwork(immich, large = true)
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(immich.name, style = MaterialTheme.typography.titleLarge)
                         DiscoverSecondary(immich.category)
@@ -346,7 +369,10 @@ internal fun DiscoverScreen(
                 current?.startBlocked?.let { DiscoverSecondary(it) }
                 if (current?.state == DiscoverState.Ready && verified) {
                     VerifiedAccess(current.url, ::open, onMessage)
-                } else if (current?.state == DiscoverState.Idle) {
+                } else if (current?.state == DiscoverState.Deleted) {
+                    PrimaryButton({ manage(DiscoverOperation.Start) }, Modifier.fillMaxWidth(),
+                        enabled = verified && !busy && DiscoverOperation.Start.applicable(current)) { Text("Restore app") }
+                } else if (current?.state?.installable == true) {
                     PrimaryButton(onClick = {
                         validation = null
                         submissionIssue = null
@@ -362,6 +388,8 @@ internal fun DiscoverScreen(
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("About this app", style = MaterialTheme.typography.titleMedium)
                         Text(immich.description, style = MaterialTheme.typography.bodyMedium)
+                        Text("Features", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleSmall)
+                        immich.features.forEach { DiscoverSecondary("• $it") }
                     }
                 }
 
@@ -369,16 +397,15 @@ internal fun DiscoverScreen(
                     current.state in setOf(DiscoverState.Ready, DiscoverState.Stopped, DiscoverState.AccessRequired, DiscoverState.Deleted)
                 ) {
                     val operations = DiscoverOperation.entries.filter { operation ->
-                        operation.applicable(current) ||
-                            operation == DiscoverOperation.Start && current.state in setOf(DiscoverState.Stopped, DiscoverState.Deleted)
+                        operation != DiscoverOperation.Start && operation.applicable(current) ||
+                            operation == DiscoverOperation.Start && current.state == DiscoverState.Stopped
                     }
                     ShadedCard(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(horizontal = 12.dp).padding(top = 12.dp)) {
                             Text("Manage app", style = MaterialTheme.typography.titleMedium)
                             operations.forEach { operation ->
-                                val label = if (current.state == DiscoverState.Deleted) "Restore app" else operation.label
-                                DiscoverManageRow(label, verified && !busy && operation.applicable(current),
-                                    destructive = operation == DiscoverOperation.Delete) {
+                                DiscoverManageRow(operation.label, verified && !busy && operation.applicable(current),
+                                    destructive = operation == DiscoverOperation.Purge) {
                                     if (operation == DiscoverOperation.Start) manage(operation) else confirmOperation = operation
                                 }
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -397,7 +424,7 @@ internal fun DiscoverScreen(
                 NexoraSearchBar(query, { query = it.take(100) }, prompt = "Discover apps")
                 statusHint?.let { DiscoverSecondary(it) }
                 val results = catalog.filter { entry ->
-                    listOf(entry.name, entry.description, entry.category).any { it.contains(query.trim(), ignoreCase = true) }
+                    listOf(entry.name, entry.summary, entry.description, entry.category).any { it.contains(query.trim(), ignoreCase = true) }
                 }
                 if (results.isEmpty()) AppEmptyState("No apps found", "Try another search.", null)
                 results.groupBy(DiscoverListing::category).forEach { (category, listings) ->
@@ -419,7 +446,7 @@ private fun DiscoverCard(listing: DiscoverListing, snapshot: DiscoverSnapshot?, 
             DiscoverArtwork(listing)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(listing.name, style = MaterialTheme.typography.titleMedium)
-                Text("Photo & video backup", style = MaterialTheme.typography.bodySmall)
+                Text(listing.summary, style = MaterialTheme.typography.bodySmall)
                 DiscoverSecondary(when (snapshot?.state) {
                     DiscoverState.Ready, DiscoverState.AccessRequired -> "Installed"
                     null -> "Status unavailable"
@@ -447,9 +474,9 @@ private fun DiscoverManageRow(label: String, enabled: Boolean, destructive: Bool
 }
 
 @Composable
-private fun DiscoverArtwork(listing: DiscoverListing) {
-    Box(Modifier.size(48.dp).shadedSurface(), contentAlignment = Alignment.Center) {
-        Image(painterResource(listing.artwork), contentDescription = null, modifier = Modifier.size(32.dp))
+internal fun DiscoverArtwork(listing: DiscoverListing, large: Boolean = false) {
+    Box(Modifier.size(if (large) 68.dp else 48.dp).shadedSurface(), contentAlignment = Alignment.Center) {
+        Image(painterResource(listing.artwork), contentDescription = null, modifier = Modifier.size(if (large) 47.dp else 32.dp))
     }
 }
 

@@ -7,6 +7,8 @@ from unittest.mock import patch
 from test_worker import Fixture, ROOT
 from app_common import Blocked, save
 import app_runtime as runtime
+import app_releases
+import app_storage as storage
 import immich
 import worker
 
@@ -24,6 +26,15 @@ class RuntimeIdentityTest(unittest.TestCase):
         with patch.object(runtime, "run", return_value=json.dumps([row])):
             with self.assertRaises(runtime.Unmanaged):
                 runtime.containers(job_id)
+
+    def test_vectorchord_prerequisite_blocks_upgrade_before_mutations(self):
+        release = {"version": "v4.0.1", "notes": "Edited release notes."}
+        with patch.object(app_releases, "run", return_value="0.3.1"):
+            with self.assertRaisesRegex(Blocked, "VectorChord 0.4"):
+                app_releases.verify_database(release, "a" * 64, "/usr/bin/podman")
+        with patch.object(app_releases, "run", return_value="1.5.0") as psql:
+            app_releases.verify_database(release, "a" * 64, "/usr/bin/podman")
+            self.assertIn("SELECT extversion FROM pg_extension WHERE extname = 'vchord'", psql.call_args.args)
 
 
 class FlowTest(Fixture):
@@ -139,8 +150,8 @@ class FlowTest(Fixture):
 
         self.execute("stop")
         runtime.port_released.return_value = False
-        self.assertIn("port is still in use", self.worker.status(self.worker.load())["startBlocked"])
-        with self.assertRaisesRegex(Blocked, "port is still in use"):
+        self.assertIn("port is busy", self.worker.status(self.worker.load())["startBlocked"])
+        with self.assertRaisesRegex(Blocked, "port is busy"):
             self.worker.request(dict(action="start", jobId=original["jobId"]))
 
     def test_delete_removes_only_compose_resources_and_can_restore_original_files(self):
@@ -156,7 +167,7 @@ class FlowTest(Fixture):
         sample = library / "sample"
         sample.write_text("preserved")
         removed = self.execute("delete")
-        self.assertEqual((removed["state"], removed["operation"], removed["url"]), ("deleted", "delete", ""))
+        self.assertEqual((removed["state"], removed["operation"], removed["url"]), ("deleted", "remove", ""))
         self.assertEqual(self.calls[-2:], [("stop",), ("down",)])
         disabled.assert_called_once_with(self.home)
         self.assertEqual(sample.read_text(), "preserved")
@@ -166,6 +177,70 @@ class FlowTest(Fixture):
         self.assertEqual(self.worker.load()["files"], original["files"])
         self.assertEqual(self.worker.load()["config"], original["config"])
         self.assertEqual(self.calls.count(("pull",)), 1)
+
+    def test_verified_update_recreates_stack_and_preserves_data(self):
+        self.job["config"] = worker.options(dict(media=self.root["id"], database=self.root["id"],
+            timezone="Etc/UTC", ml=True, port=2284, layout=2))
+        save(self.worker.job_file, self.job)
+        self.stub(worker.app_ports, "check")
+        self.stub(runtime, "verify_binds")
+        self.execute()
+        original = self.worker.load()
+        library = self.home / "Applications/Immich/library"
+        sample = library / "sample"
+        sample.write_text("preserved")
+        release = {"version": "v4.0.1", "notes": "A patch release", "checkedAt": 123,
+                   "assets": dict.fromkeys(immich.ASSETS, {})}
+        self.stub(app_releases, "get", return_value=release)
+        self.stub(app_releases, "run", return_value="0.4.0")
+        def asset(candidate):
+            return (ROOT / "tests/apps/fixtures/immich-v4.0.0" / candidate).read_text()
+        release["assets"] = {name: name for name in immich.ASSETS}
+        immich.download_asset.side_effect = asset
+        self.stub(app_releases, "pinned_image", side_effect=lambda service, tag, _: f"ghcr.io/immich-app/{service}:{tag}@sha256:" + "f"*64)
+        self.stub(runtime, "server_version", return_value=(4, 0, 1))
+        self.worker.request(dict(action="update", jobId=original["jobId"], version="v4.0.1", reviewed=True))
+        result = self.execute()
+        self.assertEqual((result["version"], result["state"], result["operation"]), ("v4.0.1", "access_required", "update"))
+        self.assertEqual(self.calls[-4:], [("stop",), ("down",), ("config",), ("up", "-d", "--no-recreate")])
+        self.assertEqual(sample.read_text(), "preserved")
+        self.assertEqual(self.worker.load()["config"], original["config"])
+        self.assertNotIn("upgradeUnconfirmed", self.worker.load())
+
+    def test_permanent_delete_releases_only_the_recorded_installation(self):
+        self.job["config"] = worker.options(dict(media=self.root["id"], database=self.root["id"],
+            timezone="Etc/UTC", ml=True, port=2284, layout=2))
+        save(self.worker.job_file, self.job)
+        self.stub(worker.app_ports, "check")
+        release_port = self.stub(worker.app_ports, "release")
+        self.stub(runtime, "verify_binds")
+        self.stub(runtime, "disable")
+        self.execute()
+        base = self.home / "Applications/Immich"
+        unrelated = base.parent / "Other app"
+        unrelated.mkdir()
+        (unrelated / "data").write_text("keep")
+        (base / "library" / "outside").symlink_to(unrelated, target_is_directory=True)
+        def run_worker(*args, **_):
+            if args[:2] == (runtime.PODMAN, "unshare"):
+                project, device, inode, job, mount = args[-5:]
+                storage.erase_installation(base, (int(device), int(inode)), {"jobId": job, "mount": mount})
+                self.assertEqual(project, str(base))
+        worker.run.side_effect = run_worker
+        with self.assertRaisesRegex(Blocked, "Type DELETE IMMICH"):
+            self.worker.request(dict(action="delete-data", jobId=self.job["jobId"], confirmation="delete"))
+        self.worker.request(dict(action="delete-data", jobId=self.job["jobId"], confirmation="DELETE IMMICH"))
+        self.assertEqual(self.execute()["state"], "purged")
+        self.assertFalse(base.exists())
+        self.assertEqual((unrelated / "data").read_text(), "keep")
+        release_port.assert_called_once_with(self.home, self.job["jobId"], 2284)
+        self.stub(worker.app_ports, "preview", return_value=2284)
+        self.stub(worker.app_ports, "reserve", return_value=2284)
+        accepted = self.worker.request(dict(action="install", drive=self.root["id"]))
+        self.assertNotEqual(accepted["jobId"], self.job["jobId"])
+        self.worker.execute(["work", accepted["jobId"]])
+        self.assertEqual(self.worker.load()["state"], "access_required")
+        self.assertEqual((unrelated / "data").read_text(), "keep")
 
     def test_no_up_after_mount_changes_while_pulling(self):
         def change(project, *args):

@@ -5,7 +5,9 @@ umask 077
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
-[[ $EUID == 0 && $# == 2 ]] || fail 'Run as root with the paired Linux account and server NetBird IPv4 address.'
+[[ $EUID == 0 && ( $# == 2 || $# == 3 && $3 == --refresh-only ) ]] ||
+    fail 'Run as root with the paired Linux account and server NetBird IPv4 address.'
+refresh_only=${3:-}
 owner=$1
 netbird_ip=$2
 [[ $owner =~ ^[a-z_][a-z0-9_-]{0,31}$ && $owner != root && $owner != nexora ]] || fail 'Use an existing rootless SSH account.'
@@ -30,6 +32,7 @@ config=/etc/nexora-apps.json
 lib=/usr/local/lib/nexora/apps
 bin=/usr/local/bin/nexora-apps
 policy="$config_dir/podman/contexts.json"
+[[ -z $refresh_only || -f $config ]] || fail 'Discover is not enrolled on this server.'
 if [[ -e $config || -L $config ]]; then
     [[ -f $config && ! -L $config && $(stat -c %u:%a -- "$config") == 0:644 ]] ||
         fail 'Review the existing Discover configuration ownership and mode.'
@@ -42,6 +45,7 @@ as_owner() {
 
 [[ -x /usr/bin/podman && -x /usr/bin/podman-compose ]] || fail 'Rootless Podman Compose dependencies are missing.'
 if [[ ! -f /var/lib/systemd/linger/$owner ]]; then
+    [[ -z $refresh_only ]] || fail 'Enable lingering for the existing Discover account before repairing its helper.'
     printf '%s\n' "Discover needs the systemd user manager for $owner to remain available after SSH logout and start at boot."
     printf '%s' "Enable lingering for $owner? [y/N] "
     IFS= read -r answer
@@ -89,8 +93,8 @@ replace_file "$source_dir/nexora-deploy.conf" /etc/tmpfiles.d/nexora-deploy.conf
 /usr/bin/systemd-tmpfiles --create /etc/tmpfiles.d/nexora-deploy.conf
 [[ -f /run/nexora-deploy.lock && ! -L /run/nexora-deploy.lock &&
     $(stat -c %u:%a /run/nexora-deploy.lock) == 0:644 ]] || fail 'Discover maintenance lock is unavailable.'
-exec {lock} < /run/nexora-deploy.lock
-flock -xn "$lock" || fail 'Another deployment or maintenance operation is active.'
+exec 9< /run/nexora-deploy.lock
+flock -xn 9 || fail 'Another deployment or maintenance operation is active.'
 
 retire_legacy_database_timer() {
     local timer=nexora-immich-backup.timer worker=nexora-immich-backup.service timer_path worker_path answer
@@ -111,9 +115,10 @@ retire_legacy_database_timer() {
         -z $(as_owner /usr/bin/systemctl --user show -p DropInPaths --value "$timer") &&
         -z $(as_owner /usr/bin/systemctl --user show -p DropInPaths --value "$worker") ]] ||
         fail 'Review the existing Immich backup timer. It is outside the known Nexora configuration.'
-    as_owner /usr/bin/grep -Fxq 'Description=Nexora Immich database backup schedule' "$timer_path" &&
-        as_owner /usr/bin/grep -Fxq 'ExecStart=/usr/local/bin/nexora-apps backup' "$worker_path" ||
+    if ! as_owner /usr/bin/grep -Fxq 'Description=Nexora Immich database backup schedule' "$timer_path" ||
+        ! as_owner /usr/bin/grep -Fxq 'ExecStart=/usr/local/bin/nexora-apps backup' "$worker_path"; then
         fail 'Review the existing Immich backup timer. It is outside the known Nexora configuration.'
+    fi
     printf '%s\n' 'Nexora can retire its old Immich database backup schedule. Saved dumps and Immich settings are preserved.'
     printf '%s' 'Retire the Nexora-owned Immich backup timer? [y/N] '
     IFS= read -r answer
@@ -125,7 +130,7 @@ retire_legacy_database_timer() {
     esac
 }
 
-retire_legacy_database_timer
+if [[ -z $refresh_only ]]; then retire_legacy_database_timer; fi
 
 shopt -s nullglob
 modules=("$source_dir/"*.py)
@@ -138,6 +143,11 @@ for asset in "${catalog[@]}"; do
     replace_file "$asset" "$lib/catalog/immich/${asset##*/}" 0644
 done
 replace_file "$source_dir/nexora-apps" "$bin" 0755
+
+if [[ -n $refresh_only ]]; then
+    printf '%s\n' 'Updated the Discover worker while keeping the existing app and HTTPS configuration.'
+    exit 0
+fi
 
 if [[ ! -e $config ]]; then
     stage=$(mktemp "/etc/.nexora-apps.XXXXXXXX")
@@ -189,7 +199,7 @@ PYTHON
                 trap - EXIT
             fi
         else
-            printf '%s\n' 'The HTTPS origin could not be verified as this server’s NetBird address. Access remains unconfigured.' >&2
+            printf '%s\n' 'The HTTPS origin could not be verified for this NetBird address. Access remains unconfigured.' >&2
         fi
     fi
 fi

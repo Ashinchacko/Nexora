@@ -114,6 +114,22 @@ def ping(conn):
     finally:
         conn.close()
 
+def server_version(port):
+    conn = HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        conn.request("GET", "/api/server/version")
+        response = conn.getresponse()
+        if response.status == 200:
+            body = json.loads(response.read(4096))
+            result = tuple(body[name] for name in ("major", "minor", "patch"))
+            if all(type(number) is int and 0 <= number < 1000000 for number in result):
+                return result
+    except (HTTPException, OSError, ValueError, KeyError, TypeError):
+        pass
+    finally:
+        conn.close()
+    return None
+
 
 def stopped(current):
     if not current:
@@ -124,7 +140,7 @@ def stopped(current):
 
 
 def port_released(port):
-    return port not in app_ports.listeners() and app_ports.available(port)
+    return app_ports.available(port)
 
 
 def wait_stopped(job_id, current, port):
@@ -135,8 +151,7 @@ def wait_stopped(job_id, current, port):
         if exited and (port is None or port_released(port)):
             return
         if time.monotonic() >= deadline:
-            raise Blocked("The Immich web port is still in use after the containers stopped." if exited
-                          else "The Immich containers did not finish stopping.")
+            raise Blocked(app_ports.busy_message(port) if exited else "The Immich containers did not finish stopping.")
         time.sleep(0.5)
 
 

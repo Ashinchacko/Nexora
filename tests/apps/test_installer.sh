@@ -41,9 +41,34 @@ configure_discover
 [[ $installed == 2 && $dependencies == 2 ]]
 printf '%s\n' 'Discover installer handoff fixtures passed.'
 
+installer_source=$root
+pairing_ip=100.72.13.4
+enrolled=false
+refreshed=0
+as_root() {
+    case "$1" in
+        test) [[ $* == 'test -e /etc/nexora-apps.json' ]] && "$enrolled" ;;
+        jq) [[ ${*: -1} == /etc/nexora-apps.json ]]; printf '%s\n' fixture-media ;;
+        /usr/bin/bash)
+            [[ $# == 5 && $2 == "$root/deploy/apps/install.sh" && $3 == fixture-media &&
+                $4 == 100.72.13.4 && $5 == --refresh-only ]] || return 1
+            (( refreshed += 1 ))
+            ;;
+        *) return 1 ;;
+    esac
+}
+refresh_discover
+[[ $refreshed == 0 ]]
+enrolled=true
+refresh_discover
+[[ $refreshed == 1 ]]
+printf '%s\n' 'Discover upgrade preserves the enrolled account and invokes the helper-only refresh.'
+
 # Source only the retirement function. Running the full installer would
 # require a real enrolled account and rootless Podman setup.
+# shellcheck source=/dev/null
 source <(sed -n '/^retire_legacy_database_timer() {$/,/^}$/p' "$root/deploy/apps/install.sh")
+# shellcheck disable=SC2034
 user_home=/fixture/home
 as_owner() {
     case "$*" in

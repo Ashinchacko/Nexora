@@ -1,6 +1,5 @@
 """Persistent localhost port reservations for the enrolled rootless app owner."""
 
-import errno
 import json
 from pathlib import Path
 import re
@@ -55,7 +54,7 @@ def listeners():
     return ports
 
 
-def container_ports(exclude=None):
+def container_ports(exclude=None, *, loopback_only=False):
     ids = run(PODMAN, "ps", "--all", "--no-trunc", "--format", "{{.ID}}").split()
     require(len(ids) <= 512 and all(CONTAINER_ID.fullmatch(identifier) for identifier in ids),
             "Podman container port inventory is unavailable.")
@@ -86,38 +85,39 @@ def container_ports(exclude=None):
                     host_port = point.get("HostPort") if isinstance(point, dict) else None
                     require(isinstance(host_port, str) and re.fullmatch(r"[0-9]{1,5}", host_port),
                             "Podman returned an ambiguous host port.")
+                    if loopback_only and point.get("HostIp", "") not in {
+                        "", "0.0.0.0", "127.0.0.1", "::", "::ffff:127.0.0.1"
+                    }:
+                        continue
                     found.add(int(host_port))
         require(observed == set(batch), "Podman container port inventory changed.")
     return found
 
 
 def available(port):
-    guards = []
+    # Probe the exact address in the reviewed Compose file. A NetBird HTTPS
+    # listener or an IPv6-only socket can use the same number independently.
     try:
-        for family, endpoint in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
-            try:
-                guard = socket.socket(family, socket.SOCK_STREAM)
-            except OSError as exc:
-                if family == socket.AF_INET6 and exc.errno in {errno.EPROTONOSUPPORT, errno.EAFNOSUPPORT}:
-                    continue
-                return False
-            guards.append(guard)
-            # An accepted connection can outlive the listener in TIME_WAIT after Compose stops.
-            # Check whether a new listener can take the address, as the Podman forwarder does.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as guard:
             guard.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            if family == socket.AF_INET6:
-                guard.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-            try:
-                guard.bind((endpoint, port))
-                guard.listen(1)
-            except OSError as exc:
-                if family == socket.AF_INET6 and exc.errno == errno.EADDRNOTAVAIL:
-                    continue
-                return False
+            guard.bind(("127.0.0.1", port))
+            guard.listen(1)
         return True
-    finally:
-        for guard in guards:
-            guard.close()
+    except OSError:
+        return False
+
+
+def busy_message(port):
+    endpoint = f"127.0.0.1:{port}"
+    try:
+        output = run("/usr/bin/ss", "-H", "-ltnp", f"sport = :{port}")
+        owners = {name for line in output.splitlines() if len(line.split()) > 3
+                  and line.split()[3] in {endpoint, f"0.0.0.0:{port}", f"*:{port}", f"[::]:{port}"}
+                  for name in re.findall(r'\("([A-Za-z0-9_.-]{1,40})",pid=', line)}
+    except Blocked:
+        owners = set()
+    owner = f" ({', '.join(sorted(owners))})" if owners else ""
+    return f"The Immich port is busy at {endpoint}{owner}. Stop or reconfigure the service using that address, then retry."
 
 
 def pick(mapping):
@@ -145,20 +145,35 @@ def reserve(home, job_id):
         return mapping[job_id]
 
 
-def check(home, job_id, port, own_container=False):
+def check(home, job_id, port, own_container=False, *, repair_missing=False):
     path = registry(home)
     with lock(path.with_suffix(".lock"), wait=True):
-        require(type(port) is int and reservations(path).get(job_id) == port,
+        mapping = reservations(path)
+        require(type(port) is int and port in PORTS and JOB_ID.fullmatch(job_id)
+                and (mapping.get(job_id) == port or
+                     repair_missing and job_id not in mapping and port not in mapping.values()),
                 "The saved Immich port reservation changed.")
         require(own_container is False or isinstance(own_container, str) and CONTAINER_ID.fullmatch(own_container),
                 "The existing Immich container identity is unavailable.")
-        occupied = port in listeners()
-        require(port not in container_ports(own_container or None) | SERVICE_PORTS,
-                "The reserved Immich port is configured for another service.")
-        if occupied and own_container:
+        require(port not in container_ports(own_container or None, loopback_only=True) | SERVICE_PORTS,
+                f"Another Podman container or host service reserves 127.0.0.1:{port}. Review its published ports in Podman.")
+        if not available(port):
+            if not own_container:
+                raise Blocked(busy_message(port))
             running = run(PODMAN, "inspect", "--type", "container", "--format", "{{.State.Running}}",
                           own_container)
             binding = run(PODMAN, "port", own_container, "2283/tcp") if running == "true" else ""
-            require(binding == f"127.0.0.1:{port}", "The reserved Immich port is busy.")
-        else:
-            require(not occupied and available(port), "The reserved Immich port is busy.")
+            if binding != f"127.0.0.1:{port}":
+                raise Blocked(busy_message(port))
+        if job_id not in mapping:
+            mapping[job_id] = port
+            save(path, {"version": 1, "ports": mapping})
+
+
+def release(home, job_id, port):
+    path = registry(home)
+    with lock(path.with_suffix(".lock"), wait=True):
+        mapping = reservations(path)
+        if mapping.get(job_id) == port:
+            del mapping[job_id]
+            save(path, {"version": 1, "ports": mapping})

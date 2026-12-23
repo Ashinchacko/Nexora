@@ -1108,6 +1108,14 @@ configure_discover() {
     as_root /usr/bin/bash "$source_dir/deploy/apps/install.sh" "$owner" "$ip" <&3
 }
 
+refresh_discover() {
+    local account
+    if ! as_root test -e /etc/nexora-apps.json; then return 0; fi
+    account=$(as_root jq -er '.owner | select(type == "string")' /etc/nexora-apps.json) || return 1
+    [[ $account =~ ^[a-z_][a-z0-9_-]{0,31}$ && $account != root && $account != nexora ]] || return 1
+    as_root /usr/bin/bash "$installer_source/deploy/apps/install.sh" "$account" "$pairing_ip" --refresh-only
+}
+
 main() {
     local optional_setup=false unit
     case "${1:-}" in
@@ -1195,6 +1203,10 @@ main() {
         fi
     fi
     deploy_backend || return 1
+    if [[ $install_action != install ]] && ! refresh_discover; then
+        error 'The backend was updated, but the installed Apps helper needs repair. Existing application data was preserved.'
+        return 1
+    fi
     if [[ $optional_setup == true ]]; then
         if [[ $root_is_btrfs == true ]]; then configure_backup_infrastructure --initial; fi
         configure_podman || printf 'Optional Podman setup did not complete.\n' >&2

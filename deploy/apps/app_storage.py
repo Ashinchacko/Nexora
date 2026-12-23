@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 
 from app_common import Blocked, read_file, require, run
 
@@ -285,3 +286,67 @@ def locations(config, roots, job_id=None, *, create=False):
             require(os.path.samestat(os.fstat(child), paths[role].lstat()),
                     "Storage changed during setup. Check the mounted folder.")
         yield paths
+
+
+def erase_installation(project, identity, claim):
+    """Delete a verified one-drive installation without following links or mounts."""
+    require(project.name == "Immich" and project.parent.name == "Applications"
+            and project.resolve(strict=True) == project, "The dedicated Immich directory could not be verified.")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(project.parent, flags)
+    try:
+        fd = os.open(project.name, flags, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            mount = mounted_id(fd)
+            require((info.st_dev, info.st_ino) == identity and mounted_id(parent) == mount
+                    and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                    "The dedicated Immich directory changed before deletion.")
+            marker = Path(f"/proc/self/fd/{fd}/.nexora-installation")
+            require(json.loads(read_file(marker)) == claim, "The Immich installation marker has changed.")
+            names = set(os.listdir(fd))
+            require(names <= {".nexora-installation", "config", "library", "database", "model-cache"},
+                    "Unexpected files are present beside the dedicated Immich data folders.")
+
+            def walk(directory_fd, names, *, remove):
+                for name in names:
+                    child = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory_fd)
+                    try:
+                        info = os.fstat(child)
+                        require(mounted_id(child) == mount, "A mounted filesystem is nested in the Immich data.")
+                        if stat.S_ISDIR(info.st_mode):
+                            opened = os.open(".", flags, dir_fd=child)
+                            try:
+                                walk(opened, os.listdir(opened), remove=remove)
+                            finally:
+                                os.close(opened)
+                        if remove:
+                            require(os.path.samestat(info, os.stat(name, dir_fd=directory_fd, follow_symlinks=False)),
+                                    "An Immich data entry changed during deletion.")
+                            if stat.S_ISDIR(info.st_mode):
+                                os.rmdir(name, dir_fd=directory_fd)
+                            else:
+                                os.unlink(name, dir_fd=directory_fd)
+                    finally:
+                        os.close(child)
+
+            dedicated = names - {".nexora-installation"}
+            walk(fd, dedicated, remove=False)
+            walk(fd, dedicated, remove=True)
+            require(os.listdir(fd) == [".nexora-installation"] and
+                    os.path.samestat(os.fstat(fd), os.stat(project.name, dir_fd=parent, follow_symlinks=False)),
+                    "The Immich directory changed during deletion.")
+            os.unlink(".nexora-installation", dir_fd=fd)
+            os.rmdir(project.name, dir_fd=parent)
+            os.fsync(parent)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+
+if __name__ == "__main__":
+    # Podman unshare maps the backed-up PostgreSQL ownership into the enrolled
+    # account's namespace. This process has no host-root authority.
+    project, device, inode, job, mount = sys.argv[1:]
+    erase_installation(Path(project), (int(device), int(inode)), {"jobId": job, "mount": mount})
