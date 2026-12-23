@@ -25,6 +25,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
 | Codex/pcheck | Podman Updates and Immich | server/internal/podman and nexora/podman*, Android Apps Updates and live models/tests, deploy/podman and tests/podman, docs/podman.md, deploy/apps Immich update helper and worker.py, tests/apps/test_immich_update.py, server/cmd/nexora/main.go Podman checker only; install.sh, NEXORA_CONTEXT.md and NEXORA_COLLABORATION.md Updates only cleared by owner | codex/podman-check-repair | Active. Supplemental work on codex/podman-digest-recovery covers deploy/podman/install.sh, registry_release.go, registry_test.go and NEXORA_CONTEXT.md while the unpublished worktree is recovered. | 2026-12-21 08:34 UTC |
+| Codex/rinto-admin-notifications | Persistent notifications and multi-administrator enrollment (2026-12-23 14:16 UTC) | server/internal/nexora/admin*.go, notification*.go, api.go, store.go; server/cmd/nexora/main.go (admin and lifecycle wiring only); Android auth and notifications including descendants, AuthenticatedApp.kt, NexoraApp.kt, MainActivity.kt and matching tests; install.sh, deploy/installer.sh, deploy/install-backend.sh (admin only); README.md, NEXORA_CONTEXT.md, workplan.md, docs/backend-api.md, tests/install-wizard-test.sh | rinto | Active. Existing Podman and Updates implementation remains reserved separately. | 2026-12-23 14:16 UTC |
 
 ## Handle conflicts
 
