@@ -30,6 +30,8 @@ class PairedAuthRepositoryTest {
         var badCredentials = false
         var invalidSession = false
         var rejectCa = false
+        var rejectInvitation = false
+        var rejectReauthentication = false
         var vaultWrites = 0
         var duringRequest: (String) -> Unit = {}
 
@@ -43,6 +45,37 @@ class PairedAuthRepositoryTest {
             duringRequest(path)
             return when (path) {
                 "health" -> JSONObject().put("service", "nexora").put("status", "online")
+                "auth/enroll" -> {
+                    assertEquals("verified-ca", connection.ca)
+                    assertNull(token)
+                    assertEquals("A".repeat(43), payload?.getString("token"))
+                    if (rejectInvitation) throw ApiFailure(403, "Invitation expired", code = "invitation_invalid")
+                    account().put("token", bearer)
+                }
+                "admin/accounts" -> {
+                    assertEquals(bearer, token)
+                    JSONObject("""{"current_id":7,"administrators":[
+                        {"id":7,"username":"owner","status":"active","devices":[]},
+                        {"id":-5,"username":"second-admin","status":"pending","devices":[],"expires_at":1800001200}
+                    ]}""")
+                }
+                "admin/remove" -> {
+                    assertEquals(bearer, token)
+                    assertEquals(-5L, payload?.getLong("account_id"))
+                    assertEquals("a fixture password", payload?.getString("password"))
+                    if (rejectReauthentication) throw ApiFailure(403, "Invalid password", code = "invalid_credentials")
+                    JSONObject().put("ok", true)
+                }
+                "notifications?after=25" -> {
+                    assertEquals(bearer, token)
+                    JSONObject().put("notifications", org.json.JSONArray())
+                }
+                "notifications/read" -> {
+                    assertEquals(bearer, token)
+                    assertEquals("12", payload?.get("id"))
+                    assertEquals("acknowledge", payload?.getString("action"))
+                    JSONObject()
+                }
                 "auth/login" -> {
                     assertNotNull(connection.ca)
                     assertNull(token)
@@ -93,7 +126,7 @@ class PairedAuthRepositoryTest {
             }
         }
 
-        private fun account() = JSONObject().put("username", "owner").put("expires_at", time / 1000 + 3600)
+        private fun account() = JSONObject().put("username", "owner").put("id", 7).put("expires_at", time / 1000 + 3600)
 
         override fun retrieveCa(connection: PairedConnection): String {
             calls += "tls/ca"
@@ -143,6 +176,71 @@ class PairedAuthRepositoryTest {
         assertEquals(2721L, f.record?.connection?.server?.uptimeSeconds)
         assertNull(f.record?.rememberedToken)
         assertTrue(repository.hasCurrentAccess())
+    }
+
+    @Test fun invitationCannotWritePairingBeforeTrustAndSuccessfulEnrollment() = runBlocking {
+        val f = Fixture()
+        val repository = f.repository()
+        val code = ScannedPairing(f.first, "A".repeat(43))
+        f.rejectCa = true
+        assertFalse(repository.enroll(code, "an example passphrase", "Phone", true).success)
+        assertEquals(listOf("health", "tls/ca"), f.calls)
+        assertNull(f.record)
+
+        f.rejectCa = false
+        f.rejectInvitation = true
+        assertTrue(repository.verifyInvitation(f.first).success)
+        assertNull(f.record)
+        assertFalse(repository.enroll(code, "an example passphrase", "Phone", true).success)
+        assertNull(f.record)
+
+        f.rejectInvitation = false
+        assertTrue(repository.enroll(code, "an example passphrase", "Phone", true).success)
+        assertEquals(f.bearer, f.record?.rememberedToken)
+        assertEquals(7L, (repository.state.value as AuthState.SignedIn).session.administratorId)
+        assertFalse(requireNotNull(f.record).connection.pairing.json().has("enrollment_token"))
+    }
+
+    @Test fun backgroundOnlyUsesRememberedAccountAndKeepsUIState() = runBlocking {
+        val f = Fixture()
+        val repository = f.repository()
+        assertNull(repository.backgroundNotifications(after = 25))
+        f.record = PairedRecord(PairedConnection(f.first, "verified-ca"), f.bearer)
+        val expected = notificationScope(f.first, "owner", 7)
+        val page = repository.backgroundNotifications(cursorFor = {
+            assertEquals(expected, it)
+            25L
+        })
+        assertEquals(expected, page?.first)
+        assertEquals(AuthState.Restoring, repository.state.value)
+
+        assertTrue(repository.refresh() is AuthState.SignedIn)
+        val session = (repository.state.value as AuthState.SignedIn).session.id
+        repository.notificationAction(session, "acknowledge", 12)
+        f.duringRequest = { path -> if (path.startsWith("notifications?")) f.record = null }
+        assertNull(repository.backgroundNotifications(after = 25))
+    }
+
+    @Test fun administratorManagementRequiresSessionAndKeepsItOnFailedReauthentication() = runBlocking {
+        val f = Fixture()
+        val repository = f.repository()
+        assertTrue(repository.pair(f.first).success)
+        assertTrue(repository.signIn("owner", "fixture password", false).success)
+        val session = (repository.state.value as AuthState.SignedIn).session.id
+        val directory = repository.administrators(session)
+        assertEquals(7L, directory.currentId)
+        assertEquals(2, directory.accounts.size)
+        assertFalse(directory.accounts.last().active)
+        assertEquals(1_800_001_200L, directory.accounts.last().expiresAt)
+
+        f.rejectReauthentication = true
+        val bad = runCatching {
+            repository.manageAdministrator(session, AdministratorChange.Remove(-5), "a fixture password")
+        }.exceptionOrNull() as ApiFailure
+        assertEquals("invalid_credentials", bad.code)
+        assertTrue(repository.state.value is AuthState.SignedIn)
+        f.rejectReauthentication = false
+        repository.manageAdministrator(session, AdministratorChange.Remove(-5), "a fixture password")
     }
 
     @Test fun verifiesSavedHealthEvenWithoutRememberedSession() = runBlocking {

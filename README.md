@@ -47,3 +47,9 @@ The fixtures use simulated NetBird and Management API responses. TLS checks run 
 The server reads Linux disk, filesystem and MD statistics without granting Nexora raw device permissions. The Home picker and System → Storage use the same inventory. Unmounted disks can show capacity with usage unavailable. Btrfs groups and Linux MD arrays are distinct.
 
 The wizard installs a separate root-owned SMART collector on a ten-minute timer. The HTTPS service reads its short-lived reports without disk access or sudo. The collector checks eligible whole disks, requests standby protection on ATA/SCSI drives and skips inactive NVMe controllers. Unsupported drives and USB bridges can report health as unavailable.
+
+## Administrators and notifications
+
+Run `bash install.sh` on the server and choose **Add administrator** to show a short-lived invitation QR. On the new phone, connect to the authorized NetBird network, scan the QR in Nexora, and choose an independent password. **Manage administrators** revokes pending invitations or account access. Android **Administration** lists active and pending accounts and their registered Nexora devices.
+
+Open the bell for server notification history. Under **Settings → Notification Settings**, choose which alerts appear on this device. Enable **Keep me signed in** to let Android check notifications periodically when the app is closed. Notifications can arrive late while Android defers background work or NetBird is disconnected. [API and access boundaries](docs/backend-api.md)

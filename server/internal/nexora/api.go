@@ -71,6 +71,8 @@ func (a *api) routes() http.Handler {
 		w.Write(a.ca)
 	})
 	mux.HandleFunc("POST /api/v1/auth/login", a.login)
+	a.administratorRoutes(mux)
+	a.notificationRoutes(mux)
 	a.powerRoutes(mux)
 	a.driveProtectionRoutes(mux)
 	a.serviceRoutes(mux)
@@ -270,7 +272,7 @@ func (a *api) login(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusUnsupportedMediaType, "expected_json")
 		return
 	}
-	var credentials Credentials
+	var credentials LoginRequest
 	if err := DecodeJSON(http.MaxBytesReader(w, r.Body, 4096), &credentials); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -281,6 +283,7 @@ func (a *api) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !a.allowLogin(r.RemoteAddr) {
+		a.adminLoginLimited(r.Context())
 		w.Header().Set("Retry-After", "60")
 		apiError(w, http.StatusTooManyRequests, "login_rate_limited")
 		return
@@ -293,8 +296,10 @@ func (a *api) login(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusTooManyRequests, "login_rate_limited")
 		return
 	}
-	account, token, err := a.store.login(r.Context(), credentials, a.now())
+	account, token, err := a.store.loginDevice(r.Context(), credentials, a.now())
 	switch {
+	case errors.Is(err, errDeviceRevoked):
+		apiError(w, http.StatusForbidden, "device_revoked")
 	case errors.Is(err, errInvalidCredentials):
 		apiError(w, http.StatusUnauthorized, "invalid_credentials")
 	case err != nil:

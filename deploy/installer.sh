@@ -125,17 +125,19 @@ choose_install_action() {
     local answer
     if ! installed_nexora; then install_action=install; return 0; fi
     printf '\nExisting Nexora installation found.\n\n'
-    printf '%s\n' '1. Update Nexora' '2. Repair installation' '3. View installation status' '4. Uninstall Nexora' '5. Exit'
+    printf '%s\n' '1. Update Nexora' '2. Repair installation' '3. Add administrator' '4. Manage administrators' '5. View server status' '6. Uninstall Nexora' '7. Exit'
     while true; do
-        printf 'Choose an option [5]: '
+        printf 'Choose an option [7]: '
         IFS= read -r -u 3 answer || return 1
-        case "${answer:-5}" in
+        case "${answer:-7}" in
             1) install_action=update; return ;;
             2) install_action=repair; return ;;
-            3) install_action=status; return ;;
-            4) install_action=uninstall; return ;;
-            5) install_action='exit'; return ;;
-            *) printf 'Enter a number from 1 to 5.\n' ;;
+            3) install_action=invite_admin; return ;;
+            4) install_action=manage_admins; return ;;
+            5) install_action=status; return ;;
+            6) install_action=uninstall; return ;;
+            7) install_action='exit'; return ;;
+            *) printf 'Enter a number from 1 to 7.\n' ;;
         esac
     done
 }
@@ -190,4 +192,53 @@ show_ready() {
     printf '%s\n' "$qr"
     printf 'Connect your phone to NetBird, open Nexora, scan the QR code, and sign in.\n'
     if confirm 'Show manual pairing details?'; then print_pairing_details "$pairing_ip" "$pairing_fingerprint"; fi
+}
+
+installed_admin_command() {
+    as_root test -x /usr/local/bin/nexora-server ||
+        { error 'Choose Repair to install the Nexora server first.'; return 1; }
+    as_root runuser -u nexora -- /usr/local/bin/nexora-server "$@"
+}
+
+invite_administrator() {
+    local username identity ip fingerprint invite payload format
+    as_root systemctl is-active --quiet nexora.service ||
+        { error 'Start Nexora before creating an invitation.'; return 1; }
+    identity=$(as_root jq -er '.address | select(type == "string")' /etc/nexora/config.json) || return 1
+    if ! read_status || ! is_connected; then
+        error 'Connect the server to NetBird before creating an invitation.'
+        return 1
+    fi
+    ip=$(jq -er '.ip' <<<"$nb_status") || return 1
+    [[ $ip == "$identity" ]] || { error 'The server address differs from its pairing configuration.'; return 1; }
+    fingerprint=$(as_root openssl x509 -in /etc/nexora/tls/ca.crt -noout -sha256 -fingerprint) || return 1
+    fingerprint=${fingerprint#*=}
+    fingerprint=${fingerprint//:/}
+    [[ $fingerprint =~ ^[A-F0-9]{64}$ ]] || return 1
+    printf 'New administrator username: '
+    IFS= read -r -u 3 username || return 1
+    invite=$(installed_admin_command --mode=invite-admin --username "$username") || return 1
+    payload=$(jq -ce --arg address "https://$ip:8443" --arg ca "SHA256:$fingerprint" '
+        .token | select(type == "string" and test("^[A-Za-z0-9_-]{43}$")) |
+        {version:1,address:$address,ca_fingerprint:$ca,enrollment_token:.}' <<<"$invite") || return 1
+    format=ANSIUTF8
+    if [[ ${NEXORA_QR_FORMAT:-} == UTF8 || ${TERM:-} == dumb || -n ${NO_COLOR:-} ]]; then format=UTF8; fi
+    printf '\nConnect the new phone to NetBird and scan this single-use invitation in Nexora.\n'
+    qrencode -t "$format" -m 4 <<<"$payload" ||
+        { error 'Could not render the invitation. Revoke it under Manage administrators.'; return 1; }
+}
+
+manage_administrators() {
+    local accounts selected
+    accounts=$(installed_admin_command --mode=list-admins) || return 1
+    jq -r '.[] | "\(.id)  \(.username)  \(.status)"' <<<"$accounts" || return 1
+    printf '\nAccount or invitation ID to revoke [leave blank to return]: '
+    IFS= read -r -u 3 selected || return 1
+    [[ -n $selected ]] || return 0
+    [[ $selected =~ ^-?[1-9][0-9]{0,17}$ ]] || { error 'Enter an ID from the list.'; return 1; }
+    jq -e --argjson id "$selected" 'any(.[]; .id == $id)' <<<"$accounts" >/dev/null ||
+        { error 'That account or invitation is no longer in the list.'; return 1; }
+    confirm 'Revoke this administrator or pending invitation and its Nexora sessions?' || return 0
+    installed_admin_command --mode=remove-admin --account-id "$selected" || return 1
+    printf 'Access revoked.\n'
 }

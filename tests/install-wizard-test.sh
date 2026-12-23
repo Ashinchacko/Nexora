@@ -17,7 +17,7 @@ installed_nexora() { [[ -e $fixture/installed ]]; }
 choose_install_action
 assert_equal "$install_action" install
 touch "$fixture/installed"
-for pair in 1:update 2:repair 3:status 4:uninstall 5:exit; do
+for pair in 1:update 2:repair 3:invite_admin 4:manage_admins 5:status 6:uninstall 7:exit; do
     choose_install_action 3<<<"${pair%:*}" >/dev/null
     assert_equal "$install_action" "${pair#*:}"
 done
@@ -193,5 +193,32 @@ if NEXORA_FIXTURE_BREAK_APPS=true exercise_wizard repair '' /fixture/root >"$fix
     fail 'reported success after Apps enrollment failed'
 fi
 if grep -q 'Fixture pairing screen' "$fixture/bad-auth" "$fixture/bad-apps"; then fail 'paired a partial installation'; fi
+
+(
+    nb_status='{"ip":"100.64.9.10"}'
+    read_status() { :; }
+    is_connected() { :; }
+    printf -v token '%043d' 0
+    printf -v ca '%064d' 0
+    as_root() {
+        case "$1" in
+            jq) jq -er '.address' <<<'{"address":"100.64.9.10"}' ;;
+            openssl) printf 'sha256 Fingerprint=%s\n' "$ca" ;;
+            systemctl) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    installed_admin_command() {
+        [[ "$*" == '--mode=invite-admin --username fixture-admin' ]] || return 1
+        jq -cn --arg token "$token" '{token:$token}'
+    }
+    qrencode() { cat > "$fixture/admin-qr"; }
+    invite_administrator 3<<<fixture-admin >"$fixture/admin-instructions"
+    jq -e --arg token "$token" --arg ca "SHA256:$ca" 'keys ==
+        ["address","ca_fingerprint","enrollment_token","version"] and
+        .address == "https://100.64.9.10:8443" and .enrollment_token == $token and .ca_fingerprint == $ca' \
+        "$fixture/admin-qr" >/dev/null
+    if grep -Fq "$token" "$fixture/admin-instructions"; then fail 'invitation token was printed as plain text'; fi
+)
 
 printf 'Interactive installer fixtures passed.\n'

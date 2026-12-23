@@ -24,6 +24,8 @@ internal data class SshTarget(
         .put("host_key_algorithm", hostKeyAlgorithm).put("host_key_fingerprint", hostKeyFingerprint)
 }
 
+internal class ScannedPairing(val pairing: Pairing, val enrollmentToken: String? = null)
+
 @ConsistentCopyVisibility
 internal data class Pairing private constructor(val address: String, val fingerprint: String, val ssh: SshTarget? = null) {
     val ip: String get() = URI(address).host
@@ -42,8 +44,9 @@ internal data class Pairing private constructor(val address: String, val fingerp
         private val separatedHex = Regex("""(?:[0-9A-F]{2}:){31}[0-9A-F]{2}""")
         private const val ws = "[ \\t\\r\\n]*"
         private val sshField = """(?:"port"$ws:$ws[1-9][0-9]{0,4}|"username"$ws:$ws"[A-Za-z_][A-Za-z0-9_-]{0,31}"|"host_key_algorithm"$ws:$ws"ssh-ed25519"|"host_key_fingerprint"$ws:$ws"SHA256:[A-Za-z0-9+/]{43}")"""
-        private val qrField = """(?:"version"$ws:$ws(?:1)|"address"$ws:$ws"[^"\\\x00-\x1F]+"|"ca_fingerprint"$ws:$ws"[Ss][Hh][Aa]256:[0-9a-fA-F]{64}"|"ssh"$ws:$ws\{$ws$sshField(?:$ws,$ws$sshField){3}$ws\})"""
-        private val qrShape = Regex("""$ws\{$ws$qrField(?:$ws,$ws$qrField){2,3}$ws\}$ws""")
+        private val qrField = """(?:"version"$ws:$ws(?:1)|"address"$ws:$ws"[^"\\\x00-\x1F]+"|"ca_fingerprint"$ws:$ws"[Ss][Hh][Aa]256:[0-9a-fA-F]{64}"|"enrollment_token"$ws:$ws"[A-Za-z0-9_-]{43}"|"ssh"$ws:$ws\{$ws$sshField(?:$ws,$ws$sshField){3}$ws\})"""
+        private val qrFields = Regex(qrField)
+        private val qrShape = Regex("""$ws\{$ws$qrField(?:$ws,$ws$qrField){2,4}$ws\}$ws""")
 
         fun manual(address: String, fingerprint: String): Pairing {
             val ip = addressPattern.matchEntire(address.trim())?.groupValues?.get(1)
@@ -57,13 +60,30 @@ internal data class Pairing private constructor(val address: String, val fingerp
         }
 
         fun qr(value: String): Pairing {
+            val scanned = scan(value)
+            require(scanned.enrollmentToken == null) { "This is an administrator invitation." }
+            return scanned.pairing
+        }
+
+        fun scan(value: String): ScannedPairing {
             require(value.length <= 1024 && qrShape.matches(value)) { "This is not a version 1 Nexora pairing QR code." }
             val fields = runCatching { JSONObject(value) }.getOrNull()
-            require(fields != null && fields.length() == (if (fields.has("ssh")) 4 else 3) && fields.opt("version") == 1 &&
+            require(fields != null && fields.opt("version") == 1 &&
                 fields.opt("address") is String && fields.opt("ca_fingerprint") is String
             ) { "This is not a version 1 Nexora pairing QR code." }
-            return stored(fields)
+            val token = fields.opt("enrollment_token") as? String
+            val expectedSize = 3 + (if (fields.has("ssh")) 1 else 0) + (if (token == null) 0 else 1)
+            require(fields.length() == expectedSize && qrFields.findAll(value).count() == expectedSize &&
+                (token == null || isEnrollmentToken(token))) {
+                "Invalid administrator invitation."
+            }
+            return ScannedPairing(stored(fields), token)
         }
+
+        fun isEnrollmentToken(token: String): Boolean = token.matches(Regex("[A-Za-z0-9_-]{43}")) &&
+            runCatching {
+                Base64.getUrlEncoder().withoutPadding().encodeToString(Base64.getUrlDecoder().decode(token)) == token
+            }.getOrDefault(false)
 
         fun stored(fields: JSONObject): Pairing {
             require(fields.opt("version") == 1)

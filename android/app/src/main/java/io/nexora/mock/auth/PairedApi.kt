@@ -103,9 +103,12 @@ internal class PairedApi(context: Context) : PairedTransport {
             val powerRequest = path.startsWith("power/")
             val updatesRequest = path == "updates" || path == "updates/check"
             val podmanRequest = path.startsWith("podman/")
+            val administrationRequest = path.startsWith("admin/") || path == "auth/enroll"
+            val notificationRequest = path == "notifications" || path.startsWith("notifications/") ||
+                path.startsWith("notifications?")
             connection.readTimeout = when {
                 podmanRequest -> 36_000
-                path.startsWith("services/") -> 8_000
+                administrationRequest || path.startsWith("services/") -> 8_000
                 powerRequest || filesRequest || path == "services" -> 5_000
                 else -> 3_000
             }
@@ -126,7 +129,8 @@ internal class PairedApi(context: Context) : PairedTransport {
             }
             val status = connection.responseCode
             if (status != 200 && !(status == 202 && (podmanRequest || path == "power/reboot" || path == "power/shutdown"))) {
-                val code = if (powerRequest || filesRequest || podmanRequest) runCatching {
+                val code = if (powerRequest || filesRequest || podmanRequest || administrationRequest ||
+                    notificationRequest || path == "auth/login") runCatching {
                     connection.errorStream?.use { input ->
                         val buffer = ByteArray(1025)
                         var bytes = 0
@@ -139,12 +143,23 @@ internal class PairedApi(context: Context) : PairedTransport {
                         else null
                     }
                 }.getOrNull() else null
-                val message = when (status) {
-                    401 -> if (path == "auth/login") "The administrator username or password is incorrect."
-                        else "Your session has expired. Sign in again."
-                    429 -> if (podmanRequest) "The server is busy. Try again in a moment."
-                        else "Too many sign-in attempts. Wait a minute and try again."
-                    else -> "The Nexora server returned an error (HTTP $status)."
+                val message = when {
+                    code == "invitation_invalid" || path == "auth/enroll" && status == 401 ->
+                        "This invitation has expired, was revoked, or was already used. Ask the server administrator for a new QR code."
+                    code == "last_administrator" -> "Keep at least one active administrator."
+                    code == "account_not_found" -> "This administrator or invitation is no longer available."
+                    code == "device_not_found" -> "This device is no longer registered."
+                    code == "device_revoked" -> "This device's Nexora access has been revoked."
+                    code == "invalid_credentials" && path.startsWith("admin/") -> "Your administrator password is incorrect."
+                    code == "invalid_request" && path == "auth/enroll" ->
+                        "Check the account details. Use a password with at least 15 characters and no control characters."
+                    else -> when (status) {
+                        401 -> if (path == "auth/login") "The administrator username or password is incorrect."
+                            else "Your session has expired. Sign in again."
+                        429 -> if (podmanRequest) "The server is busy. Try again in a moment."
+                            else "Too many sign-in attempts. Wait a minute and try again."
+                        else -> "The Nexora server returned an error (HTTP $status)."
+                    }
                 }
                 throw ApiFailure(status, message, code = code)
             }
@@ -154,7 +169,8 @@ internal class PairedApi(context: Context) : PairedTransport {
                 val maxBytes = when {
                     podmanRequest -> 4 * 1024 * 1024
                     updatesRequest -> 2 * 1024 * 1024
-                    path == "backup" || path == "drive-protection" -> 512 * 1024
+                    administrationRequest || notificationRequest || path == "backup" ||
+                        path == "drive-protection" -> 512 * 1024
                     path.startsWith("metrics/") || path.startsWith("storage/") || filesRequest || path == "services" -> 512 * 1024
                     else -> 8192
                 }

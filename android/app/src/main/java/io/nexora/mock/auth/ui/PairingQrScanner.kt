@@ -42,6 +42,7 @@ import com.journeyapps.barcodescanner.CameraPreview
 import com.journeyapps.barcodescanner.DecoratedBarcodeView
 import com.journeyapps.barcodescanner.DefaultDecoderFactory
 import io.nexora.mock.auth.Pairing
+import io.nexora.mock.auth.ScannedPairing
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraShape
 import kotlinx.coroutines.Dispatchers
@@ -52,7 +53,7 @@ import kotlin.coroutines.suspendCoroutine
 
 @Composable
 internal fun PairingQrScanner(
-    onPairing: (Pairing) -> Unit,
+    onPairing: (ScannedPairing) -> Unit,
     onManual: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -86,7 +87,7 @@ internal fun PairingQrScanner(
 }
 
 @Composable
-private fun CameraPairingView(onPairing: (Pairing) -> Unit) {
+private fun CameraPairingView(onPairing: (ScannedPairing) -> Unit) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val window = remember(context) {
@@ -127,7 +128,7 @@ private fun CameraPairingView(onPairing: (Pairing) -> Unit) {
     fun handleResult(value: String?) {
         if (accepted || value == null || value == lastResult) return
         lastResult = value
-        runCatching { Pairing.qr(value) }.onSuccess { pairing ->
+        runCatching { Pairing.scan(value) }.onSuccess { pairing ->
             accepted = true
             scanner.pause()
             latestOnPairing(pairing)

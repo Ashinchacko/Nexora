@@ -17,3 +17,10 @@
 - [x] Let Start and Restore recheck ownership on the server and scope Podman cleanup to verified exited containers.
 - [x] Verify GitHub release discovery, conditional caching and official release assets from a Linux worker using a disposable deployment record.
 - [ ] Exercise fresh and upgraded Nexora, the real rootless Immich stack through HTTPS, release upgrade, deletion, reinstallation and reboot in a disposable Arch environment.
+
+## Administrators and notifications
+
+- [x] Migrate legacy credentials and sessions, add single-use administrator invitations, expose registered devices, and guard revocation.
+- [x] Build durable server event history and per-administrator receipts, and connect the Android inbox and remembered-session delivery.
+- [ ] Add protected producer receipts and verified Nexora actor attribution for private SSH helpers. Remaining sources include Discover, certificate operations, file transfers, and storage jobs.
+- [ ] Exercise phone QR enrollment, notification permission and background delivery, cross-device state, native Arch upgrade, and protective shutdown on disposable hardware.

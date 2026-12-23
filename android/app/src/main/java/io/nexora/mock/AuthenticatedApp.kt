@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.nexora.mock.auth.AuthState
 import io.nexora.mock.auth.PairedAuthRepository
+import io.nexora.mock.auth.admin.AdministrationScreen
 import io.nexora.mock.auth.ui.AuthBackdrop
 import io.nexora.mock.auth.ui.NexoraWordmark
 import io.nexora.mock.auth.ui.PairingScreen
@@ -420,6 +421,13 @@ internal fun AuthenticatedApp(
                                     updatePackages = { refresh -> auth.systemUpdates(signedIn.session.id, refresh) },
                                     backupModel = backupModel,
                                     fetchBackup = { auth.systemBackup(signedIn.session.id) },
+                                    liveAdministration = { modifier ->
+                                        AdministrationScreen(signedIn, modifier,
+                                            load = { auth.administrators(signedIn.session.id) },
+                                            change = { change, password ->
+                                                auth.manageAdministrator(signedIn.session.id, change, password)
+                                            })
+                                    },
                                 )
                             }
                         }
@@ -433,6 +441,15 @@ internal fun AuthenticatedApp(
                             initialError = (access as? AuthState.Unpaired)?.reason,
                             verify = { candidate ->
                                 auth.pair(candidate).also {
+                                    if (it.success) {
+                                        signInError = null
+                                        changingServer = false
+                                    }
+                                }
+                            },
+                            verifyInvitation = auth::verifyInvitation,
+                            enroll = { invitation, password, device, remember ->
+                                auth.enroll(invitation, password, device, remember).also {
                                     if (it.success) {
                                         signInError = null
                                         changingServer = false

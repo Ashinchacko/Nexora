@@ -23,6 +23,8 @@ import java.time.Instant
 import java.io.File
 import java.io.FileNotFoundException
 import java.security.KeyStore
+import java.security.SecureRandom
+import java.util.Base64
 import java.security.cert.CertificateException
 import java.util.UUID
 import javax.crypto.Cipher
@@ -58,6 +60,7 @@ internal class PairedAuthRepository(
     private val vault: PairingStorage,
     private val elapsedMillis: () -> Long,
     private val now: () -> Long = System::currentTimeMillis,
+    private val deviceId: () -> String? = { null },
 ) : AuthRepository {
     private val mutex = Mutex()
     private val accessLock = Any()
@@ -130,6 +133,58 @@ internal class PairedAuthRepository(
         }
     }
 
+    suspend fun verifyInvitation(candidate: Pairing): AuthResult = serialized {
+        try {
+            verifyHealth(PairedConnection(candidate))
+            AuthResult(true, "")
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            AuthResult(false, message(failure))
+        }
+    }
+
+    suspend fun enroll(invitation: ScannedPairing, password: String, deviceName: String, remember: Boolean): AuthResult =
+        serialized {
+            val epoch = currentGeneration()
+            val invite = invitation.enrollmentToken
+            if (invite == null || !Pairing.isEnrollmentToken(invite) ||
+                password.codePointCount(0, password.length) < 15 || password.toByteArray().size > 512 ||
+                deviceName.isBlank() || deviceName.toByteArray().size > 64 || deviceName.any(Char::isISOControl)) {
+                return@serialized AuthResult(false, "Check the invitation and account details.")
+            }
+            try {
+                load()
+                val previous = connection.value
+                val previousToken = token
+                val verified = verifyHealth(PairedConnection(invitation.pairing))
+                requireCurrent(epoch)
+                val account = api.request(verified, "auth/enroll", payload = JSONObject()
+                    .put("token", invite).put("password", password).put("device_name", deviceName).apply {
+                        deviceId()?.let { put("device_id", it) }
+                    })
+                val issued = account.getString("token").also { require(tokenPattern.matches(it)) }
+                try {
+                    val active = asSession(account, remember).copy(id = UUID.randomUUID().toString())
+                    val updated = verified.copy(server = identity(verified, issued))
+                    requireCurrent(epoch)
+                    vault.write(PairedRecord(updated, issued.takeIf { remember }))
+                    mutableConnection.value = updated
+                    token = issued
+                    remembered = remember
+                    enter(epoch, active)
+                    if (previous?.ca != null && previousToken != null) revoke(previous, previousToken)
+                } catch (failure: Exception) {
+                    revoke(verified, issued)
+                    if (token == issued) clearSession(verified)
+                    throw failure
+                }
+                AuthResult(true, "")
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                AuthResult(false, message(failure))
+            }
+        }
+
     override suspend fun refresh(): AuthState = serialized {
         val epoch = currentGeneration()
         try {
@@ -178,8 +233,20 @@ internal class PairedAuthRepository(
         try {
             val verified = verifyHealth(stored)
             requireCurrent(epoch)
-            val account = api.request(verified, "auth/login", payload = JSONObject()
-                .put("username", username.trim()).put("password", password))
+            val credentials = JSONObject().put("username", username.trim()).put("password", password)
+            val device = deviceId()
+            val account = if (device == null) api.request(verified, "auth/login", payload = credentials) else {
+                credentials.put("device_id", device).put("device_name", "Android phone")
+                try {
+                    api.request(verified, "auth/login", payload = credentials)
+                } catch (failure: ApiFailure) {
+                    // Older helpers reject unknown fields before checking a password.
+                    if (failure.status != 400 || failure.code != "invalid_request") throw failure
+                    credentials.remove("device_id")
+                    credentials.remove("device_name")
+                    api.request(verified, "auth/login", payload = credentials)
+                }
+            }
             val issued = account.getString("token").also { require(tokenPattern.matches(it)) }
             try {
                 val active = asSession(account, remember)
@@ -199,7 +266,9 @@ internal class PairedAuthRepository(
             AuthResult(true, "")
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
-            if (failure !is ApiFailure || failure.status !in setOf(401, 429)) loseAccess(epoch, message(failure))
+            if (failure !is ApiFailure || failure.status !in setOf(401, 429) && failure.code != "device_revoked") {
+                loseAccess(epoch, message(failure))
+            }
             AuthResult(false, message(failure))
         }
     }
@@ -364,6 +433,53 @@ internal class PairedAuthRepository(
     internal suspend fun podmanRequest(sessionId: String, request: io.nexora.mock.apps.live.PodmanRequest): JSONObject =
         protectedRequest(sessionId, request.path, if (request.post) JSONObject() else null)
 
+    suspend fun administrators(sessionId: String): AdministratorDirectory =
+        AdministratorDirectory.decode(protectedRequest(sessionId, "admin/accounts"))
+
+    suspend fun manageAdministrator(sessionId: String, change: AdministratorChange, password: String) {
+        require(change.accountId != 0L && password.toByteArray().size in 1..512)
+        val payload = JSONObject().put("account_id", change.accountId).put("password", password)
+        val path = when (change) {
+            is AdministratorChange.Remove -> "admin/remove"
+            is AdministratorChange.RevokeDevice -> {
+                require(change.accountId > 0 && tokenPattern.matches(change.deviceId))
+                payload.put("device_id", change.deviceId)
+                "admin/revoke-device"
+            }
+        }
+        protectedRequest(sessionId, path, payload)
+    }
+
+    suspend fun notificationSync(sessionId: String, after: Long? = null): JSONObject =
+        protectedRequest(sessionId, notificationsPath(after))
+
+    suspend fun notificationAction(sessionId: String, action: String, notificationId: Long? = null): JSONObject {
+        require(action in setOf("read", "acknowledge", "dismiss", "read_all"))
+        require(if (action == "read_all") notificationId == null else notificationId != null && notificationId > 0)
+        val payload = JSONObject().put("action", action)
+        notificationId?.let { payload.put("id", it.toString()) }
+        return protectedRequest(sessionId, "notifications/read", payload)
+    }
+
+    /** Reads encrypted remembered credentials without changing visible sign-in state. */
+    suspend fun backgroundNotifications(after: Long? = null, cursorFor: ((String) -> Long?)? = null):
+        Pair<String, JSONObject>? = withContext(Dispatchers.IO) {
+        val record = vault.read() ?: return@withContext null
+        val bearer = record.rememberedToken ?: return@withContext null
+        if (record.connection.ca == null) return@withContext null
+        val account = api.request(record.connection, "auth/me", bearer)
+        val scope = notificationScope(record.connection.pairing, account.getString("username"), account.administratorId())
+        val page = api.request(record.connection, notificationsPath(cursorFor?.invoke(scope) ?: after), bearer)
+        if (unchangedBackgroundRecord(record)) scope to page else null
+    }
+
+    private fun unchangedBackgroundRecord(expected: PairedRecord): Boolean {
+        val current = vault.read() ?: return false
+        return current.rememberedToken == expected.rememberedToken &&
+            current.connection.pairing == expected.connection.pairing &&
+            current.connection.ca == expected.connection.ca
+    }
+
     private suspend fun protectedRequest(sessionId: String, path: String, payload: JSONObject? = null): JSONObject {
         val (epoch, paired, bearer) = mutex.withLock {
             val epoch = currentGeneration()
@@ -445,7 +561,8 @@ internal class PairedAuthRepository(
         }
         val username = account.getString("username")
         require(username.matches(Regex("[a-z0-9][a-z0-9_.-]{2,31}")))
-        return AuthSession(session?.id ?: UUID.randomUUID().toString(), username, seconds * 1000, remember)
+        return AuthSession(session?.id ?: UUID.randomUUID().toString(), username, seconds * 1000, remember,
+            administratorId = account.administratorId())
     }
 
     private fun enter(epoch: Long, active: AuthSession) = synchronized(accessLock) {
@@ -528,7 +645,9 @@ internal class PairedAuthRepository(
         fun forContext(context: Context): PairedAuthRepository {
             instance?.let { return it }
             val app = context.applicationContext
-            val repository = PairedAuthRepository(PairedApi(app), PairingVault(app), SystemClock::elapsedRealtime)
+            val idStore = DeviceIdStore(app)
+            val repository = PairedAuthRepository(PairedApi(app), PairingVault(app), SystemClock::elapsedRealtime,
+                deviceId = idStore::readOrCreate)
             val manager = app.getSystemService(ConnectivityManager::class.java)
             manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onLost(network: Network) {
@@ -627,5 +746,42 @@ private class PairingVault(context: Context) : PairingStorage {
     override fun clear() {
         keyStore.deleteEntry(alias)
         file.delete()
+    }
+}
+
+
+private fun JSONObject.administratorId(): Long? = optLong("id").takeIf { it > 0 }
+
+internal fun notificationScope(pairing: Pairing, username: String, administratorId: Long? = null): String {
+    require(username.matches(Regex("[a-z0-9][a-z0-9_.-]{2,31}")))
+    val account = administratorId?.takeIf { it > 0 }?.let { "account-$it" } ?: "username-$username"
+    return "${pairing.address}|${pairing.fingerprint}|$account"
+}
+
+private fun notificationsPath(after: Long?): String {
+    require(after == null || after >= 0L)
+    return if (after == null) "notifications" else "notifications?after=$after"
+}
+
+private class DeviceIdStore(context: Context) {
+    private val file = AtomicFile(File(context.noBackupFilesDir, "nexora.device.v1"))
+
+    @Synchronized
+    fun readOrCreate(): String {
+        try {
+            return file.readFully().toString(Charsets.US_ASCII).also { require(Pairing.isEnrollmentToken(it)) }
+        } catch (_: FileNotFoundException) {
+            val id = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(ByteArray(32).also { SecureRandom().nextBytes(it) })
+            val output = file.startWrite()
+            try {
+                output.write(id.toByteArray(Charsets.US_ASCII))
+                file.finishWrite(output)
+            } catch (failure: Exception) {
+                file.failWrite(output)
+                throw failure
+            }
+            return id
+        }
     }
 }

@@ -885,7 +885,9 @@ deploy_backend() {
         error 'Drive health monitoring could not be installed. See the setup log.'
         return 1
     fi
-    wizard_helper 'Configuring Drive Protection' drive-protection/install.sh
+    wizard_helper 'Configuring Drive Protection' drive-protection/install.sh || return 1
+    installed_admin_command --mode=list-admins | jq -e 'any(.[]; .status == "active")' >/dev/null ||
+        { error 'The deployed administrator database could not be verified.'; return 1; }
 }
 
 install_smart_collector() {
@@ -989,6 +991,8 @@ main() {
     heading 'NEXORA'
     choose_install_action || return 1
     case "$install_action" in
+        invite_admin) invite_administrator; return ;;
+        manage_admins) manage_administrators; return ;;
         status) show_install_status; return ;;
         uninstall) uninstall_backend; return ;;
         exit) return 0 ;;

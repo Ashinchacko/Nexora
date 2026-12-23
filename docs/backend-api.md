@@ -164,3 +164,18 @@ Inventory and actions require exactly one `context` query value. Resource IDs ar
 Discover uses the existing verified SSH connection and a fixed `/usr/local/bin/nexora-apps request` command. There is no deployment method on the Go HTTPS API. The enrolled Linux account accepts one bounded JSON request over stdin. `status` retrieves the authoritative server-side Immich job. `preflight` and `install` accept the reviewed [setup schema](../catalog/immich/setup-schema.json). `retry`, `start`, `stop` and `restart` require the exact recorded job ID.
 
 Responses contain the current state, job ID, release, stage, safe status messages, compatibility and mount metadata where applicable, and a short stage log with observation timestamps. A secure application URL is returned only after successful HTTPS access checks. No database password or container environment is returned. The authenticated Podman inventory reports this deployment's service and associated containers. Independent lifecycle and auto-update actions are unavailable for those containers.
+
+## Administrator invitations and device access
+
+The local maintenance menu uses the installed binary as the unprivileged Nexora service account. The invitation QR extends the existing version 1 pairing object with `enrollment_token`. Pairing verifies the pinned CA, expected HTTPS address and NetBird route before redemption. The token is random, single use, revocable and expires after 20 minutes. SQLite stores its digest and consumes it in the same transaction that creates the administrator and first device. Existing administrator verifiers and sessions migrate in place.
+
+- `POST /api/v1/auth/enroll` accepts `token`, `password`, `device_id`, and `device_name` over pinned HTTPS.
+- `POST /api/v1/auth/login` accepts optional device identity fields. Older clients can still sign in. `GET /api/v1/auth/me` includes the immutable administrator ID.
+- `GET /api/v1/admin/accounts` lists active and pending administrators and device state. Use `POST /api/v1/admin/remove` or `POST /api/v1/admin/revoke-device` with the current administrator's password for reauthentication. The server prevents removing the final active administrator.
+- Nexora device revocation covers associated API sessions. Linux logins and OpenSSH device keys retain their independent authorization and revocation workflow.
+
+## Server notification inbox
+
+`GET /api/v1/notifications` returns the latest 100 notifications and unread count. `?after=<cursor>` returns bounded ascending changes, including read and dismissal updates, with `next_cursor` and `more`. `POST /api/v1/notifications/read` accepts a decimal string `id` and `read`, `acknowledge` or `dismiss`. Use `read_all` without an ID. Receipts synchronize per administrator, including across their devices. Unresolved important alerts cannot be dismissed. Inbox acknowledgement is separate from a Drive Protection decision, which uses the existing privileged, drive-specific workflow.
+
+The Go service observes health, storage, Drive Protection, services, updates, backups, its certificate and observed NetBird connection changes while phones are disconnected. Android checks through the verified NetBird connection. A remembered, unexpired session allows WorkManager to check after the app closes. Delivery is best effort, with Android scheduling and notification permissions in effect. No cloud notification service is used.

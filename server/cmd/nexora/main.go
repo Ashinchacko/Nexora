@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -36,6 +37,8 @@ func run() error {
 	tlsDir := flag.String("tls-dir", os.Getenv("CREDENTIALS_DIRECTORY"), "directory with HTTPS credentials")
 	fileRootsPath := flag.String("file-roots", "", "authorized Files roots JSON (defaults to an optional files.json credential)")
 	podmanPolicyCheck := flag.String("podman-config", podman.PolicyPath, "policy candidate path for podman-policy-check")
+	username := flag.String("username", "", "administrator username for an invitation")
+	accountID := flag.Int64("account-id", 0, "administrator or invitation ID")
 	flag.Parse()
 	if *historyPath == "" {
 		*historyPath = filepath.Join(filepath.Dir(*dbPath), "monitoring.sqlite")
@@ -131,6 +134,22 @@ func run() error {
 			stop()
 			<-sampled
 		}()
+		recordConnectivity := func(online bool) {
+			probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			if err := store.ObserveConnectivity(probe, online); err != nil {
+				log.Printf("Record NetBird connectivity: %v", err)
+			}
+		}
+		recordConnectivity(true)
+		observed := make(chan struct{})
+		go func() {
+			defer close(observed)
+			store.ObserveNotifications(ctx, sampler, pair.Leaf.NotAfter, func(err error) {
+				log.Printf("Notification observation: %v", err)
+			})
+		}()
+		defer func() { stop(); <-observed }()
 		stopped := make(chan struct{})
 		go func() {
 			defer close(stopped)
@@ -142,6 +161,7 @@ func run() error {
 					watching = false
 				case <-ticker.C:
 					if config.CheckInterface() != nil {
+						recordConnectivity(false)
 						log.Print("NetBird interface unavailable; restarting")
 						_ = server.Close()
 						return
@@ -162,6 +182,34 @@ func run() error {
 			return nil
 		}
 		return errors.New("NetBird connectivity lost")
+	case "invite-admin", "list-admins", "remove-admin":
+		if os.Geteuid() == 0 {
+			return errors.New("run administrator maintenance as the Nexora service account")
+		}
+		syscall.Umask(0077)
+		store, err := nexora.OpenStore(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		switch *mode {
+		case "invite-admin":
+			invite, err := store.CreateInvitation(ctx, *username, time.Now())
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(invite)
+		case "list-admins":
+			accounts, err := store.AdministratorAccounts(ctx, time.Now())
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(accounts)
+		default:
+			return store.RemoveAdministrator(ctx, *accountID)
+		}
 	case "admin-status", "provision-admin":
 		store, err := nexora.OpenStore(*dbPath)
 		if err != nil {

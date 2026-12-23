@@ -16,6 +16,7 @@ internal data class AuthSession(
     val expiresAt: Long,
     val remembered: Boolean,
     val issuedAt: Long = 0,
+    val administratorId: Long? = null,
 )
 
 internal sealed interface AuthState {

@@ -31,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -95,6 +96,7 @@ internal fun SignInScreen(
 ) {
     var username by rememberSaveable(initialUsername) { mutableStateOf(initialUsername) }
     var password by remember { mutableStateOf("") }
+    var staySignedIn by rememberSaveable(initialRemember) { mutableStateOf(initialRemember) }
     var serverMenu by remember { mutableStateOf(false) }
     var recovery by rememberSaveable { mutableStateOf(false) }
     val focus = LocalFocusManager.current
@@ -104,7 +106,7 @@ internal fun SignInScreen(
             focus.clearFocus()
             val submittedPassword = password
             password = ""
-            onSignIn(username, submittedPassword, initialRemember)
+            onSignIn(username, submittedPassword, staySignedIn)
         }
     }
     NexoraTheme {
@@ -190,6 +192,10 @@ internal fun SignInScreen(
                         )
                         PasswordField(password, { password = it }, "Password", isError = error != null,
                             enabled = !busy, onDone = submit)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(staySignedIn, onCheckedChange = { staySignedIn = it }, enabled = !busy)
+                            Text("Stay signed in on this device")
+                        }
                         FieldError(error)
                     }
                     Spacer(Modifier.height(12.dp))

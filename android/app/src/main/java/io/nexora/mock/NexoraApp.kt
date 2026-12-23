@@ -61,7 +61,8 @@ import io.nexora.mock.backup.SystemBackupScreen
 import io.nexora.mock.terminal.SshTerminalModel
 import io.nexora.mock.terminal.SshTerminalScreen
 import io.nexora.mock.auth.admin.AccountScreen
-import io.nexora.mock.auth.admin.AdministrationScreen
+import io.nexora.mock.auth.PairedAuthRepository
+import io.nexora.mock.auth.notificationScope
 import io.nexora.mock.apps.live.DiscoverRepository
 import io.nexora.mock.apps.live.LiveAppsScreen
 import io.nexora.mock.apps.live.LiveAppsRepository
@@ -83,8 +84,11 @@ import io.nexora.mock.notifications.data.PersistentNotificationsRepository
 import io.nexora.mock.notifications.data.ServerEventTemplates
 import io.nexora.mock.notifications.data.ServerEventType
 import io.nexora.mock.notifications.ui.NotificationPermissionScreen
-import io.nexora.mock.notifications.ui.NotificationSettingsScreen
-import io.nexora.mock.notifications.ui.NotificationsScreen
+import io.nexora.mock.notifications.data.LiveAlertDelivery
+import io.nexora.mock.notifications.data.LiveAlertPage
+import io.nexora.mock.notifications.data.LiveNotificationWorker
+import io.nexora.mock.notifications.ui.LiveAlertSettings
+import io.nexora.mock.notifications.ui.LiveAlertsScreen
 import io.nexora.mock.notifications.ui.TestNotificationScreen
 import io.nexora.mock.settings.*
 import io.nexora.mock.ssh.DiscoverSsh
@@ -225,6 +229,7 @@ internal fun NexoraApp(
     updatePackages: suspend (Boolean) -> JSONObject,
     backupModel: SystemBackupModel,
     fetchBackup: suspend () -> JSONObject,
+    liveAdministration: @Composable (Modifier) -> Unit,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val alerts by notifications.state.collectAsStateWithLifecycle()
@@ -241,6 +246,31 @@ internal fun NexoraApp(
     val raid by metrics.storage.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val liveAuth = remember(context) { PairedAuthRepository.forContext(context) }
+    val liveAlerts = remember(context) { LiveAlertDelivery(context) }
+    val alertScope = notificationScope(connection.pairing, auth.account.username, auth.session.administratorId)
+    var alertPage by remember(alertScope, auth.session.id) { mutableStateOf<LiveAlertPage?>(null) }
+    var alertError by remember(alertScope, auth.session.id) { mutableStateOf<String?>(null) }
+    var alertRefresh by remember(alertScope) { mutableIntStateOf(0) }
+    val alertLifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(alertScope, auth.session.id, alertRefresh, alertLifecycle) {
+        LiveNotificationWorker.schedule(context)
+        alertLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                try {
+                    val page = LiveAlertPage.parse(liveAuth.notificationSync(auth.session.id))
+                    alertPage = page
+                    alertError = null
+                    withContext(Dispatchers.IO) { liveAlerts.observe(alertScope, page) }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    alertError = "Server notifications are unavailable. Reconnect and retry."
+                }
+                kotlinx.coroutines.delay(15_000)
+            }
+        }
+    }
     val permissionPrefs = remember(context) { context.getSharedPreferences("nexora_notification_permission", Context.MODE_PRIVATE) }
     var requestedPermission by rememberSaveable { mutableStateOf(permissionPrefs.getBoolean("requested", false)) }
     var pendingTestProfile by rememberSaveable { mutableStateOf<String?>(null) }
@@ -612,6 +642,8 @@ internal fun NexoraApp(
             "backup" -> listOf("Backup")
             "certificates" -> listOf("Certificates")
             "notifications" -> listOf(NOTIFICATIONS)
+            "administration" -> listOf("Administration")
+            "files" -> { switchRoot(Destination.Files); listOf("Files") }
             else -> listOf("Home")
         }
         stack = steps.fold(ArrayList(base)) { routeStack, next ->
@@ -638,6 +670,13 @@ internal fun NexoraApp(
     }
     fun hasPermission(): Boolean = Build.VERSION.SDK_INT < 33 ||
         context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    LaunchedEffect(route, alertPage != null, incomingLink) {
+        if (route == "Home" && alertPage != null && incomingLink == null && !hasPermission() &&
+            !requestedPermission && !permissionPrefs.getBoolean("setup_explained", false)) {
+            permissionPrefs.edit().putBoolean("setup_explained", true).apply()
+            open(NOTIFICATION_PERMISSION)
+        }
+    }
     fun sendTest(profileId: String) {
         if (!development) return
         scope.launch {
@@ -731,7 +770,7 @@ internal fun NexoraApp(
                         profile?.let { Text("${it.name}  ▾", style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     }
                     if (profile != null) {
-                        val unread = alerts.history.any { !it.read }
+                        val unread = (alertPage?.unread ?: 0) > 0
                         MotionIconButton(onClick = { open(NOTIFICATIONS) }) {
                             BadgedBox(badge = { if (unread) Badge(containerColor = MaterialTheme.colorScheme.primary) }) {
                                 Icon(painterResource(R.drawable.ic_notification_bell), if (unread) "Notifications, unread" else "Notifications",
@@ -838,23 +877,35 @@ internal fun NexoraApp(
                         saveSshTarget = saveSshTarget, keyboardVisible = terminalImeVisible, modifier = content)
                     route == "Settings" -> SettingsScreen(profile, prefs.theme, { theme -> model.display { it.copy(theme = theme) } }, ::open, { powerSheet = true }, content)
                     route == "Account" || route == "Edit profile" -> AccountScreen(auth, connection, onReconnect, onSignOut, onChangeServer, onForgetServer, content)
-                    route == "Administration" -> AdministrationScreen(auth, content)
-                    route == NOTIFICATIONS -> NotificationsScreen(
-                        alerts, ::back, { open(NOTIFICATION_SETTINGS) },
-                        { id -> persistSetting { notifications.markRead(id) } },
-                        { persistSetting(notifications::markAllRead) },
-                        { persistSetting(notifications::clearHistory) },
-                        { event -> followLink(NexoraLinks.eventLink(event), replace = false) }
+                    route == "Administration" -> liveAdministration(content)
+                    route == NOTIFICATIONS -> LiveAlertsScreen(
+                        alertPage, alertError, ::back, { open(NOTIFICATION_SETTINGS) }, { alertRefresh++ },
+                        action = { action, id ->
+                            scope.launch {
+                                try {
+                                    liveAuth.notificationAction(auth.session.id, action, id)
+                                    alertRefresh++
+                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    appMessage = "Reconnect to save this notification change on the server."
+                                }
+                            }
+                        },
+                        open = { event ->
+                            followLink(NexoraLink(event.destination, event.resource.takeIf(protectionId::matches),
+                                null, null), replace = false)
+                        },
                     )
-                    route == NOTIFICATION_SETTINGS -> NotificationSettingsScreen(
-                        alerts, ::back,
-                        { enabled -> persistSetting { notifications.setEnabled(enabled) } },
-                        { category, enabled -> persistSetting { notifications.setCategoryEnabled(category, enabled) } },
-                        ::openAndroidNotificationSettings,
-                        onEnablePermission = if (!hasPermission() && !requestedPermission) {
-                            { pendingTestProfile = null; open(NOTIFICATION_PERMISSION) }
-                        } else null,
-                        onTest = if (development) { { open(TEST_NOTIFICATION) } } else null
+                    route == NOTIFICATION_SETTINGS -> LiveAlertSettings(
+                        liveAlerts, alertScope, ::back,
+                        requestPermission = if (hasPermission()) null else {
+                            { if (requestedPermission) openAndroidNotificationSettings() else open(NOTIFICATION_PERMISSION) }
+                        },
+                        onTest = {
+                            appMessage = if (liveAlerts.test()) "Test notification sent." else
+                                "Allow notifications in Android settings to send a test."
+                        },
                     )
                     route == NOTIFICATION_PERMISSION -> NotificationPermissionScreen(
                         onEnable = {

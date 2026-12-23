@@ -28,6 +28,19 @@ class PairingTest {
         assertEquals(scanned, Pairing.qr(scanned.json().toString()))
     }
 
+    @Test fun invitationCodeKeepsTheTokenSeparateFromPersistablePairing() {
+        val token = "A".repeat(43)
+        val json = """{"version":1,"address":"$address","ca_fingerprint":"$fingerprint","enrollment_token":"$token"}"""
+        val scanned = Pairing.scan(json)
+        assertEquals(token, scanned.enrollmentToken)
+        assertEquals(false, scanned.pairing.json().has("enrollment_token"))
+        assertThrows(IllegalArgumentException::class.java) { Pairing.qr(json) }
+        assertThrows(IllegalArgumentException::class.java) { Pairing.scan(json.replace(token, "B".repeat(43))) }
+        assertThrows(IllegalArgumentException::class.java) {
+            Pairing.scan(json.replace("\"version\":1", "\"version\":1,\"version\":1"))
+        }
+    }
+
     @Test fun refusesAlternateNetworkPaths() {
         listOf("http://100.79.120.231:8443", "https://192.168.0.1:8443", "https://100.128.0.1:8443",
             "https://100.63.0.1:8443", "https://100.79.120.256:8443", "https://100.79.120.231:443",

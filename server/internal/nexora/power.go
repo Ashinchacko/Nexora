@@ -234,7 +234,7 @@ func (a *api) registerPower(mux *http.ServeMux, p *powerController) {
 		reply(w, http.StatusOK, p.status(r.Context(), [32]byte(d)))
 	}))
 	for _, action := range []powerAction{reboot, shutdown} {
-		mux.HandleFunc("POST /api/v1/power/"+string(action), a.authenticated(func(w http.ResponseWriter, r *http.Request, _ administrator, d []byte) {
+		mux.HandleFunc("POST /api/v1/power/"+string(action), a.authenticated(func(w http.ResponseWriter, r *http.Request, account administrator, d []byte) {
 			var form struct {
 				ID string `json:"request_id"`
 			}
@@ -246,6 +246,17 @@ func (a *api) registerPower(mux *http.ServeMux, p *powerController) {
 			if reason != "" {
 				apiError(w, code, reason)
 				return
+			}
+			if a.store != nil {
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Second)
+				if err := a.store.AddNotification(ctx, NotificationInput{
+					Category: "system", Severity: "info", Title: "Server power operation scheduled",
+					Description: "An administrator requested a graceful " + string(action) + ".",
+					Actor:       account.Username, Resource: op.ID, Route: "Home", Key: "power:" + op.ID,
+				}); err != nil {
+					log.Print("Could not record accepted power operation")
+				}
+				cancel()
 			}
 			reply(w, http.StatusAccepted, op)
 			_ = http.NewResponseController(w).Flush()
