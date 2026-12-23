@@ -17,7 +17,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,7 +31,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.connectbot.terminal.ModifierManager
-import org.connectbot.terminal.SelectionController
 import org.connectbot.terminal.Terminal
 import org.connectbot.terminal.TerminalEmulator
 import org.connectbot.terminal.TerminalEmulatorFactory
@@ -54,8 +52,6 @@ internal class TerminalBuffer(
     ))
         private set
 
-    internal var selection: SelectionController? = null
-
     fun append(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset) {
         if (length > 0 && !closed) emulator?.writeInput(bytes, offset, length)
     }
@@ -65,17 +61,10 @@ internal class TerminalBuffer(
         if (!closed) emulator?.writeInput(byteArrayOf(27, 91, 51, 74))
     }
 
-    fun copySelection(): Boolean = !closed && selection?.copySelection()?.isNotEmpty() == true
-
     /** Paste through libvterm so shells that request bracketed paste receive correct framing. */
     fun paste(text: String): Boolean {
-        if (text.isEmpty() || text.length > 65_536 || text.any { it.isISOControl() && it !in "\t\r\n" }) {
-            return false
-        }
         val active = emulator?.takeUnless { closed } ?: return false
-        // Leave final submission to the user, including when bracketed paste is inactive.
-        val content = text.replace("\r\n", "\n").replace('\r', '\n').trimEnd('\n')
-        if (content.isEmpty()) return false
+        val content = terminalPasteText(text) ?: return false
         active.pasteText(content)
         return true
     }
@@ -86,7 +75,6 @@ internal class TerminalBuffer(
 
     override fun close() {
         closed = true
-        selection = null
         emulator = null
     }
 }
@@ -127,15 +115,16 @@ internal fun TerminalSurface(
     keyboardVisible: Boolean,
     onPasteRequest: () -> Unit,
     modifier: Modifier = Modifier,
+    hasClipboardText: (() -> Boolean)? = null,
 ) {
     val emulator = buffer.emulator ?: return
     val modifiers = remember(buffer) { ExtraModifiers() }
-    DisposableEffect(buffer) {
-        onDispose { buffer.selection = null }
-    }
     Column(modifier.background(Color.Black)) {
         Box(Modifier.weight(1f).fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = 4.dp)) {
-            Terminal(
+            if (hasClipboardText != null) {
+                SelectableTerminal(emulator, enabled, modifiers, { if (enabled) keyboard.show() },
+                    hasClipboardText, onPasteRequest, Modifier.fillMaxSize())
+            } else Terminal(
                 terminalEmulator = emulator,
                 modifier = Modifier.fillMaxSize(),
                 initialFontSize = 12.sp,
@@ -147,7 +136,6 @@ internal fun TerminalSurface(
                 showSoftKeyboard = false,
                 onTerminalTap = { if (enabled) keyboard.show() },
                 modifierManager = modifiers,
-                onSelectionControllerAvailable = { buffer.selection = it },
                 onPasteRequest = { if (enabled) onPasteRequest() },
             )
         }

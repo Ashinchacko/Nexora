@@ -13,11 +13,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -34,6 +32,7 @@ import io.nexora.mock.apps.store.AppEmptyState
 import io.nexora.mock.apps.store.AppsCurrentNotice
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
+import io.nexora.mock.design.NexoraRefreshBox
 import io.nexora.mock.design.PrimaryButton
 import io.nexora.mock.design.ShadedCard
 import io.nexora.mock.monitoring.stampLabel
@@ -43,7 +42,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 @Suppress("UNUSED_PARAMETER") // Keep the shared Apps route stable while this page shows managed applications.
 internal fun LiveUpdatesScreen(
@@ -60,13 +58,15 @@ internal fun LiveUpdatesScreen(
     var snapshot by remember(discover) { mutableStateOf(discover?.cached()) }
     var release by remember(discover) { mutableStateOf<DiscoverRelease?>(null) }
     var refresh by remember(discover) { mutableIntStateOf(0) }
-    var checking by remember(discover) { mutableStateOf(discover != null) }
+    var checking by remember(discover) { mutableStateOf(false) }
+    var readingStatus by remember(discover) { mutableStateOf(false) }
+    var refreshing by remember(discover) { mutableStateOf(false) }
     var submitting by remember(discover) { mutableStateOf(false) }
     var statusIssue by remember(discover) { mutableStateOf<String?>(null) }
     var releaseIssue by remember(discover) { mutableStateOf<String?>(null) }
     fun refreshUpdates() {
-        if (discover != null && !checking && !submitting) {
-            checking = true
+        if (discover != null && !refreshing && !submitting && !readingStatus && !checking) {
+            refreshing = true
             refresh++
         }
     }
@@ -77,6 +77,7 @@ internal fun LiveUpdatesScreen(
     LaunchedEffect(discover, refresh) {
         val live = discover ?: return@LaunchedEffect
         while (true) {
+            readingStatus = true
             try {
                 val report = live.status()
                 if (!report.ok || report.state == DiscoverState.Unknown) {
@@ -89,6 +90,8 @@ internal fun LiveUpdatesScreen(
                 throw cancelled
             } catch (failure: Exception) {
                 statusIssue = failure.message ?: "The app service could not be reached."
+            } finally {
+                readingStatus = false
             }
             delay(if (snapshot?.state?.installing == true) 2_000L else 30_000L)
         }
@@ -96,19 +99,24 @@ internal fun LiveUpdatesScreen(
     val verifiedVersion = snapshot?.takeUnless { it.state.installing }?.version
     LaunchedEffect(discover, refresh, verifiedVersion) {
         val live = discover ?: return@LaunchedEffect
-        checking = true
         var force = refresh > 0
         while (true) {
+            checking = true
             try {
                 val result = live.release(force)
-                release = result
-                releaseIssue = result.takeIf { it.state == "unavailable" }?.message
+                if (result.state == "unavailable") {
+                    releaseIssue = result.message ?: "Could not check for app releases."
+                } else {
+                    release = result
+                    releaseIssue = null
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 releaseIssue = failure.message ?: "The server could not complete the release check."
             } finally {
                 checking = false
+                refreshing = false
             }
             force = false
             delay(60_000)
@@ -139,21 +147,27 @@ internal fun LiveUpdatesScreen(
         candidate?.state == "available" && (candidate.installedVersion == null || current?.version == candidate.installedVersion) &&
         issue == null && !submitting && !checking
     val uri = LocalUriHandler.current
-    PullToRefreshBox(isRefreshing = checking, onRefresh = ::refreshUpdates, modifier = Modifier.fillMaxSize()) {
-        if (candidate?.state == "current" && issue == null && !updating && !checking &&
-            current?.state?.installing != true && current?.state != DiscoverState.Failed) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { AppsCurrentNotice() }
-        } else {
+    Column(Modifier.fillMaxSize()) {
+        Column(Modifier.padding(horizontal = 14.dp)) {
+            PodmanTitle("App updates")
+            candidate?.checkedAt?.let { DiscoverSecondary("Checked ${stampLabel.format(Instant.ofEpochSecond(it))}") }
+        }
+        NexoraRefreshBox(refreshing, ::refreshUpdates, Modifier.weight(1f),
+            enabled = discover != null && !submitting && !readingStatus && !checking) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                item {
-                    PodmanTitle("App updates")
-                    candidate?.checkedAt?.let { DiscoverSecondary("Checked ${stampLabel.format(Instant.ofEpochSecond(it))}") }
-                }
                 when {
                     discover == null -> item { AppEmptyState("App updates unavailable", "Set up Discover on the server to check installed apps.", null) }
                     issue != null -> item { UpdateCheckError(issue, checking, ::refreshUpdates) }
                     checking && candidate == null -> item { DiscoverSecondary("Checking for app updates…") }
+                }
+                if (candidate?.state == "current" && !updating && current?.state?.installing != true &&
+                    current?.state != DiscoverState.Failed) {
+                    item("current") {
+                        Box(Modifier.fillParentMaxSize(if (issue == null) 1f else 0.5f), contentAlignment = Alignment.Center) {
+                            AppsCurrentNotice()
+                        }
+                    }
                 }
                 if (updating && current != null && candidate?.state !in setOf("available", "blocked")) item {
                     ShadedCard(Modifier.fillMaxWidth()) {
@@ -174,7 +188,7 @@ internal fun LiveUpdatesScreen(
                             { candidate.url?.let { url -> runCatching { uri.openUri(url) }
                                 .onFailure { onMessage("No browser is available.") } } }, { notes = true })
                     }
-                    "not_installed" -> if (issue == null && !checking) {
+                    "not_installed" -> if (issue == null) {
                         item { AppEmptyState("No managed apps installed", "Installed Discover apps appear here.", null) }
                     }
                 }

@@ -21,7 +21,7 @@ private data class Review(val action: ProtectionAction, val incident: Protection
 internal fun ProtectionScreen(
     report: ProtectionReport?, issue: String?, busy: Boolean, canAuthorize: Boolean,
     selectedId: String?, refresh: () -> Unit, control: (ProtectionAction, String?) -> Unit,
-    modifier: Modifier = Modifier, demo: Boolean = false,
+    modifier: Modifier = Modifier, demo: Boolean = false, refreshing: Boolean = false,
 ) {
     var review by remember { mutableStateOf<Review?>(null) }
     var expanded by rememberSaveable(selectedId) { mutableStateOf<String?>(selectedId) }
@@ -36,98 +36,99 @@ internal fun ProtectionScreen(
             delay(1000)
         }
     }
-    LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item {
-            ShadedCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (demo) MetricLabel("Preview data")
-                    if (report == null) {
-                        Text(issue ?: "Loading Drive Protection…")
-                    } else {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Column(Modifier.weight(1f)) {
-                                Text("Automatic protective shutdown", style = MaterialTheme.typography.titleSmall)
-                                MetricLabel("Countdown of ${report.countdownSeconds / 60} minutes")
+    NexoraRefreshBox(refreshing, refresh, modifier.fillMaxSize(), enabled = !busy && !demo) {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            item {
+                ShadedCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (demo) MetricLabel("Preview data")
+                        if (report == null) {
+                            Text(issue ?: "Loading Drive Protection…")
+                        } else {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("Automatic protective shutdown", style = MaterialTheme.typography.titleSmall)
+                                    MetricLabel("Countdown of ${report.countdownSeconds / 60} minutes")
+                                }
+                                Switch(report.enabled, onCheckedChange = {
+                                    review = Review(if (it) ProtectionAction.Enable else ProtectionAction.Disable)
+                                }, enabled = canAuthorize && !busy)
                             }
-                            Switch(report.enabled, onCheckedChange = {
-                                review = Review(if (it) ProtectionAction.Enable else ProtectionAction.Disable)
-                            }, enabled = canAuthorize && !busy)
+                            MetricLabel(if (issue == null) "Independent monitoring active" else "Showing last known status")
+                            if (!canAuthorize && !demo) MetricLabel("Set up pinned SSH to change protection settings.")
                         }
-                        MetricLabel(if (issue == null) "Independent monitoring active" else "Showing last known status")
-                        if (!canAuthorize && !demo) MetricLabel("Set up pinned SSH to change protection settings.")
-                    }
-                    if (report == null || issue != null) {
-                        if (report != null && issue != null) Text(issue)
-                        MotionTextButton(onClick = refresh, enabled = !busy) { Text("Refresh") }
-                    }
-                }
-            }
-        }
-        items(active.sortedWith(compareByDescending<ProtectionIncident> { it.id == selectedId }
-            .thenByDescending { it.firstSeen }), key = { it.id }) { incident ->
-            ShadedCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(incident.drive, style = MaterialTheme.typography.titleSmall)
-                    if (incident.storage.isNotEmpty()) MetricLabel(incident.storage.joinToString())
-                    Text(protectionRisk(incident.risk),
-                        color = if (incident.risk == "high") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
-                    if (incident.acknowledged) MetricLabel("Warning ignored")
-                    if (!incident.active) MetricLabel("Recorded incident")
-                    when (incident.shutdownState) {
-                        "requested" -> MetricLabel(if (demo) "Simulated shutdown request" else "Orderly shutdown requested")
-                        "dispatch_unconfirmed" -> MetricLabel("Shutdown request unconfirmed")
-                        "deferred" -> MetricLabel("Shutdown deferred")
-                        "pending" -> if (!incident.acknowledged && incident.active && incident.shutdownAt != null) {
-                            val remaining = (incident.shutdownAt - now).coerceAtLeast(0L)
-                            if (issue != null) MetricLabel("Shutdown status could not be refreshed")
-                            else if (remaining > 0) MetricLabel("Shutdown in ${remaining / 60}m ${remaining % 60}s")
-                            else MetricLabel("Checking shutdown status")
-                        }
-                    }
-                    MotionTextButton(onClick = { expanded = if (expanded == incident.id) null else incident.id }) {
-                        Text(if (expanded == incident.id) "Hide details" else "Advanced details")
-                    }
-                    if (expanded == incident.id) {
-                        if (incident.detail.isNotBlank()) Text(incident.detail)
-                        if (incident.shutdownReason.isNotBlank()) MetricLabel(incident.shutdownReason)
-                    }
-                    if (incident.active && canAuthorize) {
-                        MotionTextButton(enabled = !busy, onClick = {
-                            review = Review(if (incident.acknowledged) ProtectionAction.Restore else ProtectionAction.Acknowledge, incident)
-                        }) {
-                            Text(when {
-                                incident.acknowledged -> "Restore protection"
-                                incident.shutdownState in setOf("pending", "deferred") -> "Cancel shutdown and ignore"
-                                else -> "Ignore warning"
-                            })
+                        if (report == null || issue != null) {
+                            if (report != null && issue != null) Text(issue)
                         }
                     }
                 }
             }
-        }
-        if (report?.devices.orEmpty().isNotEmpty()) item { SectionTitle("Monitored drives") }
-        items(report?.devices.orEmpty()) { drive ->
-            ShadedCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(drive.model)
-                    if (drive.storage.isNotEmpty()) MetricLabel(drive.storage.joinToString())
-                    MetricLabel(listOfNotNull(protectionRisk(drive.risk), drive.temperature?.let { "${formatNumber(it)} °C" }).joinToString(" · "))
-                    if (!drive.present) MetricLabel("Drive is offline")
-                    if (drive.reason.isNotBlank() || drive.detail.isNotBlank()) {
-                        var details by rememberSaveable(drive.id) { mutableStateOf(false) }
-                        MotionTextButton(onClick = { details = !details }) {
-                            Text(if (details) "Hide details" else "Advanced details")
+            items(active.sortedWith(compareByDescending<ProtectionIncident> { it.id == selectedId }
+                .thenByDescending { it.firstSeen }), key = { it.id }) { incident ->
+                ShadedCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text(incident.drive, style = MaterialTheme.typography.titleSmall)
+                        if (incident.storage.isNotEmpty()) MetricLabel(incident.storage.joinToString())
+                        Text(protectionRisk(incident.risk),
+                            color = if (incident.risk == "high") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+                        if (incident.acknowledged) MetricLabel("Warning ignored")
+                        if (!incident.active) MetricLabel("Recorded incident")
+                        when (incident.shutdownState) {
+                            "requested" -> MetricLabel(if (demo) "Simulated shutdown request" else "Orderly shutdown requested")
+                            "dispatch_unconfirmed" -> MetricLabel("Shutdown request unconfirmed")
+                            "deferred" -> MetricLabel("Shutdown deferred")
+                            "pending" -> if (!incident.acknowledged && incident.active && incident.shutdownAt != null) {
+                                val remaining = (incident.shutdownAt - now).coerceAtLeast(0L)
+                                if (issue != null) MetricLabel("Shutdown status could not be refreshed")
+                                else if (remaining > 0) MetricLabel("Shutdown in ${remaining / 60}m ${remaining % 60}s")
+                                else MetricLabel("Checking shutdown status")
+                            }
                         }
-                        if (details) {
-                            if (drive.detail.isNotBlank()) Text(drive.detail)
-                            else MetricLabel(when (drive.reason) {
-                                "sleeping" -> "Drive is in standby"
-                                "unsupported" -> "SMART is unsupported for this drive"
-                                "permission_denied" -> "The collector could not access this drive"
-                                "identity_unavailable", "identity_unverified" -> "The physical drive identity could not be verified"
-                                else -> "A recent drive reading could not be verified"
-                            })
+                        MotionTextButton(onClick = { expanded = if (expanded == incident.id) null else incident.id }) {
+                            Text(if (expanded == incident.id) "Hide details" else "Advanced details")
+                        }
+                        if (expanded == incident.id) {
+                            if (incident.detail.isNotBlank()) Text(incident.detail)
+                            if (incident.shutdownReason.isNotBlank()) MetricLabel(incident.shutdownReason)
+                        }
+                        if (incident.active && canAuthorize) {
+                            MotionTextButton(enabled = !busy, onClick = {
+                                review = Review(if (incident.acknowledged) ProtectionAction.Restore else ProtectionAction.Acknowledge, incident)
+                            }) {
+                                Text(when {
+                                    incident.acknowledged -> "Restore protection"
+                                    incident.shutdownState in setOf("pending", "deferred") -> "Cancel shutdown and ignore"
+                                    else -> "Ignore warning"
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            if (report?.devices.orEmpty().isNotEmpty()) item { SectionTitle("Monitored drives") }
+            items(report?.devices.orEmpty()) { drive ->
+                ShadedCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(drive.model)
+                        if (drive.storage.isNotEmpty()) MetricLabel(drive.storage.joinToString())
+                        MetricLabel(listOfNotNull(protectionRisk(drive.risk), drive.temperature?.let { "${formatNumber(it)} °C" }).joinToString(" · "))
+                        if (!drive.present) MetricLabel("Drive is offline")
+                        if (drive.reason.isNotBlank() || drive.detail.isNotBlank()) {
+                            var details by rememberSaveable(drive.id) { mutableStateOf(false) }
+                            MotionTextButton(onClick = { details = !details }) {
+                                Text(if (details) "Hide details" else "Advanced details")
+                            }
+                            if (details) {
+                                if (drive.detail.isNotBlank()) Text(drive.detail)
+                                else MetricLabel(when (drive.reason) {
+                                    "sleeping" -> "Drive is in standby"
+                                    "unsupported" -> "SMART is unsupported for this drive"
+                                    "permission_denied" -> "The collector could not access this drive"
+                                    "identity_unavailable", "identity_unverified" -> "The physical drive identity could not be verified"
+                                    else -> "A recent drive reading could not be verified"
+                                })
+                            }
                         }
                     }
                 }

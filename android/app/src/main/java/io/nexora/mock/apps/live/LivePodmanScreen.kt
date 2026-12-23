@@ -7,6 +7,8 @@ import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -53,6 +55,7 @@ import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraBottomSheet
 import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.NexoraMotion
+import io.nexora.mock.design.NexoraRefreshBox
 import io.nexora.mock.design.NexoraSearchBar
 import io.nexora.mock.design.NexoraSegments
 import io.nexora.mock.design.attentionColor
@@ -82,24 +85,39 @@ internal fun LivePodmanScreen(
     var menuId by rememberSaveable { mutableStateOf<String?>(null) }
     var direction by remember { mutableIntStateOf(1) }
     var refresh by remember { mutableIntStateOf(0) }
+    var statusRefresh by remember { mutableIntStateOf(0) }
+    var inventoryRefresh by remember { mutableIntStateOf(0) }
     var action by remember { mutableStateOf<PodmanAction?>(null) }
     var actionRow by remember { mutableStateOf<PodmanRow?>(null) }
     var busy by remember { mutableStateOf(false) }
 
-    val statusLoad = rememberPodmanLoad(repository, session, PodmanRequest.status(), refresh, maxAgeMillis = 30_000)
+    val statusLoad = rememberPodmanLoad(repository, session, PodmanRequest.status(), statusRefresh, maxAgeMillis = 30_000)
     val status = statusLoad.value?.let { runCatching { PodmanStatus.decode(it) }.getOrNull() }
     val contexts = status?.takeIf(PodmanStatus::installed)?.contexts.orEmpty()
     val chosen = contexts.firstOrNull { it.id == contextId } ?: contexts.firstOrNull()
     if (chosen == null) {
-        Column(Modifier.fillMaxSize().padding(16.dp)) {
+        fun refreshStatus() {
+            if (!statusLoad.loading && statusLoad.completedRefresh == statusRefresh) statusRefresh++
+        }
+        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
             PodmanTitle("Containers")
-            PodmanLoadHint(statusLoad, { refresh++ })
-            PodmanSetupHint(status)
+            NexoraRefreshBox(statusLoad.completedRefresh != statusRefresh, ::refreshStatus, Modifier.weight(1f),
+                enabled = !statusLoad.loading) {
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    PodmanLoadHint(statusLoad, ::refreshStatus)
+                    PodmanSetupHint(status)
+                }
+            }
         }
         return
     }
+    val inventoryVersion = refresh + inventoryRefresh
     val inventory = rememberPodmanLoad(repository, session, PodmanRequest.inventory(chosen.id, kind),
-        refresh, maxAgeMillis = if (kind == PodmanKind.Containers) 8_000 else 60_000)
+        inventoryVersion, maxAgeMillis = if (kind == PodmanKind.Containers) 8_000 else 60_000)
+    val inventoryRefreshing = inventory.completedRefresh != inventoryVersion
+    fun refreshInventory() {
+        if (!busy && !inventory.loading && !inventoryRefreshing) inventoryRefresh++
+    }
     val rows = remember(inventory.value, chosen.id, kind) { inventory.value.inventory(chosen.id, kind) }
     val active = detailsId?.let { id -> rows.firstOrNull { it.id == id } }
     val menu = menuId?.let { id -> rows.firstOrNull { it.id == id } }
@@ -136,8 +154,8 @@ internal fun LivePodmanScreen(
             when {
                 log != null -> PodmanLogs(session, repository, chosen, kind, log, rows.firstOrNull { it.id == log }?.name, ::back)
                 detail != null -> PodmanResourceDetails(session, repository, chosen, kind, detail, active, refresh,
-                    ::back, { refresh++ }, ::confirm, ::logs, { onCheckUpdates(chosen.id, detail) }, busy || inventory.error != null)
-                else -> PodmanInventory(kind, rows, inventory, contexts, chosen, busy,
+                    ::back, ::confirm, ::logs, { onCheckUpdates(chosen.id, detail) }, busy, inventory.error != null)
+                else -> PodmanInventory(kind, rows, inventory, contexts, chosen, busy, inventoryRefreshing,
                     onBack = ::back, onContext = {
                         contextId = it
                         menuId = null
@@ -145,7 +163,7 @@ internal fun LivePodmanScreen(
                         direction = if (it == PodmanKind.Containers) -1 else 1
                         menuId = null
                         kind = it
-                    }, onRefresh = { refresh++ }, onDetails = ::details, onMenu = { menuId = it.id })
+                    }, onRefresh = ::refreshInventory, onDetails = ::details, onMenu = { menuId = it.id })
             }
         }
     }
@@ -204,7 +222,7 @@ internal fun LivePodmanScreen(
 @Composable
 private fun PodmanInventory(
     kind: PodmanKind, rows: List<PodmanRow>, inventory: PodmanLoad,
-    contexts: List<PodmanContext>, context: PodmanContext, busy: Boolean,
+    contexts: List<PodmanContext>, context: PodmanContext, busy: Boolean, refreshing: Boolean,
     onBack: () -> Unit, onContext: (String) -> Unit, onKind: (PodmanKind) -> Unit, onRefresh: () -> Unit,
     onDetails: (PodmanRow) -> Unit, onMenu: (PodmanRow) -> Unit,
 ) {
@@ -226,34 +244,39 @@ private fun PodmanInventory(
             else -> rows.filter { it.name.contains(query.trim(), true) }.sortedBy { it.name.lowercase() }
         }
     }
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        item("controls") {
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.padding(horizontal = 16.dp)) {
             PodmanTitle(kind.label, if (kind == PodmanKind.Containers) null else onBack) { ResourcesMenu(kind, onKind) }
-            PodmanContextPicker(contexts, context, onContext)
-            NexoraSearchBar(query, { query = it }, prompt = "Search ${kind.path}")
-            if (kind == PodmanKind.Containers) {
-                NexoraSegments(
-                    labels = LiveContainerFilter.entries.map { "${it.name} (${filteredContainers(rows, "", it).size})" },
-                    selectedIndex = filter.ordinal, onSelect = { filter = LiveContainerFilter.entries[it] },
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                )
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                if (kind == PodmanKind.Images) {
-                    MotionTextButton({ sizeSort = !sizeSort }) { Text(if (sizeSort) "Sort by name" else "Sort by size") }
-                }
-                MotionTextButton(onRefresh, enabled = !busy) { Text("Refresh") }
-            }
-            PodmanLoadHint(inventory, onRefresh,
-                empty = "No ${kind.path}${if (rows.isEmpty()) "." else " match the current filters."}".takeIf { visible.isEmpty() })
         }
-        items(visible, key = PodmanRow::id) { row ->
-            PodmanInventoryRow(kind, row, { onDetails(row) }, if (supportsActions) ({ onMenu(row) }) else null,
-                Modifier.animateItem(NexoraMotion.spec(NexoraMotion.Fast), NexoraMotion.placement,
-                    NexoraMotion.spec(NexoraMotion.Fast)))
+        NexoraRefreshBox(refreshing, onRefresh, Modifier.weight(1f), enabled = !busy && !inventory.loading) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                item("controls") {
+                    PodmanContextPicker(contexts, context, onContext)
+                    NexoraSearchBar(query, { query = it }, prompt = "Search ${kind.path}")
+                    if (kind == PodmanKind.Containers) {
+                        NexoraSegments(
+                            labels = LiveContainerFilter.entries.map { "${it.name} (${filteredContainers(rows, "", it).size})" },
+                            selectedIndex = filter.ordinal, onSelect = { filter = LiveContainerFilter.entries[it] },
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        )
+                    }
+                    if (kind == PodmanKind.Images) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            MotionTextButton({ sizeSort = !sizeSort }) { Text(if (sizeSort) "Sort by name" else "Sort by size") }
+                        }
+                    }
+                    PodmanLoadHint(inventory, onRefresh,
+                        empty = "No ${kind.path}${if (rows.isEmpty()) "." else " match the current filters."}".takeIf { visible.isEmpty() })
+                }
+                items(visible, key = PodmanRow::id) { row ->
+                    PodmanInventoryRow(kind, row, { onDetails(row) }, if (supportsActions) ({ onMenu(row) }) else null,
+                        Modifier.animateItem(NexoraMotion.spec(NexoraMotion.Fast), NexoraMotion.placement,
+                            NexoraMotion.spec(NexoraMotion.Fast)))
+                }
+            }
         }
     }
 }
@@ -352,72 +375,87 @@ private fun MenuActions(row: PodmanRow, disabled: Boolean, onAction: (PodmanActi
 @Composable
 private fun PodmanResourceDetails(
     session: String, repository: LiveAppsRepository, context: PodmanContext, kind: PodmanKind, id: String,
-    fallback: PodmanRow?, refresh: Int, onBack: () -> Unit, onRefresh: () -> Unit,
-    onAction: (PodmanRow, PodmanAction) -> Unit, onLogs: (PodmanRow) -> Unit, onCheck: () -> Unit, disabled: Boolean,
+    fallback: PodmanRow?, refresh: Int, onBack: () -> Unit,
+    onAction: (PodmanRow, PodmanAction) -> Unit, onLogs: (PodmanRow) -> Unit, onCheck: () -> Unit,
+    busy: Boolean, inventoryUnavailable: Boolean,
 ) {
-    val detail = if (kind in setOf(PodmanKind.Containers, PodmanKind.Services, PodmanKind.Pods)) {
-        rememberPodmanLoad(repository, session, PodmanRequest.detail(context.id, kind, id), refresh, maxAgeMillis = 8_000)
-    } else PodmanLoad(loading = false)
-    val row = detail.value?.let { PodmanRow.decode(it, context.id, kind) } ?: fallback
+    var localRefresh by remember(context.id, kind, id) { mutableIntStateOf(0) }
+    val version = refresh + localRefresh
+    val hasDetails = kind in setOf(PodmanKind.Containers, PodmanKind.Services, PodmanKind.Pods)
+    val request = if (hasDetails) PodmanRequest.detail(context.id, kind, id) else PodmanRequest.inventory(context.id, kind)
+    val detail = rememberPodmanLoad(repository, session, request, version, maxAgeMillis = 8_000)
+    val row = if (detail.value == null) fallback
+        else if (hasDetails) PodmanRow.decode(detail.value, context.id, kind)
+        else detail.value.inventory(context.id, kind).firstOrNull { it.id == id }
     val stats = if (kind == PodmanKind.Containers && row?.state == "running") {
         rememberPodmanLoad(repository, session, PodmanRequest.stats(context.id, id),
-            refresh, pollMillis = 5_000, transient = true)
+            version, pollMillis = 5_000, transient = true)
     } else null
-    val related = if (kind != PodmanKind.Containers && row?.data?.optJSONArray("container_ids").strings().isNotEmpty()) {
-        rememberPodmanLoad(repository, session, PodmanRequest.inventory(context.id, PodmanKind.Containers), maxAgeMillis = 30_000)
-            .value.inventory(context.id, PodmanKind.Containers).associate { it.id to it.name }
-    } else emptyMap()
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item("title") {
-            PodmanTitle(row?.name ?: kind.label, onBack) { MotionTextButton(onRefresh) { Text("Refresh") } }
-            PodmanLoadHint(detail, onRefresh, "Resource unavailable.".takeIf { row == null })
-        }
-        if (row != null) {
-            item("overview") { DetailsPanel("Overview", resourceDetails(kind, row, context, related)) }
-            if (kind == PodmanKind.Containers) {
-                item("statistics") {
-                    val values = stats?.value
-                    DetailsPanel("Resource usage", mapOf(
-                        "CPU" to values?.double("cpu_percent")?.let { "%.1f%%".format(it) },
-                        "RAM" to values?.long("memory_bytes")?.let(::formatBytes),
-                        "Memory limit" to (values?.long("memory_limit_bytes") ?: row.data.long("memory_limit_bytes"))
-                            ?.let(::formatBytes),
-                        "Network input" to values?.long("network_input_bytes")?.let(::formatBytes),
-                        "Network output" to values?.long("network_output_bytes")?.let(::formatBytes),
-                        "Storage reads" to values?.long("block_input_bytes")?.let(::formatBytes),
-                        "Storage writes" to values?.long("block_output_bytes")?.let(::formatBytes),
-                    ), showMissing = true)
-                    if (stats != null) PodmanLoadHint(stats)
+    val relatedLoad = if (kind != PodmanKind.Containers && row?.data?.optJSONArray("container_ids").strings().isNotEmpty()) {
+        rememberPodmanLoad(repository, session, PodmanRequest.inventory(context.id, PodmanKind.Containers),
+            version, maxAgeMillis = 30_000)
+    } else null
+    val related = relatedLoad?.value.inventory(context.id, PodmanKind.Containers).associate { it.id to it.name }
+    val refreshing = detail.completedRefresh != version || stats?.let { it.completedRefresh != version } == true ||
+        relatedLoad?.let { it.completedRefresh != version } == true
+    fun refreshDetails() {
+        if (!busy && !refreshing && !detail.loading && stats?.loading != true && relatedLoad?.loading != true) localRefresh++
+    }
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.padding(horizontal = 16.dp)) { PodmanTitle(row?.name ?: kind.label, onBack) }
+        NexoraRefreshBox(refreshing, ::refreshDetails, Modifier.weight(1f), enabled = !busy && !detail.loading) {
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (detail.error != null || row == null) item("status") {
+                    PodmanLoadHint(detail, ::refreshDetails, "Resource unavailable.".takeIf { row == null })
                 }
-                item("networks") {
-                    val ports = row.data.optJSONArray("ports").objects().map { port ->
-                        val protocol = port.string("protocol")?.let { "/$it" }.orEmpty()
-                        val host = listOfNotNull(port.string("host_ip"), port.long("host_port")?.toString()).joinToString(":")
-                        "$host → ${port.long("container_port") ?: "?"}$protocol"
-                    }
-                    DetailsPanel("Network bindings", mapOf(
-                        "Networks" to row.data.optJSONArray("networks").strings().joinToString(", "),
-                        "Published ports" to ports.joinToString("\n"),
-                    ))
-                }
-                item("storage") {
-                    val mounts = row.data.optJSONArray("mounts").objects().map { mount ->
-                        val kindLabel = when (mount.string("type")) { "bind" -> "Bind mount"; "volume" -> "Named volume"; else -> "Mount" }
-                        listOfNotNull(kindLabel, mount.string("name"), mount.string("destination"),
-                            "Read-only".takeIf { mount.optBoolean("read_only") }).joinToString(" · ")
-                    }
-                    DetailsPanel("Mounted storage", mapOf("Mounts" to mounts.joinToString("\n")))
-                }
-            }
-            item("actions") {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    MenuActions(row, disabled || detail.error != null) { onAction(row, it) }
-                    if (kind in setOf(PodmanKind.Containers, PodmanKind.Services)) {
-                        ManagementActionRow("View logs", ManagementGlyphs.Info) { onLogs(row) }
-                    }
+                if (row != null) {
+                    item("overview") { DetailsPanel("Overview", resourceDetails(kind, row, context, related)) }
                     if (kind == PodmanKind.Containers) {
-                        ManagementActionRow("Check for updates", ManagementGlyphs.Update, onClick = onCheck)
+                        item("statistics") {
+                            val values = stats?.value
+                            DetailsPanel("Resource usage", mapOf(
+                                "CPU" to values?.double("cpu_percent")?.let { "%.1f%%".format(it) },
+                                "RAM" to values?.long("memory_bytes")?.let(::formatBytes),
+                                "Memory limit" to (values?.long("memory_limit_bytes") ?: row.data.long("memory_limit_bytes"))
+                                    ?.let(::formatBytes),
+                                "Network input" to values?.long("network_input_bytes")?.let(::formatBytes),
+                                "Network output" to values?.long("network_output_bytes")?.let(::formatBytes),
+                                "Storage reads" to values?.long("block_input_bytes")?.let(::formatBytes),
+                                "Storage writes" to values?.long("block_output_bytes")?.let(::formatBytes),
+                            ), showMissing = true)
+                            if (stats != null) PodmanLoadHint(stats)
+                        }
+                        item("networks") {
+                            val ports = row.data.optJSONArray("ports").objects().map { port ->
+                                val protocol = port.string("protocol")?.let { "/$it" }.orEmpty()
+                                val host = listOfNotNull(port.string("host_ip"), port.long("host_port")?.toString()).joinToString(":")
+                                "$host → ${port.long("container_port") ?: "?"}$protocol"
+                            }
+                            DetailsPanel("Network bindings", mapOf(
+                                "Networks" to row.data.optJSONArray("networks").strings().joinToString(", "),
+                                "Published ports" to ports.joinToString("\n"),
+                            ))
+                        }
+                        item("storage") {
+                            val mounts = row.data.optJSONArray("mounts").objects().map { mount ->
+                                val kindLabel = when (mount.string("type")) { "bind" -> "Bind mount"; "volume" -> "Named volume"; else -> "Mount" }
+                                listOfNotNull(kindLabel, mount.string("name"), mount.string("destination"),
+                                    "Read-only".takeIf { mount.optBoolean("read_only") }).joinToString(" · ")
+                            }
+                            DetailsPanel("Mounted storage", mapOf("Mounts" to mounts.joinToString("\n")))
+                        }
+                    }
+                    item("actions") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            MenuActions(row, busy || inventoryUnavailable || detail.error != null) { onAction(row, it) }
+                            if (kind in setOf(PodmanKind.Containers, PodmanKind.Services)) {
+                                ManagementActionRow("View logs", ManagementGlyphs.Info) { onLogs(row) }
+                            }
+                            if (kind == PodmanKind.Containers) {
+                                ManagementActionRow("Check for updates", ManagementGlyphs.Update, onClick = onCheck)
+                            }
+                        }
                     }
                 }
             }
@@ -498,26 +536,34 @@ private fun PodmanLogs(
             listOfNotNull(displayTimestamp(line.string("timestamp")), message).joinToString("  ")
         }.filter { it.contains(query.trim(), true) }
     }
+    val refreshing = logs.completedRefresh != refresh
+    fun refreshLogs() {
+        if (!logs.loading && !refreshing) refresh++
+    }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        PodmanTitle("Recent logs", onBack) { MotionTextButton({ refresh++ }) { Text("Refresh") } }
-        if (name != null) Text(name, style = MaterialTheme.typography.titleMedium)
-        NexoraSearchBar(query, { query = it }, prompt = "Search logs")
-        if (logs.value?.optBoolean("truncated") == true) {
-            Text("Only the most recent bounded log output is shown.", style = MaterialTheme.typography.bodySmall)
-        }
-        PodmanLoadHint(logs, { refresh++ }, if (lines.isEmpty()) "No matching recent logs." else null)
-        if (lines.isNotEmpty()) {
-            MotionTextButton(onClick = {
-                android.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
-                    ClipData.newPlainText("Podman logs", lines.joinToString("\n").take(64 * 1024))
-                )
-            }) { Text("Copy visible logs") }
-        }
-        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(lines) { line ->
-                SelectionContainer {
-                    Text(line, Modifier.fillMaxWidth().shadedSurface().padding(8.dp), style = MaterialTheme.typography.bodySmall)
+        PodmanTitle("Recent logs", onBack)
+        NexoraRefreshBox(refreshing, ::refreshLogs, Modifier.weight(1f), enabled = !logs.loading) {
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                item("controls") {
+                    if (name != null) Text(name, style = MaterialTheme.typography.titleMedium)
+                    NexoraSearchBar(query, { query = it }, prompt = "Search logs")
+                    if (logs.value?.optBoolean("truncated") == true) {
+                        Text("Only the most recent bounded log output is shown.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    PodmanLoadHint(logs, ::refreshLogs, if (lines.isEmpty()) "No matching recent logs." else null)
+                    if (lines.isNotEmpty()) {
+                        MotionTextButton(onClick = {
+                            android.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
+                                ClipData.newPlainText("Podman logs", lines.joinToString("\n").take(64 * 1024))
+                            )
+                        }) { Text("Copy visible logs") }
+                    }
+                }
+                items(lines) { line ->
+                    SelectionContainer {
+                        Text(line, Modifier.fillMaxWidth().shadedSurface().padding(8.dp), style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
         }

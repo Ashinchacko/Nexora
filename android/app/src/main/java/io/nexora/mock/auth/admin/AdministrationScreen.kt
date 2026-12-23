@@ -29,6 +29,7 @@ import io.nexora.mock.auth.ManagedAdministrator
 import io.nexora.mock.design.MotionDestination
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
+import io.nexora.mock.design.NexoraRefreshBox
 import io.nexora.mock.design.NexoraShape
 import io.nexora.mock.design.ShadedCard
 import io.nexora.mock.design.shadedSurface
@@ -51,15 +52,24 @@ internal fun AdministrationScreen(
     var directory by remember { mutableStateOf<AdministratorDirectory?>(null) }
     var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
+    var loading by remember { mutableStateOf(false) }
+    var manualRefresh by remember { mutableStateOf(false) }
     var issue by remember { mutableStateOf<String?>(null) }
     var action by remember { mutableStateOf<ManagementConfirmation?>(null) }
     var actionIssue by remember { mutableStateOf<String?>(null) }
     var working by remember { mutableStateOf(false) }
     var addInstruction by rememberSaveable { mutableStateOf(false) }
 
+    fun refreshDirectory() {
+        if (load == null || loading || manualRefresh || working) return
+        manualRefresh = true
+        refresh++
+    }
+
     LaunchedEffect(auth.session.id, refresh) {
         val fetch = load ?: return@LaunchedEffect
         while (true) {
+            loading = true
             try {
                 directory = fetch()
                 issue = null
@@ -67,6 +77,9 @@ internal fun AdministrationScreen(
                 throw cancelled
             } catch (failure: Exception) {
                 issue = failure.message ?: "Administration could not be loaded."
+            } finally {
+                loading = false
+                manualRefresh = false
             }
             delay(10_000)
         }
@@ -77,65 +90,79 @@ internal fun AdministrationScreen(
     BackHandler(enabled = selected != null) { if (!working) selectedId = null }
     MotionDestination(selected?.id, direction = if (selected == null) -1 else 1, modifier = modifier.fillMaxSize()) {
         if (selected != null && data != null) {
-            AccountListPage(Modifier, rememberLazyListState()) {
-                item {
+            Column(Modifier.fillMaxSize()) {
+                Column(Modifier.padding(horizontal = 16.dp)) {
                     AccountFormTitle(selected.displayName, onBack = { selectedId = null }, backEnabled = !working)
-                    AccountNote(if (selected.active) "@${selected.username}" else "Pending invitation for @${selected.username}")
                 }
-                item {
-                    ShadedCard(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Account", style = MaterialTheme.typography.titleMedium)
-                            AccountNote("Created ${dateLabel(selected.createdAt)}")
-                            selected.expiresAt?.let { AccountNote("Invitation expires ${dateLabel(it)}") }
-                            if (selected.active) AccountNote("Last active ${dateLabel(selected.lastActiveAt)}")
+                NexoraRefreshBox(manualRefresh, ::refreshDirectory, Modifier.weight(1f),
+                    enabled = load != null && !loading && !working) {
+                    AccountListPage(Modifier, rememberLazyListState()) {
+                        item {
+                            AccountNote(if (selected.active) "@${selected.username}" else "Pending invitation for @${selected.username}")
                         }
-                    }
-                }
-                if (selected.active) {
-                    item { Text("Registered devices", style = MaterialTheme.typography.titleMedium) }
-                    if (selected.devices.isEmpty()) item { AccountNote("No registered devices yet.") }
-                    items(selected.devices, key = AdministratorDevice::id) { device ->
-                        DeviceRow(device, revoke = if (!device.revoked && change != null && issue == null) {
-                            {
-                                actionIssue = null
-                                action = ManagementConfirmation("Revoke device access?",
-                                    "This ends the device’s Nexora sessions. SSH access is managed on the server.",
-                                    AdministratorChange.RevokeDevice(selected.id, device.id))
+                        item {
+                            ShadedCard(Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("Account", style = MaterialTheme.typography.titleMedium)
+                                    AccountNote("Created ${dateLabel(selected.createdAt)}")
+                                    selected.expiresAt?.let { AccountNote("Invitation expires ${dateLabel(it)}") }
+                                    if (selected.active) AccountNote("Last active ${dateLabel(selected.lastActiveAt)}")
+                                }
                             }
-                        } else null)
+                        }
+                        if (selected.active) {
+                            item { Text("Registered devices", style = MaterialTheme.typography.titleMedium) }
+                            if (selected.devices.isEmpty()) item { AccountNote("No registered devices yet.") }
+                            items(selected.devices, key = AdministratorDevice::id) { device ->
+                                DeviceRow(device, revoke = if (!device.revoked && change != null && issue == null) {
+                                    {
+                                        actionIssue = null
+                                        action = ManagementConfirmation("Revoke device access?",
+                                            "This ends the device’s Nexora sessions. SSH access is managed on the server.",
+                                            AdministratorChange.RevokeDevice(selected.id, device.id))
+                                    }
+                                } else null)
+                            }
+                        }
+                        item {
+                            val lastActive = selected.active && data.accounts.count { it.active } <= 1
+                            if (lastActive) AccountNote("At least one active administrator is required.")
+                            else if (change != null && issue == null) MotionTextButton({
+                                actionIssue = null
+                                action = if (selected.active) ManagementConfirmation("Remove administrator?",
+                                    "This ends all Nexora sessions for @${selected.username} and removes their account.",
+                                    AdministratorChange.Remove(selected.id))
+                                else ManagementConfirmation("Revoke invitation?",
+                                    "The enrollment code for @${selected.username} will stop working.",
+                                    AdministratorChange.Remove(selected.id))
+                            }, enabled = !working) { Text(if (selected.active) "Remove administrator" else "Revoke invitation") }
+                        }
+                        issue?.let { item { AdministrationError(it, ::refreshDirectory) } }
                     }
                 }
-                item {
-                    val lastActive = selected.active && data.accounts.count { it.active } <= 1
-                    if (lastActive) AccountNote("At least one active administrator is required.")
-                    else if (change != null && issue == null) MotionTextButton({
-                        actionIssue = null
-                        action = if (selected.active) ManagementConfirmation("Remove administrator?",
-                            "This ends all Nexora sessions for @${selected.username} and removes their account.",
-                            AdministratorChange.Remove(selected.id))
-                        else ManagementConfirmation("Revoke invitation?",
-                            "The enrollment code for @${selected.username} will stop working.",
-                            AdministratorChange.Remove(selected.id))
-                    }, enabled = !working) { Text(if (selected.active) "Remove administrator" else "Revoke invitation") }
-                }
-                issue?.let { item { AdministrationError(it) { refresh++ } } }
             }
         } else {
-            AccountListPage(Modifier, rememberLazyListState()) {
-                item { AccountFormTitle("Administration") }
-                data?.let { snapshot ->
-                    item { AdministratorCount(snapshot.accounts.size) }
-                    items(snapshot.accounts, key = ManagedAdministrator::id) { account ->
-                        AdministratorRow(account, account.id == snapshot.currentId) { selectedId = account.id }
+            Column(Modifier.fillMaxSize()) {
+                Column(Modifier.padding(horizontal = 16.dp)) {
+                    AccountFormTitle("Administration")
+                }
+                NexoraRefreshBox(manualRefresh, ::refreshDirectory, Modifier.weight(1f),
+                    enabled = load != null && !loading && !working) {
+                    AccountListPage(Modifier, rememberLazyListState()) {
+                        data?.let { snapshot ->
+                            item { AdministratorCount(snapshot.accounts.size) }
+                            items(snapshot.accounts, key = ManagedAdministrator::id) { account ->
+                                AdministratorRow(account, account.id == snapshot.currentId) { selectedId = account.id }
+                            }
+                        }
+                        when {
+                            load == null -> item { AccountNote("Administrator management is available on a paired server.") }
+                            issue != null -> item { AdministrationError(issue.orEmpty(), ::refreshDirectory) }
+                            data == null -> item { AccountNote("Checking administrators…") }
+                        }
+                        if (load != null) item { MotionTextButton({ addInstruction = true }) { Text("Add administrator") } }
                     }
                 }
-                when {
-                    load == null -> item { AccountNote("Administrator management is available on a paired server.") }
-                    issue != null -> item { AdministrationError(issue.orEmpty()) { refresh++ } }
-                    data == null -> item { AccountNote("Checking administrators…") }
-                }
-                if (load != null) item { MotionTextButton({ addInstruction = true }) { Text("Add administrator") } }
             }
         }
     }

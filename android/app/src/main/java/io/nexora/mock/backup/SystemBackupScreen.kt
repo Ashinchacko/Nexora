@@ -25,6 +25,7 @@ internal data class BackupUi(
     val settings: List<Pair<String, String>> = emptyList(),
     val settingValues: Map<String, String> = emptyMap(),
     val loading: Boolean = true,
+    val refreshing: Boolean = false,
     val error: String? = null,
     val canManage: Boolean = false,
     val canConfigure: Boolean = false,
@@ -133,93 +134,97 @@ internal fun SystemBackupScreen(
         if (page != BackupPage.Overview) page = BackupPage.Overview else selection = emptySet()
     }
 
-    if (page == BackupPage.Settings) {
-        SnapshotSettings(state.settings, state.settingValues, settingsEditable, { page = BackupPage.Overview },
-            { onOperation(BackupOperation.ApplySettings(it)) }, modifier, jobs = jobs,
-            canEditJobs = available && state.canManageRegisteredSettings, onOperation = onOperation,
-            operationStatus = state.result, onAttach = onAttach.takeIf { state.canAttach })
-    } else if (page == BackupPage.Advanced) {
-        AdvancedBackupDetails(state, jobs, backupAccount, { page = BackupPage.Overview },
-            onRepair, onOperation, modifier)
-    } else {
-        Column(modifier.fillMaxSize().padding(horizontal = 14.dp)) {
-            LazyColumn(contentPadding = PaddingValues(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (state.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                item { BackupHealthOverview(state, jobs) }
-                item {
-                    PrimaryButton(onClick = { create = true }, enabled = canCreate,
-                        modifier = Modifier.fillMaxWidth()) { Text("Create backup now") }
-                }
-                if (state.backgroundStatus != null || state.backgroundNotice != null) {
-                    item { BackgroundBackupProgress(state) }
-                }
-                if (state.busy || state.canAttach || jobs.any { it.latest?.status in setOf("queued", "running") }) item {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        jobs.filter { it.latest?.status in setOf("queued", "running") }.forEach { job ->
-                            MetricLabel("${job.name} · ${job.latest?.label.orEmpty()}")
-                        }
-                        state.result?.takeIf { state.busy || state.canAttach }?.let { MetricLabel(it) }
-                        if (state.canAttach) MotionOutlinedButton(onClick = onAttach) { Text("Open operation terminal") }
+    NexoraRefreshBox(state.refreshing, onRefresh, modifier.fillMaxSize(), enabled = !state.awaitingPassword) {
+        if (page == BackupPage.Settings) {
+            SnapshotSettings(state.settings, state.settingValues, settingsEditable, { page = BackupPage.Overview },
+                { onOperation(BackupOperation.ApplySettings(it)) }, Modifier, jobs = jobs,
+                canEditJobs = available && state.canManageRegisteredSettings, onOperation = onOperation,
+                operationStatus = state.result, onAttach = onAttach.takeIf { state.canAttach })
+        } else if (page == BackupPage.Advanced) {
+            AdvancedBackupDetails(state, jobs, backupAccount, { page = BackupPage.Overview },
+                onRepair, onOperation, Modifier)
+        } else {
+            Column(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
+                LazyColumn(contentPadding = PaddingValues(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (state.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    item { BackupHealthOverview(state, jobs) }
+                    if (state.error != null) item {
+                        MotionTextButton(onClick = onRefresh, enabled = !state.refreshing && !state.awaitingPassword) { Text("Retry") }
                     }
-                } else if (!state.canRepair && state.result != null) item {
-                    MetricLabel(state.result)
-                }
-                if (state.canRepair) item {
-                    state.helperStatus?.let { MetricLabel(it) }
-                    MotionOutlinedButton(onClick = { page = BackupPage.Advanced }) { Text("Repair backup helper") }
-                }
-                if (state.canConfigure) item {
-                    MotionOutlinedButton(onClick = { configure = true }, enabled = available) {
-                        Text("Configure system snapshots")
+                    item {
+                        PrimaryButton(onClick = { create = true }, enabled = canCreate,
+                            modifier = Modifier.fillMaxWidth()) { Text("Create backup now") }
                     }
-                }
-                item {
-                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        MotionTextButton(onClick = { page = BackupPage.Settings }) { Text("Settings") }
-                        MotionTextButton(onClick = { page = BackupPage.Advanced }) { Text("Advanced details") }
-                        MotionTextButton(onClick = onRefresh, enabled = !state.loading) { Text("Refresh") }
+                    if (state.backgroundStatus != null || state.backgroundNotice != null) {
+                        item { BackgroundBackupProgress(state) }
                     }
-                }
-                if (snapshots.isNotEmpty() || state.canManage) item {
-                    SectionTitle("Restore points")
-                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SnapshotFilter.entries.forEach { option ->
-                            FilterChip(selected = filter == option, onClick = { filter = option; selection = emptySet() },
-                                label = { Text(option.label) })
-                        }
-                    }
-                }
-                if (selection.isNotEmpty()) item {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.weight(1f)) { MetricLabel("${selected.size} selected") }
-                        MotionTextButton(onClick = { selection = emptySet() }) { Text("Clear") }
-                        MotionTextButton(onClick = { confirmDelete = selected.map(BackupSnapshot::id) },
-                            enabled = managing && selected.isNotEmpty()) { Text("Delete selected") }
-                    }
-                }
-                if (displayed.isEmpty() && (snapshots.isNotEmpty() || state.canManage) && !state.loading) {
-                    item { MetricLabel("No matching restore points.") }
-                }
-                items(displayed, key = BackupSnapshot::id) { snapshot ->
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            if (managing && snapshot.canDelete) Checkbox(
-                                checked = snapshot.id in selection,
-                                onCheckedChange = { checked ->
-                                    selection = if (checked) selection + snapshot.id else selection - snapshot.id
-                                },
-                            )
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                val title = if (snapshot.isTimeline && state.timelineHourly)
-                                    "Hourly snapshot" else snapshot.title
-                                Text(title, style = MaterialTheme.typography.titleSmall)
-                                MetricLabel("#${snapshot.id} · ${snapshot.created} · ${snapshot.classification}")
+                    if (state.busy || state.canAttach || jobs.any { it.latest?.status in setOf("queued", "running") }) item {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            jobs.filter { it.latest?.status in setOf("queued", "running") }.forEach { job ->
+                                MetricLabel("${job.name} · ${job.latest?.label.orEmpty()}")
                             }
-                            MotionIconButton(onClick = { actionId = snapshot.id }) {
-                                Icon(painterResource(R.drawable.ic_more), "Restore point ${snapshot.id} actions", Modifier.size(20.dp))
+                            state.result?.takeIf { state.busy || state.canAttach }?.let { MetricLabel(it) }
+                            if (state.canAttach) MotionOutlinedButton(onClick = onAttach) { Text("Open operation terminal") }
+                        }
+                    } else if (!state.canRepair && state.result != null) item {
+                        MetricLabel(state.result)
+                    }
+                    if (state.canRepair) item {
+                        state.helperStatus?.let { MetricLabel(it) }
+                        MotionOutlinedButton(onClick = { page = BackupPage.Advanced }) { Text("Repair backup helper") }
+                    }
+                    if (state.canConfigure) item {
+                        MotionOutlinedButton(onClick = { configure = true }, enabled = available) {
+                            Text("Configure system snapshots")
+                        }
+                    }
+                    item {
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            MotionTextButton(onClick = { page = BackupPage.Settings }) { Text("Settings") }
+                            MotionTextButton(onClick = { page = BackupPage.Advanced }) { Text("Advanced details") }
+                        }
+                    }
+                    if (snapshots.isNotEmpty() || state.canManage) item {
+                        SectionTitle("Restore points")
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SnapshotFilter.entries.forEach { option ->
+                                FilterChip(selected = filter == option, onClick = { filter = option; selection = emptySet() },
+                                    label = { Text(option.label) })
                             }
                         }
-                        HorizontalDivider()
+                    }
+                    if (selection.isNotEmpty()) item {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) { MetricLabel("${selected.size} selected") }
+                            MotionTextButton(onClick = { selection = emptySet() }) { Text("Clear") }
+                            MotionTextButton(onClick = { confirmDelete = selected.map(BackupSnapshot::id) },
+                                enabled = managing && selected.isNotEmpty()) { Text("Delete selected") }
+                        }
+                    }
+                    if (displayed.isEmpty() && (snapshots.isNotEmpty() || state.canManage) && !state.loading) {
+                        item { MetricLabel("No matching restore points.") }
+                    }
+                    items(displayed, key = BackupSnapshot::id) { snapshot ->
+                        Column {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                if (managing && snapshot.canDelete) Checkbox(
+                                    checked = snapshot.id in selection,
+                                    onCheckedChange = { checked ->
+                                        selection = if (checked) selection + snapshot.id else selection - snapshot.id
+                                    },
+                                )
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    val title = if (snapshot.isTimeline && state.timelineHourly)
+                                        "Hourly snapshot" else snapshot.title
+                                    Text(title, style = MaterialTheme.typography.titleSmall)
+                                    MetricLabel("#${snapshot.id} · ${snapshot.created} · ${snapshot.classification}")
+                                }
+                                MotionIconButton(onClick = { actionId = snapshot.id }) {
+                                    Icon(painterResource(R.drawable.ic_more), "Restore point ${snapshot.id} actions", Modifier.size(20.dp))
+                                }
+                            }
+                            HorizontalDivider()
+                        }
                     }
                 }
             }

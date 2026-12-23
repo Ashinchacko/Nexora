@@ -25,6 +25,42 @@ import org.junit.Test
 
 class ServerMetricsTest {
     @Test
+    fun manualRefreshQueuesBehindTheCurrentReadAndCoalescesDuplicateGestures() = runBlocking {
+        val firstStarted = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        var calls = 0
+        var inFlight = 0
+        var maxInFlight = 0
+        val metric = MetricSession("session", Pairing.manual("https://100.79.120.231:8443", "AB01".repeat(16)),
+            fetch = { endpoint, _, _, _ ->
+                assertEquals(MetricEndpoint.Cpu, endpoint)
+                calls++
+                inFlight++
+                maxInFlight = maxOf(maxInFlight, inFlight)
+                if (calls == 1) {
+                    firstStarted.complete(Unit)
+                    releaseFirst.await()
+                }
+                inFlight--
+                JSONObject("""{"timestamp_ms":1800000000000,"utilization_percent":20,"processor":{},"load_average":{}}""")
+            }, now = { 1000L })
+        val observer = launch { metric.observeCpu(flowOf(null to 3_000L)) }
+        withTimeout(5_000) {
+            firstStarted.await()
+            val refresh = launch { metric.refresh(RefreshMetric.Cpu) }
+            yield()
+            val duplicate = launch { metric.refresh(RefreshMetric.Cpu) }
+            duplicate.join()
+            releaseFirst.complete(Unit)
+            refresh.join()
+        }
+        observer.cancelAndJoin()
+        assertEquals(2, calls)
+        assertEquals(1, maxInFlight)
+        assertEquals(20.0, metric.cpu.value.current?.usagePercent)
+    }
+
+    @Test
     fun slowServerWarmNavigationUsesCacheAndRefreshesOnlyTheTail() = runBlocking {
         val ranges = mutableListOf<MonitorRange?>()
         val start = 1_800_000_000_000L

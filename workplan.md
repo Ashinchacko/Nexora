@@ -24,3 +24,9 @@
 - [x] Build durable server event history and per-administrator receipts, and connect the Android inbox and remembered-session delivery.
 - [ ] Add protected producer receipts and verified Nexora actor attribution for private SSH helpers. Remaining sources include Discover, certificate operations, file transfers, and storage jobs.
 - [ ] Exercise phone QR enrollment, notification permission and background delivery, cross-device state, native Arch upgrade, and protective shutdown on disposable hardware.
+
+## Android refresh and terminal clipboard
+
+- [x] Route read-only swipe refresh through a shared indicator and refresh only the visible feature. Keep retries and managed actions distinct.
+- [x] Replace ConnectBot's built-in selection controls in the SSH Terminal with a rendered-grid overlay and contextual clipboard actions.
+- [ ] Verify every paired screen on Arch and the terminal with real SSH history, keyboard changes, both orientations, and interactive workloads.

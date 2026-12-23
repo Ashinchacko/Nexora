@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
+import io.nexora.mock.design.NexoraRefreshBox
 import io.nexora.mock.design.NexoraSegments
 import io.nexora.mock.design.ShadedCard
 import io.nexora.mock.notifications.data.AlertTopic
@@ -40,6 +41,7 @@ import java.time.format.FormatStyle
 internal fun LiveAlertsScreen(
     page: LiveAlertPage?, error: String?, onBack: () -> Unit, settings: () -> Unit,
     refresh: () -> Unit, action: (String, Long?) -> Unit, open: (LiveAlert) -> Unit,
+    isRefreshing: Boolean = false,
 ) {
     var unreadOnly by rememberSaveable { mutableStateOf(false) }
     var detail by remember { mutableStateOf<LiveAlert?>(null) }
@@ -60,33 +62,35 @@ internal fun LiveAlertsScreen(
         }
         NexoraSegments(listOf("All", "Unread"), if (unreadOnly) 1 else 0, { unreadOnly = it == 1 },
             Modifier.fillMaxWidth().padding(horizontal = 16.dp))
-        LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (error != null) item {
-                Text(error, style = MaterialTheme.typography.bodyMedium)
-                MotionTextButton(refresh) { Text("Retry") }
-            }
-            if (page == null && error == null) item { Text("Checking for notifications…") }
-            if ((page?.unread ?: 0) > 0) item {
-                MotionTextButton({ action("read_all", null) }) { Text("Mark all as read") }
-            }
-            if (page != null && groups.isEmpty() && error == null) item {
-                Text(if (unreadOnly) "You’re all caught up." else "No notifications yet.")
-            }
-            groups.forEach { (day, items) ->
-                item(key = day) { Text(day, style = MaterialTheme.typography.titleMedium) }
-                items(items, key = { it.id }) { event ->
-                    ShadedCard(Modifier.fillMaxWidth().clickable {
-                        detail = event
-                        if (!event.read) action("read", event.id)
-                    }) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(event.title, style = MaterialTheme.typography.titleMedium,
-                                color = if (event.severity == "critical") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
-                            Text(event.description, style = MaterialTheme.typography.bodyMedium, maxLines = 2)
-                            val time = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withZone(zone)
-                                .format(Instant.ofEpochMilli(event.timestamp))
-                            Text(listOfNotNull(event.topic.label, time, "Unread".takeUnless { event.read }).joinToString(" · "),
-                                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        NexoraRefreshBox(isRefreshing, refresh, Modifier.weight(1f)) {
+            LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (error != null) item {
+                    Text(error, style = MaterialTheme.typography.bodyMedium)
+                    MotionTextButton(refresh, enabled = !isRefreshing) { Text("Retry") }
+                }
+                if (page == null && error == null) item { Text("Checking for notifications…") }
+                if ((page?.unread ?: 0) > 0) item {
+                    MotionTextButton({ action("read_all", null) }) { Text("Mark all as read") }
+                }
+                if (page != null && groups.isEmpty() && error == null) item {
+                    Text(if (unreadOnly) "You’re all caught up." else "No notifications yet.")
+                }
+                groups.forEach { (day, items) ->
+                    item(key = day) { Text(day, style = MaterialTheme.typography.titleMedium) }
+                    items(items, key = { it.id }) { event ->
+                        ShadedCard(Modifier.fillMaxWidth().clickable {
+                            detail = event
+                            if (!event.read) action("read", event.id)
+                        }) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(event.title, style = MaterialTheme.typography.titleMedium,
+                                    color = if (event.severity == "critical") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+                                Text(event.description, style = MaterialTheme.typography.bodyMedium, maxLines = 2)
+                                val time = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withZone(zone)
+                                    .format(Instant.ofEpochMilli(event.timestamp))
+                                Text(listOfNotNull(event.topic.label, time, "Unread".takeUnless { event.read }).joinToString(" · "),
+                                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                         }
                     }
                 }

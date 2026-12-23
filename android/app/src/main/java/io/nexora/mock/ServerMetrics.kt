@@ -11,6 +11,8 @@ import io.nexora.mock.system.ServicesUi
 import io.nexora.mock.system.decodeServices
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -19,6 +21,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 
@@ -42,6 +45,30 @@ internal class ServerMetrics(private val auth: PairedAuthRepository) {
 
     fun cachedReadings(id: String): List<OfflineReading> =
         active?.takeIf { it.id == id }?.offlineReadings().orEmpty()
+}
+
+internal enum class RefreshMetric { Cpu, Memory, Network, Services }
+
+private class MetricRefresh {
+    val pending = MutableStateFlow<CompletableDeferred<Unit>?>(null)
+
+    suspend fun request() {
+        val done = CompletableDeferred<Unit>()
+        if (!pending.compareAndSet(null, done)) return
+        try {
+            withTimeoutOrNull(15_000) { done.await() }
+        } finally {
+            pending.compareAndSet(done, null)
+        }
+    }
+
+    fun complete(done: CompletableDeferred<Unit>?) {
+        if (done != null && pending.compareAndSet(done, null)) done.complete(Unit)
+    }
+
+    suspend fun waitForNext(wait: Long) {
+        withTimeoutOrNull(wait) { pending.first { it != null } }
+    }
 }
 
 internal data class OfflineReading(val label: String, val value: String, val at: Instant)
@@ -68,13 +95,16 @@ internal class MetricSession(
     private val serviceState = MutableStateFlow(ServicesUi())
     val services = serviceState.asStateFlow()
     private val serviceRevision = MutableStateFlow(0L)
+    private val refreshSignals = RefreshMetric.entries.associateWith { MetricRefresh() }
 
-    suspend fun observeServices() = poll(serviceRevision, "Services") { _, error ->
+    suspend fun refresh(metric: RefreshMetric) = refreshSignals.getValue(metric).request()
+
+    suspend fun observeServices() = poll(serviceRevision, "Services", refreshSignals[RefreshMetric.Services]) { _, error ->
         serviceState.value = if (error == null) {
             val units = decodeServices(fetchServices())
             currentCoroutineContext().ensureActive()
             ServicesUi(units = units, loading = false)
-        } else ServicesUi(loading = false, error = error)
+        } else serviceState.value.copy(loading = false, error = error)
         SERVICES_INTERVAL
     }
 
@@ -116,7 +146,10 @@ internal class MetricSession(
     }
 
     suspend fun observeCpuWindow(requests: Flow<Pair<HistoryRequest?, Long>>) =
-        poll(requests, "CPU") { (request, interval), error ->
+        poll(requests, "CPU", refreshSignals[RefreshMetric.Cpu], onManual = { (request, _) ->
+            cpuNow.expire(Unit)
+            request?.let(cpuSeries::expire)
+        }) { (request, interval), error ->
             fun publish(issue: String?) {
                 val current = cpuNow[Unit]
                 val history = request?.let { cpuSeries[it] }
@@ -137,7 +170,10 @@ internal class MetricSession(
             if (request == null) currentDue else minOf(currentDue, cpuSeries.remaining(request, historyTtl(request, period)))
         }
 
-    suspend fun observeMemoryWindow(requests: Flow<HistoryRequest?>) = poll(requests, "Memory") { request, error ->
+    suspend fun observeMemoryWindow(requests: Flow<HistoryRequest?>) = poll(requests, "Memory", refreshSignals[RefreshMetric.Memory], onManual = { request ->
+        memoryNow.expire(Unit)
+        request?.let(memorySeries::expire)
+    }) { request, error ->
         fun publish(issue: String?) {
             val current = memoryNow[Unit]
             val history = request?.let { memorySeries[it] }
@@ -160,7 +196,13 @@ internal class MetricSession(
     suspend fun observeNetwork(requests: Flow<Pair<MonitorRange, String>>) =
         observeNetworkWindow(requests.map { (range, name) -> HistoryRequest(range) to name })
 
-    suspend fun observeNetworkWindow(requests: Flow<Pair<HistoryRequest, String>>) = poll(requests, "Network") { (request, name), error ->
+    suspend fun observeNetworkWindow(requests: Flow<Pair<HistoryRequest, String>>) = poll(requests, "Network", refreshSignals[RefreshMetric.Network], onManual = { (request, name) ->
+        networkNow[Unit]?.let { state ->
+            val selected = if (name.isEmpty()) state.selected else state.interfaces.singleOrNull { it.name == name }
+            selected?.let { networkSeries.expire(Triple(it.name, it.index, request)) }
+        }
+        networkNow.expire(Unit)
+    }) { (request, name), error ->
         fun publish(issue: String?): NetworkNic? {
             val raw = networkNow[Unit]
             val selected = raw?.let { state ->
@@ -247,10 +289,16 @@ internal class MetricSession(
         if (request.end == null) interval else HISTORICAL_INTERVAL
 
     private suspend fun <Request> poll(
-        requests: Flow<Request>, label: String, update: suspend (Request, String?) -> Long,
+        requests: Flow<Request>,
+        label: String,
+        manual: MetricRefresh? = null,
+        onManual: (Request) -> Unit = {},
+        update: suspend (Request, String?) -> Long,
     ) = requests.collectLatest { request ->
         var retry = 3_000L
         while (true) {
+            val refreshing = manual?.pending?.value
+            if (refreshing != null) onManual(request)
             val wait = try {
                 update(request, null).also { retry = 3_000L }
             } catch (cancelled: CancellationException) {
@@ -265,7 +313,12 @@ internal class MetricSession(
                 update(request, issue)
                 retry.also { retry = (retry * 2).coerceAtMost(30_000L) }
             }
-            delay(wait)
+            if (manual == null) {
+                delay(wait)
+            } else {
+                manual.complete(refreshing)
+                manual.waitForNext(wait)
+            }
         }
     }
 

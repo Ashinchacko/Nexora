@@ -3,6 +3,7 @@ package io.nexora.mock.extras
 
 import io.nexora.mock.raid.ui.presentationName
 import io.nexora.mock.raid.ui.statusLabel
+import io.nexora.mock.design.NexoraRefreshBox
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -115,7 +116,7 @@ private fun number(value: Double?): String = value?.let { String.format(Locale.R
     val scroll = rememberLazyListState()
     LaunchedEffect(entries.firstOrNull()?.id, live) { if (live && entries.isNotEmpty()) scroll.animateScrollToItem(0) }
     Column(modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Header("Journal", "${entries.size} matching · timestamps in UTC")
+        Header("Journal preview", "${entries.size} matching · timestamps in UTC")
         if (onStorageLogs != null) MotionTextButton(onClick = onStorageLogs) { Text("Storage operations") }
         NexoraSearchBar(query, { query = it }, prompt = "Search shared journal")
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -128,11 +129,13 @@ private fun number(value: Double?): String = value?.let { String.format(Locale.R
             OutlinedTextField(until, { until = it }, label = { Text("To UTC ISO timestamp") }, singleLine = true, isError = invalid, modifier = Modifier.weight(1f))
         }
         if (invalid) Text("Use UTC ISO timestamps, e.g. 2026-12-08T14:00:00Z; From must not exceed To.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-        LazyColumn(Modifier.weight(1f), state = scroll, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (entries.isEmpty()) item { Text("No matching journal entries") }
-            items(entries, key = { it.id }) { entry -> InfoCard("${entry.priority} · ${entry.unitId ?: "Host"}",
-                Modifier.animateItem(fadeInSpec = NexoraMotion.spec(NexoraMotion.Fast), placementSpec = NexoraMotion.placement,
-                    fadeOutSpec = NexoraMotion.spec(NexoraMotion.Fast))) { Text(entry.at.toString(), style = MaterialTheme.typography.labelSmall); SelectionContainer { Text(entry.message, style = MaterialTheme.typography.bodySmall) } } }
+        NexoraRefreshBox(false, { frozen = repository.state.value.journal }, Modifier.weight(1f)) {
+            LazyColumn(Modifier.fillMaxSize(), state = scroll, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (entries.isEmpty()) item { Text("No matching journal entries") }
+                items(entries, key = { it.id }) { entry -> InfoCard("${entry.priority} · ${entry.unitId ?: "Host"}",
+                    Modifier.animateItem(fadeInSpec = NexoraMotion.spec(NexoraMotion.Fast), placementSpec = NexoraMotion.placement,
+                        fadeOutSpec = NexoraMotion.spec(NexoraMotion.Fast))) { Text(entry.at.toString(), style = MaterialTheme.typography.labelSmall); SelectionContainer { Text(entry.message, style = MaterialTheme.typography.bodySmall) } } }
+            }
         }
     }
 }

@@ -1,10 +1,11 @@
 package io.nexora.mock.files.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -22,6 +23,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.nexora.mock.backup.BackupAdministratorDialog
+import io.nexora.mock.design.NexoraRefreshBox
 import io.nexora.mock.design.MotionDestination
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraBottomSheet
@@ -185,9 +187,12 @@ internal fun FilesScreen(
     val canGoBack = target != null
     BackHandler(enabled = canGoBack, onBack = ::navigateBack)
 
+    var catalogLoading by remember(client) { mutableStateOf(false) }
+    var catalogRefreshing by remember(client, target) { mutableStateOf(false) }
     LaunchedEffect(client, foreground, catalogRevision) {
         if (!foreground) return@LaunchedEffect
         while (true) {
+            catalogLoading = true
             try {
                 val result = client.locations()
                 currentCoroutineContext().ensureActive()
@@ -197,6 +202,9 @@ internal fun FilesScreen(
                 currentCoroutineContext().ensureActive()
                 catalogIssue = failure
                 if (failure.code in setOf("host_key", "key_missing", "key_rejected", "sftp_unavailable")) return@LaunchedEffect
+            } finally {
+                catalogLoading = false
+                catalogRefreshing = false
             }
             delay(LOCATION_POLL_MS)
         }
@@ -233,11 +241,40 @@ internal fun FilesScreen(
         mutableStateOf<LiveFilesFailure?>(null)
     }
 
+    var folderLoading by remember(client, target) { mutableStateOf(false) }
+    var folderRefreshing by remember(client, target, order, descending, hidden) { mutableStateOf(false) }
+    val pullEnabled = foreground && !catalogLoading && !folderLoading && !catalogRefreshing && !folderRefreshing
+    fun pullRefresh() {
+        if (!foreground || catalogLoading || folderLoading || catalogRefreshing || folderRefreshing) return
+        if (target == null || !canList) {
+            catalogRefreshing = true
+            catalogRevision++
+        } else {
+            folderRefreshing = true
+            revision++
+        }
+    }
+
     LaunchedEffect(client, target, order, descending, hidden, revision, canList, loadMore) {
-        if (target == null || !canList) return@LaunchedEffect
+        if (target == null || !canList) {
+            folderRefreshing = false
+            return@LaunchedEffect
+        }
         val cursor = loadMore
+        folderLoading = true
         try {
-            val result = client.list(target, order, descending, hidden, cursor)
+            var result = client.list(target, order, descending, hidden, cursor)
+            // Refresh the loaded page range so a scroll position in the next page
+            // does not collapse to the end of the first page.
+            if (folderRefreshing && cursor == null) {
+                val previousSize = page?.entries?.size ?: 0
+                val visited = mutableSetOf<String>()
+                while (result.entries.size < previousSize && visited.size < 15) {
+                    val next = result.nextCursor?.takeIf(visited::add) ?: break
+                    val more = client.list(target, order, descending, hidden, next)
+                    result = more.copy(entries = (result.entries + more.entries).distinctBy { it.path })
+                }
+            }
             currentCoroutineContext().ensureActive()
             page = if (cursor == null) result else result.copy(
                 entries = (page?.entries.orEmpty() + result.entries).distinctBy { it.path }
@@ -257,6 +294,9 @@ internal fun FilesScreen(
                 browseIssue = failure
                 freshPage = false
             } else pagingIssue = failure
+        } finally {
+            folderLoading = false
+            folderRefreshing = false
         }
     }
 
@@ -514,7 +554,6 @@ internal fun FilesScreen(
                             DropdownMenuItem(text = { Text("Transfers") }, onClick = { options = false; showTransfers = true })
                             if (target != null) {
                                 DropdownMenuItem(text = { Text("Sort & display") }, onClick = { options = false; sortDialog = true })
-                                DropdownMenuItem(text = { Text("Refresh folder") }, onClick = { options = false; refresh() })
                                 DropdownMenuItem(text = { Text("Properties and permissions") }, enabled = currentPage != null,
                                     onClick = { options = false; info = FileInspection(target, permissions = true) })
                             }
@@ -526,18 +565,20 @@ internal fun FilesScreen(
             MotionDestination(target, direction, modifier = Modifier.weight(1f).fillMaxWidth()) {
                 directoryStates.SaveableStateProvider(directoryKey) {
                     if (target == null) {
-                        LiveFilesHome(
-                            server = serverName,
-                            catalog = catalog,
-                            issue = catalogIssue,
-                            favorites = localHistory.favorites,
-                            recents = localHistory.recent,
-                            onRetry = ::refresh,
-                            open = ::open,
-                            showInfo = { info = FileInspection(it) },
-                            toggleFavorite = { bookmark -> saveHistory { history.toggle(bookmark) } },
-                            clearRecent = { saveHistory { history.clearRecent() } }
-                        )
+                        NexoraRefreshBox(catalogRefreshing, ::pullRefresh, Modifier.fillMaxSize(), enabled = pullEnabled) {
+                            LiveFilesHome(
+                                server = serverName,
+                                catalog = catalog,
+                                issue = catalogIssue,
+                                favorites = localHistory.favorites,
+                                recents = localHistory.recent,
+                                onRetry = ::pullRefresh,
+                                open = ::open,
+                                showInfo = { info = FileInspection(it) },
+                                toggleFavorite = { bookmark -> saveHistory { history.toggle(bookmark) } },
+                                clearRecent = { saveHistory { history.clearRecent() } }
+                            )
+                        }
                     } else {
                         Column(Modifier.fillMaxSize()) {
                             if (selection.isEmpty()) {
@@ -576,13 +617,13 @@ internal fun FilesScreen(
                                 currentPage != null && (!foreground || location == null || currentCatalogIssue != null || currentBrowseIssue != null) -> {
                                     val issue = currentBrowseIssue ?: currentCatalogIssue
                                     val status = issue?.let(::fileMessage) ?: if (location == null) "Storage location unavailable" else null
-                                    LiveFilesStatus(listOfNotNull("Cached folder", status).joinToString(" · "), ::refresh)
+                                    LiveFilesStatus(listOfNotNull("Cached folder", status).joinToString(" · "), ::pullRefresh)
                                 }
-                                currentPage != null && !freshPage -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                                currentPage != null && !freshPage && !folderRefreshing -> LinearProgressIndicator(Modifier.fillMaxWidth())
                             }
                             when {
                                 currentPage != null -> {
-                                    if (selection.isEmpty() && freshPage && (scanQuery == null || scan != null)) LiveFolderToolbar(
+                                    if (selection.isEmpty() && (scanQuery == null || scan != null)) LiveFolderToolbar(
                                         count = currentEntries.size,
                                         hasMore = currentPage.nextCursor != null,
                                         order = order,
@@ -633,48 +674,55 @@ internal fun FilesScreen(
                                             else batchMode = selection.toList()
                                         }} else null,
                                     )
-                                    PullToRefreshBox(isRefreshing = !freshPage && canList && browseIssue == null,
-                                        onRefresh = ::refresh, modifier = Modifier.weight(1f)) {
+                                    NexoraRefreshBox(folderRefreshing || catalogRefreshing, ::pullRefresh,
+                                        modifier = Modifier.weight(1f), enabled = pullEnabled) {
                                         key(target) {
-                                        LiveDirectory(
-                                            entries = currentEntries,
-                                            locationId = target.locationId,
-                                            grid = grid,
-                                            favorites = favoriteTargets,
-                                            writable = mutableRows,
-                                            canRename = mutableRows,
-                                            hasMore = currentPage.nextCursor != null,
-                                            loadingMore = loadMore == currentPage.nextCursor && loadMore != null && pagingIssue == null,
-                                            pagingMessage = pagingIssue?.let(::fileMessage),
-                                            onMore = {
-                                                if (pagingIssue != null) refresh()
-                                                else loadMore = currentPage.nextCursor
-                                            },
-                                            open = ::open,
-                                            showInfo = { info = FileInspection(it) },
-                                            toggleFavorite = { bookmark -> saveHistory { history.toggle(bookmark) } },
-                                            rename = { fileTarget, name -> change = NameChange(fileTarget, name) },
-                                            download = if (contentAllowed) {{ file, entry -> download(listOf(LiveDownload(file, entry))) }} else null,
-                                            preview = if (contentAllowed) {{ file, entry -> preview = LiveDownload(file, entry) }} else null,
-                                            selected = selection,
-                                            toggleSelection = { file -> selection = if (file in selection) selection - file else selection + file },
-                                            copyPath = ::copyPath,
-                                            onAction = ::fileAction,
-                                            writableOperations = management,
-                                            isCurrent = freshPage && (scanQuery == null || scan != null),
-                                            searchActive = searchActive,
-                                            thumbnailFor = if (contentAllowed) {{ file, entry -> thumbnails.get(client, file, entry) }} else null,
-                                            canAdminister = ::canAdminister,
-                                            canDelete = { file, entry -> canDelete(LiveDownload(file, entry)) },
-                                        )
+                                            LiveDirectory(
+                                                entries = currentEntries,
+                                                locationId = target.locationId,
+                                                grid = grid,
+                                                favorites = favoriteTargets,
+                                                writable = mutableRows,
+                                                canRename = mutableRows,
+                                                hasMore = currentPage.nextCursor != null,
+                                                loadingMore = loadMore == currentPage.nextCursor && loadMore != null && pagingIssue == null,
+                                                pagingMessage = pagingIssue?.let(::fileMessage),
+                                                onMore = {
+                                                    if (pagingIssue != null) pullRefresh()
+                                                    else loadMore = currentPage.nextCursor
+                                                },
+                                                open = ::open,
+                                                showInfo = { info = FileInspection(it) },
+                                                toggleFavorite = { bookmark -> saveHistory { history.toggle(bookmark) } },
+                                                rename = { fileTarget, name -> change = NameChange(fileTarget, name) },
+                                                download = if (contentAllowed) {{ file, entry -> download(listOf(LiveDownload(file, entry))) }} else null,
+                                                preview = if (contentAllowed) {{ file, entry -> preview = LiveDownload(file, entry) }} else null,
+                                                selected = selection,
+                                                toggleSelection = { file -> selection = if (file in selection) selection - file else selection + file },
+                                                copyPath = ::copyPath,
+                                                onAction = ::fileAction,
+                                                writableOperations = management,
+                                                isCurrent = freshPage && (scanQuery == null || scan != null),
+                                                searchActive = searchActive,
+                                                thumbnailFor = if (contentAllowed) {{ file, entry -> thumbnails.get(client, file, entry) }} else null,
+                                                canAdminister = ::canAdminister,
+                                                canDelete = { file, entry -> canDelete(LiveDownload(file, entry)) },
+                                            )
                                         }
                                     }
                                 }
-                                currentCatalogIssue != null -> LiveFilesStatus(fileMessage(currentCatalogIssue), ::refresh)
-                                catalog == null -> LiveFilesStatus("Finding server storage…")
-                                location == null -> LiveFilesStatus("This storage location is unavailable.", ::refresh)
-                                currentBrowseIssue != null -> LiveFilesStatus(fileMessage(currentBrowseIssue), ::refresh)
-                                else -> LiveFilesStatus("Loading folder…")
+                                else -> NexoraRefreshBox(folderRefreshing || catalogRefreshing, ::pullRefresh,
+                                    modifier = Modifier.weight(1f), enabled = pullEnabled) {
+                                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                                        when {
+                                            currentCatalogIssue != null -> LiveFilesStatus(fileMessage(currentCatalogIssue), ::pullRefresh)
+                                            catalog == null -> LiveFilesStatus("Finding server storage…")
+                                            location == null -> LiveFilesStatus("This storage location is unavailable.", ::pullRefresh)
+                                            currentBrowseIssue != null -> LiveFilesStatus(fileMessage(currentBrowseIssue), ::pullRefresh)
+                                            else -> LiveFilesStatus("Loading folder…")
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

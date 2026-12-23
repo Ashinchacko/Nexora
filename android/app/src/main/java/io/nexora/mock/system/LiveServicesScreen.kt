@@ -109,7 +109,7 @@ internal fun LiveServicesScreen(
                             busy = false
                         }
                     }
-                }, enabled = state.units.any { it.id == id && action in it.actions }) { Text("Confirm") }
+                }, enabled = state.error == null && state.units.any { it.id == id && action in it.actions }) { Text("Confirm") }
             },
         )
     }
@@ -133,12 +133,12 @@ internal fun LiveServicesScreen(
             }
         }
         val problem = state.error ?: if (state.loading) "Loading services…" else null
-        if (problem != null) {
-            item { Text(problem) }
-        } else if (selected != null) {
+        if (problem != null) item { Text(problem) }
+        if (problem != null && state.units.isEmpty()) return@LazyColumn
+        if (selected != null) {
             val unit = state.units.find { it.id == selected }
             if (unit == null) item { Text("Service unavailable") }
-            else item { UnitDetails(unit, busy, request) }
+            else item { UnitDetails(unit, busy || state.error != null, request) }
         } else {
             val units = serviceResults(state.units, filter, query, sort)
             item { Text("${units.size} shown", style = MaterialTheme.typography.labelMedium) }

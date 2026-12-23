@@ -63,6 +63,7 @@ import io.nexora.mock.terminal.SshTerminalScreen
 import io.nexora.mock.auth.admin.AccountScreen
 import io.nexora.mock.auth.PairedAuthRepository
 import io.nexora.mock.auth.notificationScope
+import io.nexora.mock.design.NexoraRefreshBox
 import io.nexora.mock.apps.live.DiscoverRepository
 import io.nexora.mock.apps.live.LiveAppsScreen
 import io.nexora.mock.apps.live.LiveAppsRepository
@@ -158,9 +159,11 @@ private const val BACKUP_SESSION = "Snapshot operation"
 private val notificationRoutes = setOf(NOTIFICATIONS, NOTIFICATION_SETTINGS, NOTIFICATION_PERMISSION, TEST_NOTIFICATION)
 private data class AppUpdatesSummary(val count: Int? = null, val complete: Boolean = false)
 
-private suspend fun readAppUpdatesSummary(repository: LiveAppsRepository, session: String): AppUpdatesSummary {
+private suspend fun readAppUpdatesSummary(
+    repository: LiveAppsRepository, session: String, force: Boolean = false,
+): AppUpdatesSummary {
     val status = try {
-        PodmanStatus.decode(repository.load(session, PodmanRequest.status(), 30_000))
+        PodmanStatus.decode(repository.load(session, PodmanRequest.status(), 30_000, force = force))
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
@@ -171,7 +174,7 @@ private suspend fun readAppUpdatesSummary(repository: LiveAppsRepository, sessio
     var observedCount: Int? = null
     for (owner in contexts) {
         try {
-            val report = repository.load(session, PodmanRequest.updates(owner.id), 15_000)
+            val report = repository.load(session, PodmanRequest.updates(owner.id), 15_000, force = force)
             val recent = (System.currentTimeMillis() - report.optLong("checked_at_ms")) in 0..21_600_000
             val verified = report.optBoolean("all_checked") && recent && !report.optBoolean("stale") &&
                 !report.optBoolean("checking")
@@ -252,6 +255,12 @@ internal fun NexoraApp(
     var alertPage by remember(alertScope, auth.session.id) { mutableStateOf<LiveAlertPage?>(null) }
     var alertError by remember(alertScope, auth.session.id) { mutableStateOf<String?>(null) }
     var alertRefresh by remember(alertScope) { mutableIntStateOf(0) }
+    var alertRefreshing by remember(alertScope) { mutableStateOf(false) }
+    fun refreshAlerts() {
+        if (alertRefreshing) return
+        alertRefreshing = true
+        alertRefresh++
+    }
     val alertLifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(alertScope, auth.session.id, alertRefresh, alertLifecycle) {
         LiveNotificationWorker.schedule(context)
@@ -266,6 +275,8 @@ internal fun NexoraApp(
                     throw cancelled
                 } catch (_: Exception) {
                     alertError = "Server notifications are unavailable. Reconnect and retry."
+                } finally {
+                    alertRefreshing = false
                 }
                 kotlinx.coroutines.delay(15_000)
             }
@@ -452,7 +463,7 @@ internal fun NexoraApp(
     }
     var storageInventoryRefresh by remember(auth.session.id) { mutableIntStateOf(0) }
     var storagePull by remember(auth.session.id) { mutableStateOf<CompletableDeferred<Unit>?>(null) }
-    fun refreshStorage() {
+    fun refreshStorage(includeOperations: Boolean = true) {
         if (storagePull != null) return
         val request = CompletableDeferred<Unit>()
         storagePull = request
@@ -462,7 +473,7 @@ internal fun NexoraApp(
             try {
                 withTimeoutOrNull(15_000) {
                     coroutineScope {
-                        if (connection.pairing.ssh != null) launch { provisioning.refreshNow() }
+                        if (includeOperations && connection.pairing.ssh != null) launch { provisioning.refreshNow() }
                         request.await()
                     }
                 }
@@ -575,6 +586,38 @@ internal fun NexoraApp(
         LaunchedEffect(metrics, lifecycle, auth.session.id) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 metrics.observeMemoryWindow(snapshotFlow { visibleRange })
+            }
+        }
+    }
+    var refreshingPage by remember(auth.session.id, route) { mutableStateOf(false) }
+    val refreshTargets = when {
+        route == "Home" -> listOf(RefreshMetric.Cpu, RefreshMetric.Memory, RefreshMetric.Network)
+        route == "Hardware" -> listOf(RefreshMetric.Cpu, RefreshMetric.Memory)
+        servicesRoute -> listOf(RefreshMetric.Services)
+        networkDetail -> listOf(RefreshMetric.Network)
+        route == "metric:Ram" || route == "metric:Swap" -> listOf(RefreshMetric.Memory)
+        cpuDetail -> listOf(RefreshMetric.Cpu)
+        else -> emptyList()
+    }
+    fun refreshVisiblePage() {
+        if (refreshingPage) return
+        refreshingPage = true
+        if (route == "Home" || route == "Hardware" || route == "metric:Temperature") {
+            refreshStorage(includeOperations = false)
+        }
+        scope.launch {
+            try {
+                coroutineScope {
+                    refreshTargets.forEach { target -> launch { metrics.refresh(target) } }
+                    if (route == "Home") launch {
+                        val summary = readAppUpdatesSummary(model.liveApps, auth.session.id, force = true)
+                        applicationSummary = if (summary.count == null && !summary.complete) {
+                            applicationSummary.copy(complete = false)
+                        } else summary
+                    }
+                }
+            } finally {
+                refreshingPage = false
             }
         }
     }
@@ -854,201 +897,207 @@ internal fun NexoraApp(
             ) {
             holder.SaveableStateProvider("${profile.id}:$route") {
                 val content = Modifier.fillMaxSize()
-                when {
-                    route == "Home" -> HomeScreen(connection, network, prefs.storageId,
-                        { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, raid, ::inspectStorage, cpu = cpu, memory = memory, systemUpdates = updates,
-                        applicationUpdates = applicationSummary.count, applicationUpdatesComplete = applicationSummary.complete)
-                    route == "Apps" -> key(appsShortcut) {
-                        LiveAppsScreen(
-                            sessionId = auth.session.id,
-                            serverId = appsServerId,
-                            repository = model.liveApps,
-                            discover = discover,
-                            appTab = appTab,
-                            onTabChange = { appTab = it },
-                            modifier = content,
-                            onMessage = { appMessage = it },
-                            onUpdateSnapshot = { snapshot ->
-                                updateEvents(snapshot, appsServerId, profile.name).forEach(notifications::accept)
+                val page: @Composable () -> Unit = {
+                    when {
+                        route == "Home" -> HomeScreen(connection, network, prefs.storageId,
+                            { id -> model.display { it.copy(storageId = id) } }, { open("metric:${it.name}") }, action, content, raid, ::inspectStorage, cpu = cpu, memory = memory, systemUpdates = updates,
+                            applicationUpdates = applicationSummary.count, applicationUpdatesComplete = applicationSummary.complete)
+                        route == "Apps" -> key(appsShortcut) {
+                            LiveAppsScreen(
+                                sessionId = auth.session.id,
+                                serverId = appsServerId,
+                                repository = model.liveApps,
+                                discover = discover,
+                                appTab = appTab,
+                                onTabChange = { appTab = it },
+                                modifier = content,
+                                onMessage = { appMessage = it },
+                                onUpdateSnapshot = { snapshot ->
+                                    updateEvents(snapshot, appsServerId, profile.name).forEach(notifications::accept)
+                                },
+                            )
+                        }
+                        route == "Terminal" -> SshTerminalScreen(terminal, connection, auth.session.id, allowTerminal,
+                            saveSshTarget = saveSshTarget, keyboardVisible = terminalImeVisible, modifier = content)
+                        route == "Settings" -> SettingsScreen(profile, prefs.theme, { theme -> model.display { it.copy(theme = theme) } }, ::open, { powerSheet = true }, content)
+                        route == "Account" || route == "Edit profile" -> AccountScreen(auth, connection, onReconnect, onSignOut, onChangeServer, onForgetServer, content)
+                        route == "Administration" -> liveAdministration(content)
+                        route == NOTIFICATIONS -> LiveAlertsScreen(
+                            alertPage, alertError, ::back, { open(NOTIFICATION_SETTINGS) }, ::refreshAlerts,
+                            action = { action, id ->
+                                scope.launch {
+                                    try {
+                                        liveAuth.notificationAction(auth.session.id, action, id)
+                                        alertRefresh++
+                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        appMessage = "Reconnect to save this notification change on the server."
+                                    }
+                                }
+                            },
+                            open = { event ->
+                                followLink(NexoraLink(event.destination, event.resource.takeIf(protectionId::matches),
+                                    null, null), replace = false)
+                            },
+                            isRefreshing = alertRefreshing,
+                        )
+                        route == NOTIFICATION_SETTINGS -> LiveAlertSettings(
+                            liveAlerts, alertScope, ::back,
+                            requestPermission = if (hasPermission()) null else {
+                                { if (requestedPermission) openAndroidNotificationSettings() else open(NOTIFICATION_PERMISSION) }
+                            },
+                            onTest = {
+                                appMessage = if (liveAlerts.test()) "Test notification sent." else
+                                    "Allow notifications in Android settings to send a test."
                             },
                         )
-                    }
-                    route == "Terminal" -> SshTerminalScreen(terminal, connection, auth.session.id, allowTerminal,
-                        saveSshTarget = saveSshTarget, keyboardVisible = terminalImeVisible, modifier = content)
-                    route == "Settings" -> SettingsScreen(profile, prefs.theme, { theme -> model.display { it.copy(theme = theme) } }, ::open, { powerSheet = true }, content)
-                    route == "Account" || route == "Edit profile" -> AccountScreen(auth, connection, onReconnect, onSignOut, onChangeServer, onForgetServer, content)
-                    route == "Administration" -> liveAdministration(content)
-                    route == NOTIFICATIONS -> LiveAlertsScreen(
-                        alertPage, alertError, ::back, { open(NOTIFICATION_SETTINGS) }, { alertRefresh++ },
-                        action = { action, id ->
-                            scope.launch {
-                                try {
-                                    liveAuth.notificationAction(auth.session.id, action, id)
-                                    alertRefresh++
-                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                                    throw cancelled
-                                } catch (_: Exception) {
-                                    appMessage = "Reconnect to save this notification change on the server."
-                                }
-                            }
-                        },
-                        open = { event ->
-                            followLink(NexoraLink(event.destination, event.resource.takeIf(protectionId::matches),
-                                null, null), replace = false)
-                        },
-                    )
-                    route == NOTIFICATION_SETTINGS -> LiveAlertSettings(
-                        liveAlerts, alertScope, ::back,
-                        requestPermission = if (hasPermission()) null else {
-                            { if (requestedPermission) openAndroidNotificationSettings() else open(NOTIFICATION_PERMISSION) }
-                        },
-                        onTest = {
-                            appMessage = if (liveAlerts.test()) "Test notification sent." else
-                                "Allow notifications in Android settings to send a test."
-                        },
-                    )
-                    route == NOTIFICATION_PERMISSION -> NotificationPermissionScreen(
-                        onEnable = {
-                            back()
-                            if (!hasPermission() && !requestedPermission) {
-                                requestedPermission = true
-                                permissionPrefs.edit().putBoolean("requested", true).apply()
-                                requestPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                            } else {
-                                val pending = pendingTestProfile
-                                pendingTestProfile = null
-                                if (hasPermission() && pending == profile.id) sendTest(pending)
-                            }
-                        },
-                        onNotNow = { pendingTestProfile = null; back() }
-                    )
-                    route == TEST_NOTIFICATION && development -> TestNotificationScreen(
-                        preview = ServerEventTemplates.demoDiskFailure(profile.id, 0),
-                        demoSent = alerts.demoSent,
-                        onBack = ::back,
-                        onSend = {
-                            when {
-                                hasPermission() -> sendTest(profile.id)
-                                requestedPermission -> appMessage = "Enable Nexora notifications in Android settings."
-                                else -> { pendingTestProfile = profile.id; open(NOTIFICATION_PERMISSION) }
-                            }
-                        },
-                        onReset = { persistSetting(notifications::resetDemo) }
-                    )
-                    servicesRoute -> LiveServicesScreen(services, content,
-                        selected = inspected.takeIf { route.startsWith("unit:") }, failedOnly = route == FAILED,
-                        onInspect = { open("unit:$it") }, onAction = metrics::serviceAction)
-                    protectionVisible -> ProtectionScreen(protection.report, protection.issue, protection.busy,
-                        protection.canAuthorize, route.substringAfter(':', "").takeIf(protectionId::matches),
-                        protection.refresh, protection.control, content)
-                    route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> CompositionLocalProvider(
-                        LocalStorageHistoryControls provides StorageHistoryControls(storagePaging) { storageRange = it },
-                    ) {
-                        RaidStorageScreen(
-                            raid, content, inspected.takeIf { route != "Storage" }, ::inspectStorage,
-                            onPerformance = { performance.value = it },
-                            protection = protection.report.takeIf { protection.issue == null },
-                            onProtectionIncident = { id -> open("$DRIVE_PROTECTION:$id") },
-                            onOpenProtection = { open(DRIVE_PROTECTION) },
-                            provision = provisionState, provisionAccount = provisionState.account,
-                            refreshProvision = provisioning::refresh,
-                            refreshing = storagePull != null, onRefresh = ::refreshStorage,
-                            submitProvision = { plan ->
-                                provisioning.submit(plan).also { if (!it) provisioning.refresh() }
-                            },
-                            requestScrub = { array, cancel ->
-                                if (!provisioning.submitScrub(array, cancel)) provisioning.refresh()
-                            },
-                            requestDeletion = { review, name, confirmed ->
-                                provisioning.submitDeletion(review, name, confirmed).also { if (!it) provisioning.refresh() }
-                            },
-                            requestWipe = { drive, confirmation ->
-                                provisioning.submitWipe(drive, confirmation).also { if (!it) provisioning.refresh() }
-                            })
-                    }
-                    route == "Network" || route.startsWith("metric:") -> ResourceScreen(raid, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
-                        prefs.range, network, { range -> model.display { it.copy(range = range) } },
-                        { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory, paging = resourcePaging,
-                        onTemperatureRetry = { metrics.refreshTemperature(resourcePaging.request); thermalRefresh++ })
-                    certificatesRoute -> {
-                        val pairing = connection.pairing
-                        val permitted by rememberUpdatedState(allowTerminal)
-                        val target = remember(pairing, auth.session.id, context) {
-                            pairing.ssh?.let { ssh ->
-                                CertificateTarget(
-                                    identity = "${pairing.address}|${pairing.fingerprint}|${ssh.username}",
-                                    account = ssh.username,
-                                    read = { id ->
-                                        withContext(Dispatchers.IO) {
-                                            SshConnectAttempt().use { attempt ->
-                                                JSONObject(certificateSsh.certificatesStatus(pairing, id, attempt) { permitted() })
-                                            }
-                                        }
-                                    },
-                                    submit = { request, password ->
-                                        withContext(Dispatchers.IO) {
-                                            SshConnectAttempt().use { attempt ->
-                                                JSONObject(certificateSsh.certificatesSubmit(pairing, request.id, request.action,
-                                                    request.endpointId, attempt, { permitted() }) {
-                                                    if (permitted()) runBlocking { password() } else null
-                                                })
-                                            }
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                        CertificateManagerScreen(content, target)
-                    }
-                    route == "Hardware" -> DemoHardwareScreen(model.demo, content, cpu.current, memory.current, raid)
-                    route == "Logs" -> DemoJournalScreen(model.demo, content) { open("Storage logs") }
-                    route == "Storage logs" -> StorageLogsScreen(provisionState, content)
-                    route == "Files" -> {
-                        val pairing = connection.pairing
-                        val unlocked by sftp.isUnlocked.collectAsStateWithLifecycle()
-                        val client by sftp.client.collectAsStateWithLifecycle()
-                        val error by sftp.error.collectAsStateWithLifecycle()
-                        val allowed by rememberUpdatedState(allowTerminal)
-                        LaunchedEffect(sftp, auth.session.id, pairing, unlocked) {
-                            if (unlocked) sftp.bind(auth.session.id, pairing, { allowed() }) { metrics.storage.value }
-                        }
-                        val history = remember(context, pairing) {
-                            LiveFilesHistory("sftp|${pairing.fingerprint}|${pairing.address}|${pairing.ssh?.username}",
-                                PreferencesFilesStore(context))
-                        }
-                        val active = client?.takeIf { it.sessionId == auth.session.id && it.pairing == pairing }
-                        if (active != null) {
-                            FilesScreen(active, history, profile.name, content,
-                                beginDocumentPicker = { sftp.beginDocumentPicker(active) },
-                                endDocumentPicker = { sftp.endDocumentPicker(active) })
-                        } else {
-                            Column(content.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                SectionTitle("Files")
-                                if (pairing.ssh == null) {
-                                    Text("Configure SSH to browse this server over NetBird.")
-                                    MotionOutlinedButton(onClick = { switchRoot(Destination.Terminal) }) { Text("Open SSH setup") }
+                        route == NOTIFICATION_PERMISSION -> NotificationPermissionScreen(
+                            onEnable = {
+                                back()
+                                if (!hasPermission() && !requestedPermission) {
+                                    requestedPermission = true
+                                    permissionPrefs.edit().putBoolean("requested", true).apply()
+                                    requestPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                                 } else {
-                                    Text(error ?: "Confirm your Android screen lock to unlock Files.")
-                                    MotionOutlinedButton(onClick = unlockFiles) { Text("Unlock Files") }
-                                    MotionTextButton(onClick = { switchRoot(Destination.Terminal) }) { Text("SSH connection settings") }
+                                    val pending = pendingTestProfile
+                                    pendingTestProfile = null
+                                    if (hasPermission() && pending == profile.id) sendTest(pending)
+                                }
+                            },
+                            onNotNow = { pendingTestProfile = null; back() }
+                        )
+                        route == TEST_NOTIFICATION && development -> TestNotificationScreen(
+                            preview = ServerEventTemplates.demoDiskFailure(profile.id, 0),
+                            demoSent = alerts.demoSent,
+                            onBack = ::back,
+                            onSend = {
+                                when {
+                                    hasPermission() -> sendTest(profile.id)
+                                    requestedPermission -> appMessage = "Enable Nexora notifications in Android settings."
+                                    else -> { pendingTestProfile = profile.id; open(NOTIFICATION_PERMISSION) }
+                                }
+                            },
+                            onReset = { persistSetting(notifications::resetDemo) }
+                        )
+                        servicesRoute -> LiveServicesScreen(services, content,
+                            selected = inspected.takeIf { route.startsWith("unit:") }, failedOnly = route == FAILED,
+                            onInspect = { open("unit:$it") }, onAction = metrics::serviceAction)
+                        protectionVisible -> ProtectionScreen(protection.report, protection.issue, protection.busy,
+                            protection.canAuthorize, route.substringAfter(':', "").takeIf(protectionId::matches),
+                            protection.refresh, protection.control, content, refreshing = protection.refreshing)
+                        route == "Storage" || route.startsWith("drive:") || route.startsWith("array:") -> CompositionLocalProvider(
+                            LocalStorageHistoryControls provides StorageHistoryControls(storagePaging) { storageRange = it },
+                        ) {
+                            RaidStorageScreen(
+                                raid, content, inspected.takeIf { route != "Storage" }, ::inspectStorage,
+                                onPerformance = { performance.value = it },
+                                protection = protection.report.takeIf { protection.issue == null },
+                                onProtectionIncident = { id -> open("$DRIVE_PROTECTION:$id") },
+                                onOpenProtection = { open(DRIVE_PROTECTION) },
+                                provision = provisionState, provisionAccount = provisionState.account,
+                                refreshProvision = provisioning::refresh,
+                                refreshing = storagePull != null, onRefresh = { refreshStorage() },
+                                submitProvision = { plan ->
+                                    provisioning.submit(plan).also { if (!it) provisioning.refresh() }
+                                },
+                                requestScrub = { array, cancel ->
+                                    if (!provisioning.submitScrub(array, cancel)) provisioning.refresh()
+                                },
+                                requestDeletion = { review, name, confirmed ->
+                                    provisioning.submitDeletion(review, name, confirmed).also { if (!it) provisioning.refresh() }
+                                },
+                                requestWipe = { drive, confirmation ->
+                                    provisioning.submitWipe(drive, confirmation).also { if (!it) provisioning.refresh() }
+                                })
+                        }
+                        route == "Network" || route.startsWith("metric:") -> ResourceScreen(raid, if (route == "Network") MonitorResource.Network else MonitorResource.valueOf(inspected),
+                            prefs.range, network, { range -> model.display { it.copy(range = range) } },
+                            { nic -> linkedNic = null; model.display { it.copy(nicId = nic) } }, content, cpu = cpu, memory = memory, paging = resourcePaging,
+                            onTemperatureRetry = { metrics.refreshTemperature(resourcePaging.request); thermalRefresh++ })
+                        certificatesRoute -> {
+                            val pairing = connection.pairing
+                            val permitted by rememberUpdatedState(allowTerminal)
+                            val target = remember(pairing, auth.session.id, context) {
+                                pairing.ssh?.let { ssh ->
+                                    CertificateTarget(
+                                        identity = "${pairing.address}|${pairing.fingerprint}|${ssh.username}",
+                                        account = ssh.username,
+                                        read = { id ->
+                                            withContext(Dispatchers.IO) {
+                                                SshConnectAttempt().use { attempt ->
+                                                    JSONObject(certificateSsh.certificatesStatus(pairing, id, attempt) { permitted() })
+                                                }
+                                            }
+                                        },
+                                        submit = { request, password ->
+                                            withContext(Dispatchers.IO) {
+                                                SshConnectAttempt().use { attempt ->
+                                                    JSONObject(certificateSsh.certificatesSubmit(pairing, request.id, request.action,
+                                                        request.endpointId, attempt, { permitted() }) {
+                                                        if (permitted()) runBlocking { password() } else null
+                                                    })
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                            CertificateManagerScreen(content, target)
+                        }
+                        route == "Hardware" -> DemoHardwareScreen(model.demo, content, cpu.current, memory.current, raid)
+                        route == "Logs" -> DemoJournalScreen(model.demo, content) { open("Storage logs") }
+                        route == "Storage logs" -> StorageLogsScreen(provisionState, content) { provisioning.refresh() }
+                        route == "Files" -> {
+                            val pairing = connection.pairing
+                            val unlocked by sftp.isUnlocked.collectAsStateWithLifecycle()
+                            val client by sftp.client.collectAsStateWithLifecycle()
+                            val error by sftp.error.collectAsStateWithLifecycle()
+                            val allowed by rememberUpdatedState(allowTerminal)
+                            LaunchedEffect(sftp, auth.session.id, pairing, unlocked) {
+                                if (unlocked) sftp.bind(auth.session.id, pairing, { allowed() }) { metrics.storage.value }
+                            }
+                            val history = remember(context, pairing) {
+                                LiveFilesHistory("sftp|${pairing.fingerprint}|${pairing.address}|${pairing.ssh?.username}",
+                                    PreferencesFilesStore(context))
+                            }
+                            val active = client?.takeIf { it.sessionId == auth.session.id && it.pairing == pairing }
+                            if (active != null) {
+                                FilesScreen(active, history, profile.name, content,
+                                    beginDocumentPicker = { sftp.beginDocumentPicker(active) },
+                                    endDocumentPicker = { sftp.endDocumentPicker(active) })
+                            } else {
+                                Column(content.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    SectionTitle("Files")
+                                    if (pairing.ssh == null) {
+                                        Text("Configure SSH to browse this server over NetBird.")
+                                        MotionOutlinedButton(onClick = { switchRoot(Destination.Terminal) }) { Text("Open SSH setup") }
+                                    } else {
+                                        Text(error ?: "Confirm your Android screen lock to unlock Files.")
+                                        MotionOutlinedButton(onClick = unlockFiles) { Text("Unlock Files") }
+                                        MotionTextButton(onClick = { switchRoot(Destination.Terminal) }) { Text("SSH connection settings") }
+                                    }
                                 }
                             }
                         }
+                        route == "Backup" -> SystemBackupScreen(backup.ui, backupModel::refresh, backupModel::start,
+                            onAttach = { open(BACKUP_SESSION) }, modifier = content,
+                            onRepair = { switchRoot(Destination.Terminal) }, backupAccount = connection.pairing.ssh?.username,
+                            onBackupPassword = backupModel::providePassword)
+                        route == BACKUP_SESSION -> SystemUpdateTerminal(auth.session.id, connection.pairing, allowTerminal,
+                            terminalImeVisible, ::back, content, backup = true)
+                        route == "Updates" -> SystemUpdatesScreen(updates, updatesModel::refresh, updatesModel::start,
+                            updatesModel::respond, { switchRoot(Destination.Terminal) }, { powerSheet = true }, content,
+                            restorePointAvailable = backup.error == null && backup.report?.let {
+                                it.configured && it.upgradeRestoreSupported
+                            } == true, sshAccount = connection.pairing.ssh?.username,
+                            onPassword = updatesModel::providePassword)
+                        route == "Reference snapshot" -> ReferenceSnapshotScreen(state.snapshot, model::reload, content)
                     }
-                    route == "Backup" -> SystemBackupScreen(backup.ui, backupModel::refresh, backupModel::start,
-                        onAttach = { open(BACKUP_SESSION) }, modifier = content,
-                        onRepair = { switchRoot(Destination.Terminal) }, backupAccount = connection.pairing.ssh?.username,
-                        onBackupPassword = backupModel::providePassword)
-                    route == BACKUP_SESSION -> SystemUpdateTerminal(auth.session.id, connection.pairing, allowTerminal,
-                        terminalImeVisible, ::back, content, backup = true)
-                    route == "Updates" -> SystemUpdatesScreen(updates, updatesModel::refresh, updatesModel::start,
-                        updatesModel::respond, { switchRoot(Destination.Terminal) }, { powerSheet = true }, content,
-                        restorePointAvailable = backup.error == null && backup.report?.let {
-                            it.configured && it.upgradeRestoreSupported
-                        } == true, sshAccount = connection.pairing.ssh?.username,
-                        onPassword = updatesModel::providePassword)
-                    route == "Reference snapshot" -> ReferenceSnapshotScreen(state.snapshot, model::reload, content)
                 }
+                if (refreshTargets.isNotEmpty()) {
+                    NexoraRefreshBox(refreshingPage || storagePull != null, ::refreshVisiblePage, content, content = page)
+                } else page()
             }
         }
         }

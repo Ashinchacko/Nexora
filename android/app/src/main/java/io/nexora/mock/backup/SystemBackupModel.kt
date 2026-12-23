@@ -40,6 +40,7 @@ internal data class BackupState(
     val awaitingPassword: Boolean = false,
     val checkingSubmission: Boolean = false,
     val authenticating: Boolean = false,
+    val refreshing: Boolean = false,
 ) {
     val trackingBackground get() = backgroundJob?.active == true || checkingSubmission || authenticating
 
@@ -66,6 +67,7 @@ internal data class BackupState(
             return (report?.ui ?: BackupUi()).copy(
                 health = health,
                 loading = report == null && error == null,
+                refreshing = refreshing,
                 error = error,
                 canManage = canOperate && report?.configured == true,
                 canConfigure = canOperate && report?.filesystem == "btrfs" &&
@@ -102,7 +104,6 @@ internal class SystemBackupModel(application: Application) : AndroidViewModel(ap
     @Volatile private var access: Access? = null
     private var scope: Pair<String, Pairing>? = null
     private var attempt: SshConnectAttempt? = null
-    private var refreshing = false
     private var requestedId: String? = null
     private var firstAbsentAt: Long? = null
     private var passwordChannel: Channel<CharArray>? = null
@@ -149,11 +150,16 @@ internal class SystemBackupModel(application: Application) : AndroidViewModel(ap
 
     fun refresh() {
         val active = access ?: return
-        if (refreshing) return
-        refreshing = true
+        if (mutable.value.refreshing || !valid(active)) return
+        mutable.update { it.copy(refreshing = true) }
         viewModelScope.launch {
-            try { requests.withLock { refresh(active, interactive = true) } }
-            finally { refreshing = false }
+            try {
+                requests.withLock {
+                    if (valid(active)) refresh(active, interactive = true)
+                }
+            } finally {
+                if (belongsTo(active.id, active.pairing)) mutable.update { it.copy(refreshing = false) }
+            }
         }
     }
 

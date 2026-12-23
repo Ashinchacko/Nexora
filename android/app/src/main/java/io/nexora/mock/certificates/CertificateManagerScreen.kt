@@ -10,11 +10,11 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -40,12 +40,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
-import io.nexora.mock.design.MotionIconButton
-import io.nexora.mock.apps.store.storeLineVector
 import io.nexora.mock.backup.BackupAdministratorDialog
 import io.nexora.mock.design.MetricLabel
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
+import io.nexora.mock.design.NexoraRefreshBox
 import io.nexora.mock.design.SectionTitle
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -83,6 +82,7 @@ internal fun CertificateManagerScreen(
     var confirmation by remember(identity) { mutableStateOf<Pair<String, CertificateEndpoint?>?>(null) }
     var prompt by remember(identity) { mutableStateOf<CompletableDeferred<CharArray?>?>(null) }
     var loading by remember(identity) { mutableStateOf(false) }
+    var manualRefresh by remember(identity) { mutableStateOf(false) }
     var submitting by remember(identity) { mutableStateOf(false) }
     var refresh by remember(identity) { mutableIntStateOf(0) }
     var exportPem by remember(identity) { mutableStateOf<String?>(null) }
@@ -108,7 +108,7 @@ internal fun CertificateManagerScreen(
         export.launch(name)
     }
     fun accept(result: CertificateSnapshot, id: String?) {
-        snapshot = result
+        if (result.error == null || snapshot == null) snapshot = result
         error = result.error
         val matching = result.jobs.firstOrNull { it.id == id }
         absentReads = if (id != null && result.error == null && matching == null) absentReads + 1 else 0
@@ -134,6 +134,7 @@ internal fun CertificateManagerScreen(
                         error = "Certificate status unavailable. Refresh to recover an accepted operation."
                     } finally {
                         loading = false
+                        manualRefresh = false
                     }
                 }
                 delay(if (snapshot?.jobs?.any(CertificateJob::active) == true || pendingId != null) 3_000 else 20_000)
@@ -178,6 +179,11 @@ internal fun CertificateManagerScreen(
             }
         }
     }
+    fun refreshStatus() {
+        if (target == null || loading || manualRefresh || submitting) return
+        manualRefresh = true
+        refresh++
+    }
     val apps = snapshot?.apps.orEmpty()
     val app = apps.firstOrNull { it.id == selected }
     val job = snapshot?.jobs.orEmpty().filter(CertificateJob::active).maxByOrNull(CertificateJob::updatedAt)
@@ -186,66 +192,71 @@ internal fun CertificateManagerScreen(
     fun back() { showCa = false; selected = null }
     BackHandler(enabled = showCa || selected != null, onBack = ::back)
     Box(modifier) {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp,
-            top = 6.dp, bottom = 72.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            item {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        SectionTitle(if (showCa) "Certificate authority" else app?.name ?: "Certificates")
-                    }
-                    if (showCa || selected != null) MotionTextButton(onClick = ::back) { Text("Back") }
-                    else MotionIconButton(onClick = { refresh++ }, enabled = target != null && !loading && !submitting) {
-                        if (loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        else Icon(certificateRefresh, contentDescription = "Refresh certificates")
-                    }
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) {
+                    SectionTitle(if (showCa) "Certificate authority" else app?.name ?: "Certificates")
                 }
+                if (showCa || selected != null) MotionTextButton(onClick = ::back) { Text("Back") }
             }
-            error?.let { item { MetricLabel(it) } }
-            if (busy) item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                    MetricLabel(when (job?.action) {
-                        "renew" -> "Renewing certificate…"
-                        "remove" -> "Deleting certificate…"
-                        "enable" -> "Enabling HTTPS…"
-                        "rotate" -> "Updating certificate authority…"
-                        else -> if (submitting) "Authorizing operation…" else "Checking operation status…"
-                    })
-                }
-            }
-            if (target == null) item { MetricLabel("Pair a server with native SSH to manage certificates.") }
-            when {
-                showCa -> item {
-                    val ca = snapshot?.ca
-                    if (ca == null) MetricLabel("The server has no application CA report.")
-                    else {
-                        val managed = apps.sumOf { application -> application.endpoints.count(CertificateEndpoint::managed) }
-                        AuthorityCard(ca, managed, online && !busy, { showTrust = true },
-                            { confirmation = "rotate" to null })
+            NexoraRefreshBox(manualRefresh, ::refreshStatus, Modifier.weight(1f),
+                enabled = target != null && !loading && !submitting) {
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp,
+                    top = 6.dp, bottom = 72.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    error?.let { message ->
+                        item {
+                            MetricLabel(message)
+                            MotionTextButton(onClick = ::refreshStatus,
+                                enabled = !loading && !manualRefresh && !submitting) { Text("Retry") }
+                        }
                     }
-                }
-                app != null -> {
-                    items(app.endpoints, key = CertificateEndpoint::id) { endpoint ->
-                        EndpointDetails(app, endpoint, open = { url ->
-                            runCatching { uriHandler.openUri(url) }.onFailure { feedback("Could not open the application URL.") }
-                        }, copy = { url ->
-                            clipboard.setText(AnnotatedString(url))
-                            feedback("URL copied")
-                        })
+                    if (busy) item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            MetricLabel(when (job?.action) {
+                                "renew" -> "Renewing certificate…"
+                                "remove" -> "Deleting certificate…"
+                                "enable" -> "Enabling HTTPS…"
+                                "rotate" -> "Updating certificate authority…"
+                                else -> if (submitting) "Authorizing operation…" else "Checking operation status…"
+                            })
+                        }
                     }
-                    if (app.endpoints.isEmpty()) item { MetricLabel("No web endpoints detected.") }
-                }
-                else -> {
-                    if (snapshot != null && apps.isEmpty()) item { MetricLabel("No web applications detected.") }
-                    items(apps, key = CertificateApp::id) { application ->
-                        ApplicationCertificateCard(application, online && !busy,
-                            onOpen = { selected = application.id },
-                            onAction = { action, endpoint -> confirmation = action to endpoint })
-                    }
-                    item {
-                        MotionTextButton(onClick = { showCa = true }, enabled = snapshot != null) {
-                            Text("Certificate authority")
+                    if (target == null) item { MetricLabel("Pair a server with native SSH to manage certificates.") }
+                    when {
+                        showCa -> item {
+                            val ca = snapshot?.ca
+                            if (ca == null) MetricLabel("The server has no application CA report.")
+                            else {
+                                val managed = apps.sumOf { application -> application.endpoints.count(CertificateEndpoint::managed) }
+                                AuthorityCard(ca, managed, online && !busy, { showTrust = true },
+                                    { confirmation = "rotate" to null })
+                            }
+                        }
+                        app != null -> {
+                            items(app.endpoints, key = CertificateEndpoint::id) { endpoint ->
+                                EndpointDetails(app, endpoint, open = { url ->
+                                    runCatching { uriHandler.openUri(url) }.onFailure { feedback("Could not open the application URL.") }
+                                }, copy = { url ->
+                                    clipboard.setText(AnnotatedString(url))
+                                    feedback("URL copied")
+                                })
+                            }
+                            if (app.endpoints.isEmpty()) item { MetricLabel("No web endpoints detected.") }
+                        }
+                        else -> {
+                            if (snapshot != null && apps.isEmpty()) item { MetricLabel("No web applications detected.") }
+                            items(apps, key = CertificateApp::id) { application ->
+                                ApplicationCertificateCard(application, online && !busy,
+                                    onOpen = { selected = application.id },
+                                    onAction = { action, endpoint -> confirmation = action to endpoint })
+                            }
+                            item {
+                                MotionTextButton(onClick = { showCa = true }, enabled = snapshot != null) {
+                                    Text("Certificate authority")
+                                }
+                            }
                         }
                     }
                 }
@@ -290,15 +301,4 @@ internal fun CertificateManagerScreen(
             if (!request.complete(answer)) answer?.fill('\u0000')
         }, purpose = "certificate operation")
     }
-}
-
-private val certificateRefresh = storeLineVector("Refresh") {
-    moveTo(20f, 11f)
-    curveTo(19.5f, 6.7f, 16.1f, 4f, 12f, 4f)
-    curveTo(7.6f, 4f, 4f, 7.6f, 4f, 12f)
-    curveTo(4f, 16.4f, 7.6f, 20f, 12f, 20f)
-    curveTo(15.4f, 20f, 18.2f, 17.9f, 19.5f, 15f)
-    moveTo(20f, 5f)
-    lineTo(20f, 11f)
-    lineTo(14f, 11f)
 }

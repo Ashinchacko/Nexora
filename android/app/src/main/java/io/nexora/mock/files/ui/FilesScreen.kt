@@ -25,6 +25,7 @@ import io.nexora.mock.design.MotionFloatingActionButton
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.NexoraMotion
+import io.nexora.mock.design.NexoraRefreshBox
 import io.nexora.mock.design.NexoraSearchBar
 import io.nexora.mock.design.ShadedCard
 import io.nexora.mock.design.rememberNexoraHaptics
@@ -116,7 +117,6 @@ private enum class Order { Name,Size,Date,Type }
                 DropdownMenuItem(text={Text("Sort & display")},onClick={run{sortDialog=true}})
                 DropdownMenuItem(text={Text(if(hidden)"Hide hidden files" else "Show hidden files")},onClick={run{hidden=!hidden}})
                 DropdownMenuItem(text={Text("Select all visible")},enabled=visible.isNotEmpty(),onClick={run{selected=ArrayList(visible.map{it.path})}})
-                DropdownMenuItem(text={Text("Refresh folder")},onClick={run{revision++;notice("Refreshed · ${repository.state.value.children(here).size} items in $here")}})
                 DropdownMenuItem(text={Text("Folder properties")},onClick={run{prompt(FileDialog.Properties,listOf(here))}})
             } }
         }
@@ -204,7 +204,9 @@ private enum class Order { Name,Size,Date,Type }
                                 }
                             }
                         }
-                        DirectoryList(visible, state, grid, selected, ::go, ::toggle, ::action)
+                        NexoraRefreshBox(false, { revision++ }, Modifier.weight(1f)) {
+                            DirectoryList(visible, state, grid, selected, ::go, ::toggle, ::action)
+                        }
                     }
                 }
             }

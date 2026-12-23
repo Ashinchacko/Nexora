@@ -26,7 +26,7 @@ import org.json.JSONObject
 
 internal data class LiveProtection(
     val report: ProtectionReport?, val issue: String?, val busy: Boolean, val canAuthorize: Boolean,
-    val refresh: () -> Unit, val control: (ProtectionAction, String?) -> Unit,
+    val refreshing: Boolean, val refresh: () -> Unit, val control: (ProtectionAction, String?) -> Unit,
 )
 
 private data class ProtectionRequest(val action: ProtectionAction, val id: String?)
@@ -45,6 +45,8 @@ internal fun DriveProtectionConnection(
     var issue by remember(pairing, session) { mutableStateOf<String?>(null) }
     var controlIssue by remember(pairing, session) { mutableStateOf<String?>(null) }
     var refresh by remember(pairing, session) { mutableIntStateOf(0) }
+    var reading by remember(pairing, session) { mutableStateOf(false) }
+    var refreshing by remember(pairing, session) { mutableStateOf(false) }
     var request by remember(pairing, session) { mutableStateOf<ProtectionRequest?>(null) }
     var prompt by remember(pairing, session) { mutableStateOf<Channel<CharArray>?>(null) }
     val prompted = prompt
@@ -52,6 +54,7 @@ internal fun DriveProtectionConnection(
     LaunchedEffect(pairing, session, profileId, visible, refresh, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
+                reading = true
                 try {
                     val current = decodeProtection(auth.driveProtection(session))
                     report = current
@@ -66,6 +69,9 @@ internal fun DriveProtectionConnection(
                     throw cancelled
                 } catch (_: Exception) {
                     issue = "Drive Protection report unavailable."
+                } finally {
+                    reading = false
+                    refreshing = false
                 }
                 delay(if (visible) 4_000 else if (report == null) 60_000 else 12_000)
             }
@@ -116,7 +122,14 @@ internal fun DriveProtectionConnection(
         }, purpose = "drive protection")
     }
     return LiveProtection(report, controlIssue ?: issue, request != null, pairing.ssh != null && access(),
-        refresh = { controlIssue = null; refresh++ },
+        refreshing = refreshing,
+        refresh = {
+            if (!refreshing && request == null) {
+                controlIssue = null
+                refreshing = true
+                if (!reading) refresh++
+            }
+        },
         control = { action, id -> request = ProtectionRequest(action, id) })
 }
 

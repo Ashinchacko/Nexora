@@ -1,6 +1,7 @@
 package io.nexora.mock.terminal
 
 import android.content.ClipboardManager
+import android.content.ClipDescription
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -63,10 +64,13 @@ internal fun SshTerminalScreen(
         terminal.connect()
     }
 
+    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
+    fun hasClipboardText(): Boolean =
+        clipboard?.primaryClipDescription?.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) == true
+
     fun requestPaste() {
-        if (!enabled || !access()) return
-        val clipboard = context.getSystemService(ClipboardManager::class.java)
-        val value = clipboard.primaryClip?.let { if (it.itemCount == 1) it.getItemAt(0).text?.toString() else null }
+        if (!enabled || !access() || !hasClipboardText()) return
+        val value = clipboard?.primaryClip?.let { if (it.itemCount == 1) it.getItemAt(0).text?.toString() else null }
         when {
             value.isNullOrEmpty() -> clipboardFeedback = "Clipboard has no text."
             value.length > 16_384 -> clipboardFeedback = "Clipboard text exceeds the paste limit."
@@ -112,9 +116,6 @@ internal fun SshTerminalScreen(
                     }
                     DropdownMenuItem(text = { Text("Clear scrollback") }, enabled = buffer != null,
                         onClick = { run { buffer?.clearScrollback() } })
-                    DropdownMenuItem(text = { Text("Copy") }, enabled = buffer != null,
-                        onClick = { run { if (buffer?.copySelection() != true) clipboardFeedback = "Select terminal text to copy." } })
-                    DropdownMenuItem(text = { Text("Paste") }, enabled = enabled, onClick = { run(::requestPaste) })
                     DropdownMenuItem(text = { Text("SSH connection settings") }, onClick = { run { showSettings = true } })
                     DropdownMenuItem(text = { Text("View device public key") }, onClick = { run { showKey = true } })
                 }
@@ -135,7 +136,7 @@ internal fun SshTerminalScreen(
             key(screen) {
                 TerminalSurface(screen, enabled = enabled && access(), keyboard = keyboard,
                     keyboardVisible = keyboardVisible, onPasteRequest = ::requestPaste,
-                    modifier = Modifier.weight(1f).fillMaxWidth())
+                    modifier = Modifier.weight(1f).fillMaxWidth(), hasClipboardText = ::hasClipboardText)
             }
         }
     }
@@ -154,8 +155,8 @@ internal fun SshTerminalScreen(
     })
     if (paste != null) NexoraDialog(
         onDismissRequest = { paste = null },
-        title = { Text("Paste multiple lines?") },
-        text = { Text("The terminal may execute commands when pasted text contains line breaks.") },
+        title = { Text("Paste as one line?") },
+        text = { Text("Line breaks will become spaces. Review the command before you press Enter.") },
         dismissButton = { MotionTextButton(onClick = { paste = null }) { Text("Cancel") } },
         confirmButton = {
             MotionTextButton(onClick = {

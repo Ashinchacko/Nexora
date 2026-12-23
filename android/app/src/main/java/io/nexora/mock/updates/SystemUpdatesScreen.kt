@@ -25,7 +25,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -53,6 +52,7 @@ import io.nexora.mock.design.MotionDestination
 import io.nexora.mock.design.MotionOutlinedButton
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
+import io.nexora.mock.design.NexoraRefreshBox
 import io.nexora.mock.design.NexoraShape
 import io.nexora.mock.design.PrimaryButton
 import io.nexora.mock.design.SectionTitle
@@ -113,12 +113,9 @@ internal fun SystemUpdatesScreen(
     BackHandler(page != UpdatesPage.Overview) { back() }
 
     MotionDestination(page, direction, modifier.fillMaxSize()) {
-        when (page) {
-            UpdatesPage.Overview -> PullToRefreshBox(
-                isRefreshing = state.checking, onRefresh = { if (online && !state.checking) onRefresh() },
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                LazyColumn(state = scroll, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
+        NexoraRefreshBox(state.checking, onRefresh, Modifier.fillMaxSize(), enabled = online && !state.authorizing) {
+            when (page) {
+                UpdatesPage.Overview -> LazyColumn(state = scroll, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     item {
                         if (active != null) {
@@ -168,16 +165,16 @@ internal fun SystemUpdatesScreen(
                     }
                     item { SecurityIndicator(snapshot) { open(UpdatesPage.Security) } }
                 }
+                UpdatesPage.Packages -> PackageList(pending)
+                UpdatesPage.Announcements -> AnnouncementsPage(snapshot) { open(UpdatesPage.Announcement, it.url) }
+                UpdatesPage.Announcement -> AnnouncementPage(notices.firstOrNull { it.url == selection })
+                UpdatesPage.History -> UpdateHistory(finished) { open(UpdatesPage.Result, it.id) }
+                UpdatesPage.Result -> UpdateResult(finished.firstOrNull { it.id == selection },
+                    showHistory = if (parentPage == UpdatesPage.Overview && finished.size > 1) {
+                        { open(UpdatesPage.History) }
+                    } else null)
+                UpdatesPage.Security -> SecurityDetails(snapshot)
             }
-            UpdatesPage.Packages -> PackageList(pending)
-            UpdatesPage.Announcements -> AnnouncementsPage(snapshot) { open(UpdatesPage.Announcement, it.url) }
-            UpdatesPage.Announcement -> AnnouncementPage(notices.firstOrNull { it.url == selection })
-            UpdatesPage.History -> UpdateHistory(finished) { open(UpdatesPage.Result, it.id) }
-            UpdatesPage.Result -> UpdateResult(finished.firstOrNull { it.id == selection },
-                showHistory = if (parentPage == UpdatesPage.Overview && finished.size > 1) {
-                    { open(UpdatesPage.History) }
-                } else null)
-            UpdatesPage.Security -> SecurityDetails(snapshot)
         }
     }
 

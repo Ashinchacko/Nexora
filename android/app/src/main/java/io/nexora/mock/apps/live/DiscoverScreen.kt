@@ -53,6 +53,7 @@ import io.nexora.mock.design.MotionOutlinedButton
 import io.nexora.mock.design.MotionTextButton
 import io.nexora.mock.design.NexoraDialog
 import io.nexora.mock.design.MotionIconButton
+import io.nexora.mock.design.NexoraRefreshBox
 import io.nexora.mock.design.NexoraSearchBar
 import io.nexora.mock.design.PrimaryButton
 import io.nexora.mock.design.ShadedCard
@@ -131,7 +132,9 @@ internal fun DiscoverScreen(
     var destination by rememberSaveable(serverId) { mutableStateOf("catalog") }
     var direction by remember { mutableIntStateOf(0) }
     var query by rememberSaveable(serverId) { mutableStateOf("") }
-    var refresh by remember { mutableIntStateOf(0) }
+    var refresh by remember(discover) { mutableIntStateOf(0) }
+    var refreshing by remember(discover) { mutableStateOf(false) }
+    var readingStatus by remember(discover) { mutableStateOf(false) }
     var snapshot by remember(discover) { mutableStateOf(discover?.cached()) }
     var issue by remember(discover) { mutableStateOf<String?>(null) }
     var verified by remember(discover) { mutableStateOf(false) }
@@ -145,17 +148,24 @@ internal fun DiscoverScreen(
         destination = route
     }
 
+    fun refreshStatus() {
+        if (discover == null || busy || refreshing) return
+        refreshing = true
+        if (!readingStatus) refresh++
+    }
+
     LaunchedEffect(discover, lifecycle, refresh) {
         if (discover == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            verified = false
+            if (!refreshing) verified = false
             var failureDelay = 2_500L
             try {
                 while (true) {
+                    readingStatus = true
                     try {
                         val result = discover.status()
-                        if (result.state != DiscoverState.Unknown) snapshot = result
                         verified = result.ok && result.state != DiscoverState.Unknown
+                        if (verified) snapshot = result
                         issue = if (verified) null else result.message.ifBlank { "Application deployment is unavailable." }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -163,6 +173,9 @@ internal fun DiscoverScreen(
                         verified = false
                         issue = (failure as? IOException)?.message?.take(300)
                             ?: "Could not reach the deployment worker over verified SSH."
+                    } finally {
+                        readingStatus = false
+                        refreshing = false
                     }
                     failureDelay = if (verified) 2_500L else (failureDelay * 2).coerceAtMost(30_000L)
                     delay(when {
@@ -172,7 +185,10 @@ internal fun DiscoverScreen(
                     })
                 }
             } finally {
-                verified = false
+                if (lifecycle.currentState < Lifecycle.State.STARTED) {
+                    verified = false
+                    refreshing = false
+                }
             }
         }
     }
@@ -247,7 +263,7 @@ internal fun DiscoverScreen(
         val current = snapshot ?: return
         if (busy) return
         if (!verified || current.state != DiscoverState.Failed || current.jobId.isBlank()) {
-            refresh++
+            refreshStatus()
             return
         }
 
@@ -351,12 +367,12 @@ internal fun DiscoverScreen(
                         }, back = ::back, install = ::install)
                 } else {
                     DiscoverProgress(current, verified, busy, statusHint, submissionIssue, ::back,
-                        ::recheckOrRetry, ::open, onPodman)
+                        ::recheckOrRetry, ::open, onPodman, refreshing, ::refreshStatus)
                 }
             }
             "progress" -> DiscoverProgress(snapshot, verified, busy, statusHint, submissionIssue, ::back,
-                ::recheckOrRetry, ::open, onPodman)
-            "details" -> DiscoverPage("Discover", ::back) {
+                ::recheckOrRetry, ::open, onPodman, refreshing, ::refreshStatus)
+            "details" -> DiscoverPage("Discover", ::back, refreshing, ::refreshStatus, discover != null && !busy) {
                 val current = snapshot
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     DiscoverArtwork(immich, large = true)
@@ -410,24 +426,26 @@ internal fun DiscoverScreen(
                         }
                     }
                 }
-                if (!verified) MotionTextButton({ refresh++ }) { Text("Check status") }
+                if (issue != null && discover != null) MotionTextButton(::refreshStatus) { Text("Retry") }
             }
-            else -> Column(
-                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                NexoraSearchBar(query, { query = it.take(100) }, prompt = "Discover apps")
-                statusHint?.let { DiscoverSecondary(it) }
-                val results = catalog.filter { entry ->
-                    listOf(entry.name, entry.summary, entry.description, entry.category).any { it.contains(query.trim(), ignoreCase = true) }
+            else -> NexoraRefreshBox(refreshing, ::refreshStatus, Modifier.fillMaxSize(), enabled = discover != null && !busy) {
+                Column(
+                    Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    NexoraSearchBar(query, { query = it.take(100) }, prompt = "Discover apps")
+                    statusHint?.let { DiscoverSecondary(it) }
+                    val results = catalog.filter { entry ->
+                        listOf(entry.name, entry.summary, entry.description, entry.category).any { it.contains(query.trim(), ignoreCase = true) }
+                    }
+                    if (results.isEmpty()) AppEmptyState("No apps found", "Try another search.", null)
+                    results.groupBy(DiscoverListing::category).forEach { (category, listings) ->
+                        Text(category, style = MaterialTheme.typography.titleMedium)
+                        listings.forEach { listing -> DiscoverCard(listing, snapshot) { show("details") } }
+                    }
+                    if (issue != null && discover != null) MotionTextButton(::refreshStatus) { Text("Retry") }
+                    MotionTextButton({ show("launchers") }) { Text("Registered links") }
                 }
-                if (results.isEmpty()) AppEmptyState("No apps found", "Try another search.", null)
-                results.groupBy(DiscoverListing::category).forEach { (category, listings) ->
-                    Text(category, style = MaterialTheme.typography.titleMedium)
-                    listings.forEach { listing -> DiscoverCard(listing, snapshot) { show("details") } }
-                }
-                if (issue != null && discover != null) MotionTextButton({ refresh++ }) { Text("Check status") }
-                MotionTextButton({ show("launchers") }) { Text("Registered links") }
             }
         }
     }
@@ -476,18 +494,29 @@ internal fun DiscoverArtwork(listing: DiscoverListing, large: Boolean = false) {
 }
 
 @Composable
-internal fun DiscoverPage(title: String, back: () -> Unit, content: @Composable () -> Unit) {
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+internal fun DiscoverPage(
+    title: String,
+    back: () -> Unit,
+    refreshing: Boolean = false,
+    onRefresh: (() -> Unit)? = null,
+    refreshEnabled: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val body: @Composable () -> Unit = {
+        Column(
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) { content() }
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             MotionIconButton(back, modifier = Modifier.semantics { contentDescription = "Back" }) {
                 DashIcon(DashGlyph.Arrow, MaterialTheme.colorScheme.onBackground, Modifier.size(22.dp).rotate(180f))
             }
             Text(title, style = MaterialTheme.typography.headlineSmall)
         }
-        content()
+        if (onRefresh == null) body()
+        else NexoraRefreshBox(refreshing, onRefresh, Modifier.weight(1f), enabled = refreshEnabled, content = body)
     }
 }
 
@@ -507,12 +536,14 @@ private fun DiscoverProgress(
     recheckOrRetry: () -> Unit,
     open: () -> Unit,
     onPodman: () -> Unit,
+    refreshing: Boolean,
+    refreshStatus: () -> Unit,
 ) {
     var logExpanded by rememberSaveable { mutableStateOf(false) }
     val state = snapshot?.state
     val active = state?.installing == true
     val operationTitle = snapshot?.operation?.title
-    DiscoverPage(if ((active || state == DiscoverState.Failed) && operationTitle != null) "$operationTitle Immich" else "Immich status", back) {
+    DiscoverPage(if ((active || state == DiscoverState.Failed) && operationTitle != null) "$operationTitle Immich" else "Immich status", back, refreshing, refreshStatus, !busy) {
         statusHint?.let { DiscoverSecondary(it) }
         Text(snapshot?.lifecycleLabel ?: "Checking status", style = MaterialTheme.typography.titleMedium)
         if (verified && (active || busy)) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -546,10 +577,10 @@ private fun DiscoverProgress(
         if (state in setOf(DiscoverState.Ready, DiscoverState.Stopped, DiscoverState.AccessRequired)) {
             MotionTextButton(onPodman) { Text("View containers in Podman") }
         }
-        if (!verified || state in setOf(DiscoverState.Failed, DiscoverState.AccessRequired, DiscoverState.Stopped)) {
-            MotionOutlinedButton(recheckOrRetry, enabled = !busy) {
-                Text(if (verified && state == DiscoverState.Failed && snapshot.jobId.isNotBlank()) "Retry operation" else "Check status")
-            }
+        if (verified && state == DiscoverState.Failed && snapshot?.jobId?.isNotBlank() == true) {
+            MotionOutlinedButton(recheckOrRetry, enabled = !busy) { Text("Retry operation") }
+        } else if (!verified && statusHint != null) {
+            MotionOutlinedButton(refreshStatus, enabled = !busy && !refreshing) { Text("Retry connection") }
         }
     }
 }

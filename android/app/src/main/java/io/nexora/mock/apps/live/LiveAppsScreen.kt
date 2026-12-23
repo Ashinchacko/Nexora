@@ -24,6 +24,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import io.nexora.mock.apps.store.AppEmptyState
 import io.nexora.mock.design.MotionDestination
 import io.nexora.mock.design.NexoraSegments
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
@@ -76,6 +77,7 @@ internal data class PodmanLoad(
     val value: JSONObject? = null,
     val loading: Boolean = true,
     val error: String? = null,
+    val completedRefresh: Int = 0,
 )
 
 @Composable
@@ -101,9 +103,11 @@ internal fun rememberPodmanLoad(
                     val value = if (transient) repository.transient(sessionId, request) else {
                         repository.load(sessionId, request, maxAgeMillis, force = force)
                     }
-                    PodmanLoad(value, false)
+                    PodmanLoad(value, false, completedRefresh = refresh)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (failure: Exception) {
-                    result.copy(loading = false, error = podmanError(failure))
+                    result.copy(loading = false, error = podmanError(failure), completedRefresh = refresh)
                 }
                 force = false
                 if (pollMillis != null) delay(pollMillis)

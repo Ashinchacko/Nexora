@@ -365,7 +365,7 @@ internal fun LiveDirectory(
                 MotionTextButton(onClick = onMore, enabled = !loadingMore) {
                     Text(when {
                         loadingMore -> "Loading more…"
-                        pagingMessage != null -> "Refresh folder"
+                        pagingMessage != null -> "Retry"
                         else -> "Load more"
                     })
                 }
