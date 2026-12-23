@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/rinto-app-recovery | Discover and Apps Updates follow-up (2026-12-23 13:07 UTC) | deploy/apps/ and tests/apps/ including descendants; DiscoverRepository.kt, DiscoverScreen.kt and LiveUpdatesScreen.kt under Android apps/live; DiscoverRepositoryTest.kt; install.sh, docs/immich.md, README.md, workplan.md and NEXORA_CONTEXT.md (Immich handoff) | rinto | Active. Owner cleared overlapping files for this follow-up. | 2026-12-23 13:07 UTC |
 | Codex/pcheck | Podman Updates and Immich | server/internal/podman and nexora/podman*, Android Apps Updates and live models/tests, deploy/podman and tests/podman, docs/podman.md, deploy/apps Immich update helper and worker.py, tests/apps/test_immich_update.py, server/cmd/nexora/main.go Podman checker only; install.sh, NEXORA_CONTEXT.md and NEXORA_COLLABORATION.md Updates only cleared by owner | codex/podman-check-repair | Active. Supplemental work on codex/podman-digest-recovery covers deploy/podman/install.sh, registry_release.go, registry_test.go and NEXORA_CONTEXT.md while the unpublished worktree is recovered. | 2026-12-21 08:34 UTC |
 
 ## Handle conflicts
@@ -53,6 +52,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-23 13:30 UTC — Codex/rinto-app-recovery released its reservation after publishing `b8d9eda` on `rinto`. Android debug assembly, 266 JVM cases, offline UI checks, 53 Python Apps cases, installer fixtures, and loopback HTTPS and GitHub release asset checks passed. Full disposable Arch and rootless Immich on NetBird remain unverified.
 - 2026-12-22 Codex/ship fast-forwarded master to the tested storage name-reuse update at `36f7faeb86e423dc2ea27accbb6ea35fb9d98808`. All 63 storage fixtures passed on Home-server, including disposable Btrfs cases. The installed engine and mounting modules matched the commit, and the live helper published a fresh version 2 inventory report.
 - 2026-12-22 Codex/rinto-installer published the Arch backend wizard on rinto at cc5c973627c258462c1a8652e9407738fd53fe90. Interactive and storage fixtures, 20 installer and nine TLS scenarios, ShellCheck, Go tests and vet, and static AMD64 and ARM64 builds passed. Native Arch installation, reboot and phone pairing remain pending. Reservation released.
 - 2026-12-22 Codex/rinto-app-lifecycle published Immich port reuse and the Apps redesign on rinto at 5d5512e8a9bbf5433ce6ec2c33f8b550e5e40930. Android debug assembly, 265 JVM tests, 48 Apps Linux tests, offline emulator checks, and repeated port reuse behind disposable HTTPS passed. Managed live Podman and NetBird verification remains pending. Reservation released.
