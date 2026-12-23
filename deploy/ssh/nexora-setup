@@ -384,7 +384,14 @@ def operation(action, user, path, peer, key, target):
             if action == "ssh-list-keys":
                 say(f"{fingerprint}  {comment}")
             if fingerprint == target:
-                matches.append(line)
+                if action == "ssh-verify":
+                    prefix = f'restrict,pty,from="{peer}" '.encode()
+                    if line.startswith(prefix):
+                        matches.append(line)
+                else:
+                    matches.append(line)
+        if action == "ssh-verify":
+            return len(matches) == 1
         if action == "ssh-list-keys":
             return True
         if len(matches) != 1:
@@ -401,28 +408,33 @@ def operation(action, user, path, peer, key, target):
 
 def main():
     args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument("action", choices=("ssh-add-key", "ssh-list-keys", "ssh-remove-key"))
+    args.add_argument("action", choices=("ssh-add-key", "ssh-list-keys", "ssh-remove-key", "ssh-verify"))
     args.add_argument("--netbird-address", help="Server's approved NetBird IPv4 address")
     args.add_argument("--pairing-json", action="store_true", help=argparse.SUPPRESS)
     args.add_argument("--fresh-openssh", action="store_true", help=argparse.SUPPRESS)
+    args.add_argument("--enrollment-json", action="store_true", help=argparse.SUPPRESS)
+    args.add_argument("--account", help=argparse.SUPPRESS)
+    args.add_argument("--peer-address", help=argparse.SUPPRESS)
+    args.add_argument("--port", type=int, help=argparse.SUPPRESS)
+    args.add_argument("--device-fingerprint", help=argparse.SUPPRESS)
     options = args.parse_args()
     if os.geteuid() != 0:
         raise ValueError("Run this local setup command with sudo.")
-    if not sys.stdin.isatty():
+    if options.action != "ssh-verify" and not sys.stdin.isatty():
         raise ValueError("Run the setup command from an interactive terminal.")
-    if options.pairing_json and options.action != "ssh-add-key":
+    if (options.pairing_json or options.enrollment_json) and options.action != "ssh-add-key":
         raise ValueError("Pairing metadata is available for key registration only.")
     default = os.environ.get("SUDO_USER", "")
     try:
         default = account_for(default).pw_name
     except (KeyError, ValueError):
         default = ""
-    user = account_for(prompt(f"Linux username{f' [{default}]' if default else ''}: ").strip() or default)
+    user = account_for(options.account or prompt(f"Linux username{f' [{default}]' if default else ''}: ").strip() or default)
     server = address(options.netbird_address or prompt("Server NetBird IPv4 address: ").strip())
-    peer = address(prompt("Android phone NetBird IPv4 address: ").strip())
+    peer = address(options.peer_address or prompt("Phone NetBird IPv4 address: ").strip())
     if server == peer:
         raise ValueError("The phone and server must have different NetBird addresses.")
-    port = int(prompt("SSH port [22]: ").strip() or "22")
+    port = options.port if options.port is not None else int(prompt("SSH port [22]: ").strip() or "22")
     if not 1 <= port <= 65535:
         raise ValueError("Invalid SSH port.")
     key = target = fingerprint = ""
@@ -446,22 +458,37 @@ def main():
         else:
             say("SFTP is unavailable in the checked OpenSSH configuration. SSH Terminal pairing can continue. "
                 "Ask the SSH administrator to configure and validate the sftp subsystem before opening Files.")
+    elif options.action == "ssh-verify":
+        if not options.device_fingerprint or not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", options.device_fingerprint):
+            raise ValueError("The saved phone key fingerprint is invalid.")
+        target = options.device_fingerprint
+        path, host, has_sftp = check_config(user, peer, server, port, config)
+        check_listener(server, port, host)
     else:
         path = key_path(user, settings(effective_lines(user.pw_name, peer, server, port, config)))
         if options.action == "ssh-remove-key":
             target = prompt("Exact Nexora key fingerprint: ").strip()
             if not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", target):
                 raise ValueError("Enter an exact SHA256 fingerprint.")
+    if (options.enrollment_json or options.action == "ssh-verify") and not has_sftp:
+        raise ValueError("The checked SSH configuration needs SFTP for Files.")
     # All filesystem edits below the home directory run under the selected account.
     os.initgroups(user.pw_name, user.pw_gid)
     os.setgid(user.pw_gid)
     os.setuid(user.pw_uid)
     os.umask(0o077)
-    if operation(options.action, user, path, peer, key, target) and options.action == "ssh-add-key":
+    if not operation(options.action, user, path, peer, key, target):
+        if options.enrollment_json or options.action == "ssh-verify":
+            raise ValueError("The phone’s restricted SSH key could not be verified.")
+        return
+    if options.action == "ssh-add-key":
         say(f"SSH login: {user.pw_name} on TCP {port}\nSSH host fingerprint: {host}")
-        if options.pairing_json:
-            print(json.dumps({"port": port, "username": user.pw_name, "host_key_algorithm": KEY_TYPE,
-                              "host_key_fingerprint": host}, separators=(",", ":")))
+    if options.pairing_json or options.enrollment_json or options.action == "ssh-verify":
+        result = {"port": port, "username": user.pw_name, "host_key_algorithm": KEY_TYPE,
+                  "host_key_fingerprint": host}
+        if options.enrollment_json:
+            result.update(peer=peer, device_fingerprint=fingerprint, address=server)
+        print(json.dumps(result, separators=(",", ":")))
 
 
 if __name__ == "__main__":

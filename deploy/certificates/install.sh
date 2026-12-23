@@ -10,7 +10,7 @@ confirm() {
     IFS= read -r answer && [[ ${answer,,} == y || ${answer,,} == yes ]]
 }
 
-[[ $EUID == 0 && $# -le 1 ]] || fail 'Run as root with an optional enrolled rootless Linux account.'
+[[ $EUID == 0 && ( $# -le 1 || ( $# == 2 && $2 == --wizard ) ) ]] || fail 'Run as root with an optional enrolled rootless Linux account.'
 for program in caddy openssl nft ip jq podman python3; do
     [[ -x /usr/bin/$program ]] || fail "Install $program before running this stage."
 done
@@ -52,10 +52,12 @@ IFS=: read -r actual _ uid _ _ account_home _ <<<"$record"
     fail 'Use an enrolled non-service Linux account.'
 [[ $(runuser -u "$owner" -- env -i PATH=/usr/bin HOME="$account_home" USER="$owner" LOGNAME="$owner" \
     XDG_RUNTIME_DIR="/run/user/$uid" /usr/bin/podman info --format '{{.Host.Security.Rootless}}') == true ]] ||
-    fail 'Start the enrolled owner’s systemd user manager and verify rootless Podman.'
+    fail "Start the enrolled owner’s systemd user manager and verify rootless Podman."
 
-confirm "Enable application certificates for $owner on $interface ($address)?" ||
-    fail 'Certificate Manager setup was skipped.'
+if [[ ${2:-} != --wizard ]]; then
+    confirm "Enable application certificates for $owner on $interface ($address)?" ||
+        fail 'Certificate Manager setup was skipped.'
+fi
 for asset in nexora-certificates certificate_discovery.py nexora-certificate-proxy.service \
     nexora-certificate-firewall.service nexora-certificate-job@.service nexora-certificate-refresh.service \
     nexora-certificate-refresh.timer nexora-certificates.conf; do

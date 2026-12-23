@@ -18,7 +18,7 @@ confirm() {
 }
 
 [[ $EUID == 0 ]] || fail 'Run setup as root or through the authorized installer.'
-[[ $# == 1 && $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail 'Specify the authorized local Linux account.'
+[[ ( $# == 1 || ( $# == 2 && $2 == --wizard ) ) && $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail 'Specify the authorized local Linux account.'
 [[ -f /etc/arch-release ]] || fail 'This stage supports Arch Linux.'
 account=$1
 record=$(getent -s files passwd "$account") || fail 'The Linux account is not configured locally.'
@@ -30,14 +30,16 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 for asset in nexora-update-checker.socket nexora-update-checker.service nexora-upgrade@.service background_upgrade.py nexora-system-update nexora-system-update.conf 49-nexora-update-inhibitor.rules; do
     [[ -f "$here/$asset" ]] || fail "Missing installer asset $asset."
 done
-confirm "Enroll $account for interactive System Updates and keep its systemd user manager active after logout?" ||
-    fail 'No update setup changes were made.'
+if [[ ${2:-} != --wizard ]]; then
+    confirm "Enroll $account for interactive System Updates and keep its systemd user manager active after logout?" ||
+        fail 'No update setup changes were made.'
+fi
 
 # If this is a repeated installation, share the same coordination locks as the
 # wrapper. Keep them open until setup finishes.
 if [[ -f /run/nexora-update-admission.lock && -f /run/nexora-update.lock ]]; then
     exec 8</run/nexora-update-admission.lock 9</run/nexora-update.lock
-    flock -xn 8 && flock -xn 9 || fail 'Another System Updates operation is active.'
+    if ! flock -xn 8 || ! flock -xn 9; then fail 'Another System Updates operation is active.'; fi
 fi
 [[ ! -e /var/lib/pacman/db.lck && ! -L /var/lib/pacman/db.lck ]] ||
     fail 'Pacman is busy. Leave its database lock in place.'
@@ -54,7 +56,12 @@ if ! pacman -Q arch-audit >/dev/null 2>&1; then
     optional=true
 fi
 
-if (( ${#required[@]} > 0 )); then
+if [[ ${2:-} == --wizard ]]; then
+    (( ${#required[@]} == 0 )) || fail 'Required packages were not installed by the wizard.'
+    if $optional; then
+        printf 'Security advisory details are unavailable because arch-audit is missing.\n'
+    fi
+elif (( ${#required[@]} > 0 )); then
     printf 'Required packages: %s\n' "${required[*]}"
     confirm 'Run a full interactive Arch system upgrade to install the required packages?' ||
         fail 'The required dependencies were not installed.'

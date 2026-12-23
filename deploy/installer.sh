@@ -83,7 +83,7 @@ probe_host() {
             printf 'Btrfs root uses the top-level volume. System snapshots may be unavailable.\n'
         fi
     else
-        printf 'System filesystem is %s. Btrfs system snapshots will be skipped.\n' "$rootfs"
+        printf 'System filesystem is %s. System snapshots require a Btrfs root subvolume.\n' "$rootfs"
     fi
     available=$(df -Pk -- / | awk 'NR == 2 {print $4}') || return 1
     [[ $available =~ ^[0-9]+$ ]] || { error 'Could not read free system storage.'; return 1; }
@@ -91,11 +91,14 @@ probe_host() {
         { error 'Free at least 1 GiB on the system filesystem before continuing.'; return 1; }
     memory=$(awk '/^MemTotal:/ {print int($2 / 1024); exit}' "$memory_file")
     cpu=$(getconf _NPROCESSORS_ONLN) || return 1
-    interfaces=$(ip -o link show | awk -F': ' '$2 != "lo" {count++} END {print count+0}') || return 1
+    interfaces='pending package setup'
+    if command -v ip >/dev/null; then
+        interfaces=$(ip -o link show | awk -F': ' '$2 != "lo" {count++} END {print count+0}') || return 1
+    fi
     [[ $cpu =~ ^[1-9][0-9]*$ && $memory =~ ^[1-9][0-9]*$ ]] ||
         { error 'Could not read CPU and memory information for this server.'; return 1; }
     netbird='setup required'
-    podman='optional'
+    podman='setup required'
     if command -v netbird >/dev/null; then netbird='installed'; fi
     if command -v podman >/dev/null; then podman='installed'; fi
     printf '%s · %s CPU threads · %s MiB RAM · %s network interfaces\n' "$architecture" "$cpu" "$memory" "$interfaces"
@@ -140,7 +143,9 @@ choose_install_action() {
 show_install_status() {
     local unit state enabled
     for unit in nexora.service nexora-monitor.service nexora-firewall.service nexora-smart.timer \
-        nexora-update-checker.socket nexora-podman.socket nexora-backup-status.timer; do
+        nexora-update-checker.socket nexora-podman.socket nexora-backup-status.timer \
+        nexora-storage-provision-report.timer nexora-drive-protection.timer \
+        nexora-certificate-proxy.service nexora-backup-infra-report.timer; do
         state=$(systemctl is-active "$unit" 2>/dev/null) || true
         enabled=$(systemctl is-enabled "$unit" 2>/dev/null) || true
         printf '%-33s %s (%s)\n' "$unit" "${state:-unavailable}" "${enabled:-unknown}"
@@ -150,7 +155,7 @@ show_install_status() {
 
 uninstall_backend() {
     printf '\nThis removes the core Nexora API and monitoring services.\n'
-    printf '%s\n' 'Server applications, optional helpers, NetBird, SSH, RAID arrays, snapshots and data will be kept.' \
+    printf '%s\n' 'Server applications, installed helpers, NetBird, SSH, RAID arrays, snapshots and data will be kept.' \
         'Administrator accounts, TLS identity, settings and monitoring history will be available on reinstall.'
     if ! confirm 'Uninstall the core Nexora backend?'; then printf 'Uninstall cancelled.\n'; return 0; fi
     as_root bash "$installer_source/deploy/install-backend.sh" --uninstall
@@ -178,9 +183,11 @@ select_server_name() {
 }
 
 show_ready() {
+    local qr
+    qr=$(show_pairing "$pairing_ip" "$pairing_fingerprint" compact) || { printf '%s\n' "$qr"; return 1; }
     printf '\nYour Nexora server is ready.\n'
     printf 'Server: %s\nConnection: NetBird connected\nAddress: https://%s:8443\n' "$server_name" "$pairing_ip"
-    show_pairing "$pairing_ip" "$pairing_fingerprint" compact || return 1
+    printf '%s\n' "$qr"
     printf 'Connect your phone to NetBird, open Nexora, scan the QR code, and sign in.\n'
     if confirm 'Show manual pairing details?'; then print_pairing_details "$pairing_ip" "$pairing_fingerprint"; fi
 }

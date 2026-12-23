@@ -20,6 +20,7 @@ confirm() {
 base=/usr/local/libexec/nexora-backup-infra
 policy=/etc/nexora/backup-jobs.json
 repair=false
+wizard=false
 lock=
 if [[ $* == --initial && $# == 1 ]]; then
     if [[ -f $policy ]]; then
@@ -28,14 +29,16 @@ if [[ $* == --initial && $# == 1 ]]; then
     fi
     exit 0
 fi
-if [[ $* == --repair && $# == 1 ]]; then
+if [[ ${1:-} == --wizard && $# == 1 ]]; then
+    wizard=true
+elif [[ $* == --repair && $# == 1 ]]; then
     repair=true
     [[ -f $policy && ! -L $policy ]] || error 'Repair requires a regular backup policy.'
     [[ -t 0 && -t 1 ]] || error 'Run independent backup repair from an interactive terminal.'
 else
     (( $# == 0 )) || error 'Unrecognized argument.'
 fi
-if ! $repair && [[ ! -e $policy && ! -L $policy ]]; then
+if ! $repair && ! $wizard && [[ ! -e $policy && ! -L $policy ]]; then
     confirm 'Enable independent System Backup for the Btrfs root filesystem?' || exit 0
 fi
 
@@ -46,6 +49,7 @@ for package in "${packages[@]}"; do
     if ! pacman -Q "$package" >/dev/null 2>&1; then missing+=("$package"); fi
 done
 if (( ${#missing[@]} )); then
+    if $wizard; then error 'Required packages were not installed by the wizard.'; fi
     printf 'Required Arch packages: %s\n' "${missing[*]}"
     if ! confirm 'Run a full interactive Arch upgrade to install these missing dependencies?'; then
         if $repair; then error 'Repair was cancelled because dependencies are missing.'; fi
@@ -99,6 +103,11 @@ if [[ -f $policy ]]; then
 fi
 if $repair; then
     /usr/bin/python3 -I -B "$base/policy.py" --repair
+    systemctl start --no-block nexora-backup-infra-report.service
+elif $wizard; then
+    if [[ -f $policy ]]; then
+        /usr/bin/python3 -I -B "$base/policy.py" --repair
+    fi
     systemctl start --no-block nexora-backup-infra-report.service
 else
     /usr/bin/python3 -I -B "$base/policy.py"

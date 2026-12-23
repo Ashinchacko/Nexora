@@ -120,6 +120,7 @@ fixture_dependency_handling() {
     # The installer calls this fixture override indirectly.
     # shellcheck disable=SC2329
     command() {
+        if [[ $1 == -v && $2 == pacman ]]; then printf '/fixture/pacman\n'; return; fi
         if [[ $1 == -v && $2 == qrencode && ! -e $case_dir/installed ]]; then
             return 1
         fi

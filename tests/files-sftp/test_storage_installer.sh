@@ -37,22 +37,18 @@ configure_storage 3<<<'n'
 [[ $calls == 2 ]]
 printf 'Paired-account handoff and declined storage fixtures passed.\n'
 
-checks=0
-ensure_arch_packages() {
-    [[ $* == 'python3 python getfacl acl setfacl acl findmnt util-linux loginctl systemd systemd-run systemd' ]]
-    checks=$((checks + 1))
-}
+installer_source=$root
+installer_log=$(mktemp)
+trap 'rm -f -- "$installer_log"' EXIT
+owner=paired-user
+pairing_ip=100.72.13.4
+backup_capability=available
 as_root() {
-    [[ $# == 4 && $1 == /usr/bin/bash && $2 == "$root/deploy/files-sftp/install.sh" &&
-        $3 == paired-user && $4 == --approved ]]
-    calls=$((calls + 1))
+    if [[ $2 == "$root/deploy/files-sftp/install.sh" ]]; then
+        [[ $# == 4 && $1 == /usr/bin/bash && $3 == paired-user && $4 == --wizard ]] || return 1
+        printf 'Verified Files wizard handoff\n'
+    fi
 }
-pairing_ssh=''
-configure_files_management 3<<<'y'
-[[ $checks == 0 && $calls == 2 ]]
-pairing_ssh='{"username":"paired-user"}'
-configure_files_management 3<<<'n'
-[[ $checks == 0 && $calls == 2 ]]
-configure_files_management 3<<<'y'
-[[ $checks == 1 && $calls == 3 ]]
-printf 'Paired Files worker opt-in, dependency and skip fixtures passed.\n'
+install_wizard_components 3</dev/null >/dev/null
+grep -Fq 'Verified Files wizard handoff' "$installer_log"
+printf 'Files wizard enrollment uses the verified Linux account.\n'

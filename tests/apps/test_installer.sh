@@ -3,66 +3,21 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 source "$root/install.sh"
 
-dependencies=0
-installed=0
-nb_status='{"ip":"100.72.13.4"}'
-pairing_ssh='{"username":"fixture-media"}'
-confirmed=false
-
-confirm() { "$confirmed"; }
-ensure_arch_packages() {
-    [[ " $* " == *' podman-compose podman-compose '* &&
-        " $* " == *' /usr/lib/podman/aardvark-dns aardvark-dns '* ]]
-    (( dependencies += 1 ))
-}
-as_root() {
-    if [[ $1 == pacman ]]; then
-        [[ "$*" == 'pacman -S --needed python-yaml tzdata' ]]
-        return
-    fi
-    [[ $# == 4 && $1 == /usr/bin/bash && $2 == "$root/deploy/apps/install.sh" &&
-        $3 == fixture-media && $4 == 100.72.13.4 ]]
-    (( installed += 1 ))
-}
-
-configure_discover
-[[ $installed == 0 && $dependencies == 0 ]]
-confirmed=true
-pairing_ssh='{"username":"root"}'
-if configure_discover; then exit 1; fi
-[[ $installed == 0 && $dependencies == 0 ]]
-pairing_ssh='{"username":"fixture-media"}'
-exec 3</dev/null
-configure_discover
-[[ $installed == 1 && $dependencies == 1 ]]
-pairing_ssh=''
-exec 3<<<'fixture-media'
-configure_discover
-[[ $installed == 2 && $dependencies == 2 ]]
-printf '%s\n' 'Discover installer handoff fixtures passed.'
-
 installer_source=$root
+installer_log=$(mktemp)
+trap 'rm -f -- "$installer_log"' EXIT
+owner=fixture-media
 pairing_ip=100.72.13.4
-enrolled=false
-refreshed=0
+backup_capability=available
 as_root() {
-    case "$1" in
-        test) [[ $* == 'test -e /etc/nexora-apps.json' ]] && "$enrolled" ;;
-        jq) [[ ${*: -1} == /etc/nexora-apps.json ]]; printf '%s\n' fixture-media ;;
-        /usr/bin/bash)
-            [[ $# == 5 && $2 == "$root/deploy/apps/install.sh" && $3 == fixture-media &&
-                $4 == 100.72.13.4 && $5 == --refresh-only ]] || return 1
-            (( refreshed += 1 ))
-            ;;
-        *) return 1 ;;
-    esac
+    if [[ $2 == "$root/deploy/apps/install.sh" ]]; then
+        [[ $# == 5 && $1 == /usr/bin/bash && $3 == fixture-media && $4 == 100.72.13.4 && $5 == --wizard ]] || return 1
+        printf 'Verified Apps wizard handoff\n'
+    fi
 }
-refresh_discover
-[[ $refreshed == 0 ]]
-enrolled=true
-refresh_discover
-[[ $refreshed == 1 ]]
-printf '%s\n' 'Discover upgrade preserves the enrolled account and invokes the helper-only refresh.'
+install_wizard_components 3</dev/null >/dev/null
+grep -Fq 'Verified Apps wizard handoff' "$installer_log"
+printf '%s\n' 'Discover wizard handoff uses the saved account and NetBird binding.'
 
 # Source only the retirement function. Running the full installer would
 # require a real enrolled account and rootless Podman setup.

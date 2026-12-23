@@ -172,20 +172,25 @@ backup_main() {
         [[ $config != - ]] && backup_existing_layout "$uuid" >/dev/null 2>&1
         return
     fi
-    [[ $# == 0 ]] || { backup_error 'Unrecognized arguments.'; return 1; }
+    [[ $# == 0 || ( $# == 1 && ( $1 == --wizard || $1 == --collector-only ) ) ]] ||
+        { backup_error 'Unrecognized arguments.'; return 1; }
     here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-    backup_setup "$fs" "$here"
+    if [[ ${1:-} == --collector-only ]]; then
+        backup_install_collector "$here"
+    else
+        backup_setup "$fs" "$here" "${1:-}"
+    fi
 }
 
 backup_setup() {
-    local fs=$1 here=$2 uuid subvolume id options
+    local fs=$1 here=$2 mode=${3:-} uuid subvolume id options
     printf 'Root filesystem at /: %s\n' "$fs"
     if [[ $fs != btrfs ]]; then
         printf '%s\n' 'System snapshots require a compatible Btrfs root filesystem.'
         backup_install_collector "$here"
         return
     fi
-    if ! backup_confirm 'Configure System Backup and create the initial root restore point?'; then
+    if [[ $mode != --wizard ]] && ! backup_confirm 'Configure System Backup and create the initial root restore point?'; then
         printf '%s\n' 'System snapshot configuration skipped.'
         backup_install_collector "$here"
         return

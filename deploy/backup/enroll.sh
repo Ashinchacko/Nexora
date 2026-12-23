@@ -11,13 +11,18 @@ confirm() {
 }
 
 repair=false
+wizard=false
+if [[ ${1:-} == --wizard ]]; then
+    wizard=true
+    shift
+fi
 if [[ ${1:-} == --repair ]]; then
     [[ -t 0 && -t 1 && -f /etc/arch-release ]] || fail 'Run Backup repair interactively on Arch Linux.'
     repair=true
     shift
 fi
 [[ $EUID == 0 && $# == 1 && $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail 'Specify one local Linux account as root.'
-if [[ $(findmnt --noheadings --output FSTYPE --mountpoint /) != btrfs ]]; then
+if ! $wizard && [[ $(findmnt --noheadings --output FSTYPE --mountpoint /) != btrfs ]]; then
     if $repair; then fail 'System Backup repair requires a Btrfs root filesystem.'; fi
     exit 0
 fi
@@ -26,7 +31,9 @@ record=$(getent -s files passwd "$account") || fail 'The SSH account must be loc
 IFS=: read -r name _ uid _ _ home _ <<< "$record"
 [[ $name == "$account" && $uid =~ ^[0-9]+$ && $uid -ge 1000 &&
     $uid -ne 65534 && $name != nexora && -d $home ]] || fail 'Choose a normal local SSH account.'
-if $repair; then
+if $wizard; then
+    [[ -f /etc/arch-release ]] || fail 'Use the Arch installer.'
+elif $repair; then
     confirm "Repair the Nexora Backup tools for $account and keep its user manager active after logout?" ||
         fail 'Repair was cancelled.'
 else
@@ -39,6 +46,7 @@ for package in python tmux sudo; do
     if ! pacman -Q "$package" >/dev/null 2>&1; then missing+=("$package"); fi
 done
 if (( ${#missing[@]} )); then
+    if $wizard; then fail 'Required packages were not installed by the wizard.'; fi
     confirm 'Run a full interactive Arch upgrade to install missing System Backup dependencies?' ||
         fail 'Enrollment skipped because dependencies are missing.'
     pacman -Syu --needed "${missing[@]}" || fail 'Complete the full Arch upgrade before installing more packages.'
@@ -51,7 +59,7 @@ for directory in /usr/local/libexec /usr/local/libexec/nexora-backup /etc/tmpfil
             fail "Writable backup installation directory: $directory"
     fi
 done
-if $repair && [[ -d /run/nexora-backup-ops ]]; then
+if { $repair || $wizard; } && [[ -d /run/nexora-backup-ops ]]; then
     for lock in /run/nexora-backup-ops/admission.lock /run/nexora-backup-ops/operation.lock; do
         if [[ -e $lock || -L $lock ]]; then
             [[ -f $lock && ! -L $lock && $(stat -c '%u' "$lock") == 0 ]] ||
@@ -63,7 +71,7 @@ if $repair && [[ -d /run/nexora-backup-ops ]]; then
     # snapshot from picking up a partially upgraded set of assets.
     if [[ -f /run/nexora-backup-ops/admission.lock && -f /run/nexora-backup-ops/operation.lock ]]; then
         exec 7</run/nexora-backup-ops/admission.lock 8</run/nexora-backup-ops/operation.lock
-        flock -n 7 && flock -n 8 || fail 'Wait for the current backup operation to finish and retry.'
+        if ! flock -n 7 || ! flock -n 8; then fail 'Wait for the current backup operation to finish and retry.'; fi
     fi
 fi
 getent -s files group nexora-backup >/dev/null || groupadd --system nexora-backup
@@ -90,4 +98,4 @@ if $repair; then
         /usr/bin/bash "$source_dir/infra/install.sh" --repair
     fi
 fi
-printf '%s\n' 'Manual System Backup is enrolled. Reconnect SSH after the account’s systemd user manager picks up group membership.'
+printf '%s\n' "Manual System Backup is enrolled. Reconnect SSH after the account’s systemd user manager picks up group membership."

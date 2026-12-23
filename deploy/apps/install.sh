@@ -5,9 +5,14 @@ umask 077
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
-[[ $EUID == 0 && ( $# == 2 || $# == 3 && $3 == --refresh-only ) ]] ||
+[[ $EUID == 0 && ( $# == 2 || $# == 3 && ( $3 == --refresh-only || $3 == --wizard ) ) ]] ||
     fail 'Run as root with the paired Linux account and server NetBird IPv4 address.'
-refresh_only=${3:-}
+refresh_only=''
+wizard=false
+case "${3:-}" in
+    --refresh-only) refresh_only=1 ;;
+    --wizard) wizard=true ;;
+esac
 owner=$1
 netbird_ip=$2
 [[ $owner =~ ^[a-z_][a-z0-9_-]{0,31}$ && $owner != root && $owner != nexora ]] || fail 'Use an existing rootless SSH account.'
@@ -46,10 +51,12 @@ as_owner() {
 [[ -x /usr/bin/podman && -x /usr/bin/podman-compose ]] || fail 'Rootless Podman Compose dependencies are missing.'
 if [[ ! -f /var/lib/systemd/linger/$owner ]]; then
     [[ -z $refresh_only ]] || fail 'Enable lingering for the existing Discover account before repairing its helper.'
-    printf '%s\n' "Discover needs the systemd user manager for $owner to remain available after SSH logout and start at boot."
-    printf '%s' "Enable lingering for $owner? [y/N] "
-    IFS= read -r answer
-    [[ ${answer,,} == y || ${answer,,} == yes ]] || fail 'Discover setup was skipped.'
+    if ! $wizard; then
+        printf '%s\n' "Discover needs the systemd user manager for $owner to remain available after SSH logout and start at boot."
+        printf '%s' "Enable lingering for $owner? [y/N] "
+        IFS= read -r answer
+        [[ ${answer,,} == y || ${answer,,} == yes ]] || fail 'Discover setup was skipped.'
+    fi
     /usr/bin/loginctl enable-linger "$owner"
 fi
 /usr/bin/systemctl start "user@$uid.service"
@@ -62,8 +69,14 @@ as_owner /usr/bin/systemctl --user show-environment > /dev/null ||
 rootless=$(as_owner /usr/bin/podman info --format '{{.Host.Security.Rootless}}') ||
     fail 'Podman could not initialize for the paired account.'
 [[ $rootless == true ]] || fail 'The paired account did not initialize rootless Podman.'
-as_owner /usr/bin/env PODMAN_COMPOSE_PROVIDER=/usr/bin/podman-compose /usr/bin/podman compose version > /dev/null ||
+compose_version=$(as_owner /usr/bin/env PODMAN_COMPOSE_PROVIDER=/usr/bin/podman-compose /usr/bin/podman compose version) ||
     fail 'The rootless Podman Compose provider could not be verified.'
+compose_pattern='^podman-compose version ([0-9]+)\.([0-9]+)\.([0-9]+)'
+if $wizard; then
+    grep -Eq "$compose_pattern" <<< "$compose_version" &&
+        [[ $(printf '%s\n' "$(sed -nE "s/${compose_pattern}.*/\1.\2.\3/p" <<< "$compose_version")" 1.6.0 | sort -V | head -n 1) == 1.6.0 ]] ||
+        fail 'Install podman-compose 1.6.0 or newer for Discover.'
+fi
 
 secure_directory() {
     local directory=$1
@@ -130,7 +143,8 @@ retire_legacy_database_timer() {
     esac
 }
 
-if [[ -z $refresh_only ]]; then retire_legacy_database_timer; fi
+# Keep the existing backup schedule when upgrading through the wizard.
+if [[ -z $refresh_only ]] && ! $wizard; then retire_legacy_database_timer; fi
 
 shopt -s nullglob
 modules=("$source_dir/"*.py)
@@ -160,7 +174,7 @@ if [[ ! -e $config ]]; then
     trap - EXIT
 fi
 
-if jq -e '.url == ""' "$config" > /dev/null; then
+if ! $wizard && jq -e '.url == ""' "$config" > /dev/null; then
     printf '%s\n' 'Immich listens on localhost. Discover can open it remotely only through an existing trusted HTTPS proxy on this NetBird address.'
     printf '%s' 'Configure an existing private HTTPS Immich address now? [y/N] '
     IFS= read -r answer
@@ -208,8 +222,11 @@ if [[ -f $policy && ! -L $policy && $(stat -c %u:%a -- "$policy") == 0:600 ]]; t
     if jq -e --arg owner "$owner" --argjson uid "$uid" '.contexts | any(.owner == $owner and .uid == $uid)' "$policy" > /dev/null; then
         printf '%s\n' 'Keeping the existing Podman inventory policy for the Discover account.'
     elif jq -e '.contexts | length < 8 and all(.id != "nexora-discover")' "$policy" > /dev/null; then
-        printf '%s' 'Add read-only Podman inventory for the Discover account? [y/N] '
-        IFS= read -r answer
+        answer=y
+        if ! $wizard; then
+            printf '%s' 'Add read-only Podman inventory for the Discover account? [y/N] '
+            IFS= read -r answer
+        fi
         if [[ ${answer,,} == y || ${answer,,} == yes ]]; then
             stage=$(mktemp "${policy%/*}/.nexora-apps.XXXXXXXX")
             trap 'unlink -- "$stage"' EXIT
@@ -219,7 +236,11 @@ if [[ -f $policy && ! -L $policy && $(stat -c %u:%a -- "$policy") == 0:600 ]]; t
             mv -fT -- "$stage" "$policy"
             trap - EXIT
         fi
+    elif $wizard; then
+        fail 'The existing Podman policy has no available inventory context for this account.'
     fi
+elif $wizard; then
+    fail 'The installed Podman inventory policy could not be verified.'
 fi
 printf '%s\n' 'Discover is enabled for the paired rootless account.' \
     'Immich binds to loopback. See docs/immich.md to configure an existing private trusted HTTPS proxy.'

@@ -5,7 +5,7 @@ export PATH=/usr/bin:/usr/sbin LC_ALL=C
 umask 077
 
 fail() { printf 'Storage provisioning: %s\n' "$1" >&2; exit 1; }
-[[ $EUID == 0 && -t 0 && -f /etc/arch-release && $# == 1 && $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ||
+[[ $EUID == 0 && -t 0 && -f /etc/arch-release && ( $# == 1 || ( $# == 2 && $2 == --wizard ) ) && $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ||
     fail 'Run this standalone setup with sudo and one local SSH username on Arch Linux.'
 account=$1
 [[ $account != nexora ]] || fail 'Use the normal SSH account.'
@@ -32,10 +32,12 @@ if [[ -e $config || -L $config ]]; then
         fail 'Unsafe existing enrollment.'
     [[ $(cat "$config") == "$account" ]] || fail 'A different account is already enrolled.'
 fi
-printf 'Enable live storage provisioning for %s. Every operation still requires interactive sudo.\n' "$account"
-printf 'Type ENABLE STORAGE PROVISIONING: '
-IFS= read -r confirmation
-[[ $confirmation == 'ENABLE STORAGE PROVISIONING' ]] || fail 'Enrollment cancelled.'
+if [[ ${2:-} != --wizard ]]; then
+    printf 'Enable live storage provisioning for %s. Every operation still requires interactive sudo.\n' "$account"
+    printf 'Type ENABLE STORAGE PROVISIONING: '
+    IFS= read -r confirmation
+    [[ $confirmation == 'ENABLE STORAGE PROVISIONING' ]] || fail 'Enrollment cancelled.'
+fi
 [[ ! -L /run/nexora-storage.lock ]] || fail 'Unsafe storage admission lock.'
 exec 9>>/run/nexora-storage.lock
 flock -n 9 || fail 'Storage administration is already in progress.'
@@ -46,7 +48,7 @@ IFS=: read -r _ _ gid members <<< "$group"
 [[ -z $members || $members == "$account" ]] || fail 'Provisioning report group contains another account.'
 ! getent -s files passwd | awk -F: -v gid="$gid" -v account="$account" '
     $4 == gid && $1 != account { found=1 } END { exit !found }
-' || fail 'Provisioning report group is another account’s primary group.'
+' || fail "Provisioning report group is another account’s primary group."
 install -d -o root -g root -m 0755 /etc/nexora "$root" "$root/storage"
 for module in common.py inventory.py stage.py pool.py; do
     install -o root -g root -m 0644 -T "$source_dir/../storage/$module" "$root/storage/$module"

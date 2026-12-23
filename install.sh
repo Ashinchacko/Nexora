@@ -12,6 +12,8 @@ readonly CREDENTIAL_DIR='/etc/nexora/credentials'
 readonly CREDENTIAL_FILE='netbird-api-token'
 # shellcheck source=deploy/installer.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/deploy/installer.sh"
+# shellcheck source=deploy/installer-components.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/deploy/installer-components.sh"
 
 work_dir=''
 nb_status=''
@@ -188,8 +190,8 @@ install_netbird() {
         return 1
     fi
     printf 'Running the official NetBird installer. It may request sudo access.\n'
-    if ! USE_BIN_INSTALL=true SKIP_UI_APP=true UPDATE_NETBIRD=false sh "$download" <&3; then
-        error 'NetBird installation failed. Review the official installer output before rerunning.'
+    if ! USE_BIN_INSTALL=true SKIP_UI_APP=true UPDATE_NETBIRD=false sh "$download" <&3 >> "${installer_log:-/dev/null}" 2>&1; then
+        error 'NetBird installation failed. See the setup log.'
         return 1
     fi
     hash -r
@@ -255,7 +257,6 @@ recover_daemon() {
     fi
     case "$load_state" in
         not-found)
-            confirm 'Register and start the native service for the installed NetBird CLI?' || return 1
             if ! as_root netbird service install || ! as_root netbird service start; then
                 error 'Could not register and start the native NetBird service.'
                 return 1
@@ -269,7 +270,6 @@ recover_daemon() {
                 error 'NetBird status is unavailable. Inspect its daemon before changing the service.'
                 return 1
             fi
-            confirm 'Start the existing native NetBird service?' || return 1
             as_root systemctl start netbird.service || { error 'Could not start the NetBird service.'; return 1; }
             ;;
         *)
@@ -866,10 +866,7 @@ deploy_backend() {
     fi
     cp "$source_dir/deploy/systemd/"nexora{,-firewall,-monitor}.service "$bundle/" || return 1
 
-    if [[ $install_action == install ]] && confirm 'Allow paired administrators to request graceful restart and shutdown?'; then
-        ensure_arch_packages pkcheck polkit busctl systemd || return 1
-        cp "$source_dir/deploy/systemd/nexora-power.rules" "$bundle/" || return 1
-    fi
+    cp "$source_dir/deploy/systemd/nexora-power.rules" "$bundle/" || return 1
 
     rules=$(as_root nft -j list ruleset) || { error 'Could not inspect the existing nftables firewall.'; return 1; }
     if command -v iptables-save >/dev/null; then
@@ -878,33 +875,22 @@ deploy_backend() {
     fi
     log_step "Verified nftables inventory for NetBird interface $backend_interface"
     jq -e '.nftables | type == "array"' >/dev/null <<< "$rules" || return 1
-    if [[ $install_action == install ]] || ! as_root test -f /etc/nexora/firewall.nft; then
-        printf 'Nexora restricts its HTTPS port to NetBird and local checks. Keep a local console or LAN SSH session available.\n'
-        if ! confirm 'Apply the Nexora firewall restriction?'; then
-            error 'Firewall approval is required before starting the HTTPS service.'
-            return 1
-        fi
-    fi
+    printf '  Starting the private HTTPS backend…\n'
     if ! as_root bash "$source_dir/deploy/install-backend.sh" "$bundle" "$pairing_ip" "$backend_interface" "$backend_netbird_unit" "$server_name"; then
         log_step 'Backend activation failed. See the Nexora and monitoring service journals.'
         return 1
     fi
-    if [[ $install_action == install ]] && confirm 'Install optional drive temperature and SMART monitoring?'; then
-        if ! install_smart_collector "$source_dir" "$bundle" "$go_binary" "${builder:-}" ||
-            ! ensure_arch_packages python3 python btrfs btrfs-progs ||
-            ! as_root bash "$source_dir/deploy/drive-protection/install.sh"; then
-            error 'Drive health setup did not complete. Nexora HTTPS remains available.'
-        elif confirm 'Enable automatic protective shutdown for confirmed high-risk drive failures?'; then
-            as_root /usr/bin/python3 -I -B /usr/local/libexec/nexora-drive-protection/drive-protection.py control enable ||
-                error 'Drive Protection is monitoring, but automatic shutdown could not be enabled.'
-        fi
+    printf '  Installing drive health monitoring…\n'
+    if ! install_smart_collector "$source_dir" "$bundle" "$go_binary" "${builder:-}" >>"$installer_log" 2>&1; then
+        error 'Drive health monitoring could not be installed. See the setup log.'
+        return 1
     fi
+    wizard_helper 'Configuring Drive Protection' drive-protection/install.sh
 }
 
 install_smart_collector() {
     local source_dir=$1 bundle=$2 go_binary=$3 builder=$4
     local candidate="$bundle/nexora-smart"
-    ensure_arch_packages smartctl smartmontools || return 1
     if (( EUID == 0 )); then
         (cd "$work_dir/build/server" && runuser -u "$builder" -- env \
             GOCACHE="$work_dir/build/cache" GOPATH="$work_dir/build/gopath" CGO_ENABLED=0 \
@@ -942,6 +928,10 @@ configure_storage() {
 }
 
 configure_podman() {
+    if [[ ${1:-} == --wizard ]]; then
+        wizard_helper 'Installing the Podman broker' podman/install.sh
+        return
+    fi
     heading 'Optional Podman integration'
     if ! confirm 'Enable Nexora inventory and authorized management for Podman?'; then
         printf '%s\n' 'Podman setup skipped.'
@@ -954,104 +944,11 @@ configure_podman() {
     ensure_arch_packages podman podman || return 1
     as_root bash "$source_dir/deploy/podman/install.sh"
 }
-
-configure_storage_management() {
-    local account
-    [[ $root_is_btrfs == true && -n $pairing_ssh ]] || return 0
-    confirm 'Enable Storage management for the paired account?' || return 0
-    account=$(jq -er '.username' <<< "$pairing_ssh") || return 1
-    ensure_arch_packages btrfs btrfs-progs python3 python runuser util-linux || return 1
-    as_root bash "$installer_source/deploy/storage-provision/install.sh" "$account" <&3
-}
-
-configure_ssh_terminal() {
-    local source_dir server choice
-    local -a ssh_options=()
-    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
-    [[ -f $source_dir/deploy/ssh/nexora-setup ]] || { error 'Run from a complete Nexora checkout.'; return 1; }
-    as_root install -o root -g root -m 0755 -T -- \
-        "$source_dir/deploy/ssh/nexora-setup" /usr/local/bin/nexora-setup || return 1
-    printf '\n========================================\n      NEXORA SSH TERMINAL SETUP\n========================================\n\n'
-    printf '%s\n' 'Nexora includes a secure SSH terminal for managing your Arch Linux server.' \
-        'Nexora Files uses the OpenSSH SFTP subsystem with the same device key.' \
-        'SSH authentication uses device-generated public and private keys.' \
-        'Password authentication is not required.'
-    if ! confirm 'Would you like to configure SSH terminal and SFTP access now?'; then
-        printf '%s\n' 'SSH setup skipped. Configure OpenSSH and SFTP and use sudo nexora-setup ssh-add-key later.'
-        return 0
-    fi
-    if ! command -v sshd >/dev/null; then ssh_options+=(--fresh-openssh); fi
-    if ! ensure_arch_packages python3 python sshd openssh ssh-keygen openssh ssh-keyscan openssh; then
-        printf '%s\n' 'SSH dependencies could not be installed. Continuing with HTTPS pairing.' >&2
-        return 0
-    fi
-    printf '%s\n' '1. Download Nexora for Android or install the APK built from this checkout.'
-    if [[ -n ${NEXORA_ANDROID_DOWNLOAD_URL:-} ]]; then
-        printf '   %s\n' "$NEXORA_ANDROID_DOWNLOAD_URL"
-    else
-        printf '%s\n' '   See android/README.md for instructions to build a local APK.'
-    fi
-    printf '%s\n' '2. Connect your Android phone to NetBird.' \
-        '3. Open Nexora.' '4. Select SSH key setup.' '5. Press Generate SSH key.' \
-        '6. Copy or share the generated public key.' '7. Paste the public key into this terminal.' \
-        'Check that NetBird allows only the intended administrator peers to reach the SSH port.' \
-        'Review overlapping NetBird policies and preserve existing PC access. This stage leaves those policies unchanged.'
-    if ! confirm 'Have you verified the private NetBird SSH access policy?'; then
-        return 0
-    fi
-    server=$(jq -er '.ip' <<< "$nb_status") || return 1
-    if ! choice=$(as_root /usr/local/bin/nexora-setup ssh-add-key --netbird-address "$server" --pairing-json "${ssh_options[@]}" <&3); then
-        printf '%s\n' 'SSH setup did not complete. Continue with HTTPS pairing and use sudo nexora-setup ssh-add-key after reviewing OpenSSH.' >&2
-        return 0
-    fi
-    pairing_ssh=$choice
-    if [[ -n $pairing_ssh ]]; then
-        printf '%s\n' 'SSH terminal setup completed.'
-    fi
-}
-
-configure_backup() {
-    local source_dir
-    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
-    if ! as_root /usr/bin/bash "$source_dir/deploy/backup/install.sh" <&3; then
-        printf '%s\n' 'System Backup setup did not complete. Nexora installation continues.' >&2
-    fi
-}
-
-configure_backup_infrastructure() {
-    local source_dir
-    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
-    if ! as_root /usr/bin/bash "$source_dir/deploy/backup/infra/install.sh" "$@" <&3; then
-        printf '%s\n' 'Independent System Backup setup or startup was incomplete. Nexora installation continues.' >&2
-    fi
-}
-
-enroll_backup_ssh() {
-    [[ -n $pairing_ssh ]] || return 0
-    local source_dir account
-    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
-    account=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
-    if ! as_root /usr/bin/bash "$source_dir/deploy/backup/enroll.sh" "$account" <&3; then
-        printf '%s\n' 'Interactive System Backup enrollment was incomplete. SSH and HTTPS setup continue.' >&2
-    fi
-}
-
-configure_files_management() {
-    local source_dir account
-    [[ -n $pairing_ssh ]] || return 0
-    if ! confirm 'Install same-user Files operations and resumable transfers?'; then
-        return 0
-    fi
-    account=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
-    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
-    if ensure_arch_packages python3 python getfacl acl setfacl acl findmnt util-linux loginctl systemd systemd-run systemd &&
-        as_root /usr/bin/bash "$source_dir/deploy/files-sftp/install.sh" "$account" --approved <&3; then
-        return 0
-    fi
-    printf '%s\n' 'Files operation setup was incomplete. HTTPS and SSH setup continue.' >&2
-}
-
 configure_system_updates() {
+    if [[ ${1:-} == --wizard ]]; then
+        wizard_helper 'Installing System Updates' updates/install.sh "$owner" --wizard
+        return
+    fi
     local source_dir account=''
     source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
     if [[ -n $pairing_ssh ]]; then
@@ -1068,59 +965,10 @@ configure_system_updates() {
     fi
 }
 
-configure_certificates() {
-    local source_dir owner=
-    local -a owner_arg=()
-    heading 'Optional application Certificate Manager'
-    confirm 'Enable private HTTPS management for the rootless Podman account?' || return 0
-    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
-    if [[ -n $pairing_ssh ]]; then
-        owner=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
-        owner_arg=("$owner")
-    fi
-    ensure_arch_packages caddy caddy openssl openssl nft nftables jq jq podman podman python3 python || return 1
-    as_root bash "$source_dir/deploy/certificates/install.sh" "${owner_arg[@]}" <&3
-}
-
-configure_discover() {
-    local source_dir owner ip
-    heading 'Optional Discover app deployment'
-    if ! confirm 'Enable Immich deployment using rootless Podman Compose?'; then
-        printf '%s\n' 'Discover deployment skipped.'
-        return 0
-    fi
-    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
-    [[ -f $source_dir/deploy/apps/install.sh ]] || { error 'Run from a complete Nexora checkout.'; return 1; }
-    if [[ -n $pairing_ssh ]]; then
-        owner=$(jq -er '.username | select(type == "string" and length > 0)' <<< "$pairing_ssh") || return 1
-    else
-        printf '%s' 'Existing paired rootless SSH username: '
-        IFS= read -r -u 3 owner || return 1
-    fi
-    [[ $owner =~ ^[a-z_][a-z0-9_-]{0,31}$ && $owner != root && $owner != nexora ]] ||
-        { error 'Discover requires a paired rootless SSH account.'; return 1; }
-    ip=$(jq -er '.ip' <<< "$nb_status") || return 1
-    ensure_arch_packages python3 python sshd openssh podman podman podman-compose podman-compose \
-        /usr/lib/podman/aardvark-dns aardvark-dns systemd-run systemd findmnt util-linux newuidmap shadow || return 1
-    if ! /usr/bin/python3 -I -c 'import yaml; from zoneinfo import ZoneInfo; ZoneInfo("Etc/UTC")' 2>/dev/null; then
-        as_root pacman -S --needed python-yaml tzdata <&3 || return 1
-    fi
-    as_root /usr/bin/bash "$source_dir/deploy/apps/install.sh" "$owner" "$ip" <&3
-}
-
-refresh_discover() {
-    local account
-    if ! as_root test -e /etc/nexora-apps.json; then return 0; fi
-    account=$(as_root jq -er '.owner | select(type == "string")' /etc/nexora-apps.json) || return 1
-    [[ $account =~ ^[a-z_][a-z0-9_-]{0,31}$ && $account != root && $account != nexora ]] || return 1
-    as_root /usr/bin/bash "$installer_source/deploy/apps/install.sh" "$account" "$pairing_ip" --refresh-only
-}
-
 main() {
-    local optional_setup=false unit
     case "${1:-}" in
         -h|--help)
-            printf 'Usage: bash install.sh\nInstall, update, repair, inspect or remove the Nexora backend on Arch Linux.\n'
+            printf 'Usage: bash install.sh\nInstall, update, repair, inspect or remove Nexora on Arch Linux.\n'
             return 0
             ;;
         '') ;;
@@ -1135,7 +983,7 @@ main() {
     umask 077
     installer_source=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
     if (( EUID != 0 )) && ! sudo -v; then
-        error 'Use a local account with sudo access.'
+        error 'Use a local Linux account with sudo access.'
         return 1
     fi
     heading 'NEXORA'
@@ -1155,83 +1003,62 @@ main() {
 
     begin_stage '1. Checking your system'
     probe_host || return 1
-    [[ -f $installer_source/server/go.mod && -f $installer_source/deploy/install-backend.sh ]] ||
-        { error 'Run the installer from a complete Nexora checkout.'; return 1; }
+    local asset
+    for asset in server/go.mod deploy/install-backend.sh deploy/ssh/nexora-setup \
+        deploy/storage-provision/install.sh deploy/apps/install.sh deploy/podman/install.sh \
+        deploy/certificates/install.sh deploy/hardware/install-smart.sh deploy/drive-protection/install.sh \
+        deploy/updates/install.sh deploy/files-sftp/install.sh deploy/backup/install.sh \
+        deploy/backup/enroll.sh deploy/backup/infra/install.sh; do
+        [[ -f $installer_source/$asset ]] ||
+            { error 'Run setup from a complete Nexora checkout.'; return 1; }
+    done
     finish_stage
 
-    begin_stage '2. Preparing your server'
-    ensure_arch_packages flock util-linux jq jq curl curl openssl openssl qrencode qrencode \
-        go go nft nftables ip iproute2 ss iproute2 || return 1
-    verify_dependencies || return 1
-    verify_tls_dependencies || return 1
-    if [[ $root_is_btrfs == true ]]; then
-        log_step 'Btrfs system layout detected; existing mounts and filesystems will be preserved'
-    fi
+    begin_stage '2. Installing required software'
+    install_required_software || return 1
     finish_stage
 
-    begin_stage '3. Connecting your server'
+    begin_stage '3. Setting up storage management'
+    choose_owner || return 1
+    printf '  Server tools will use the Linux account %s. Privileged actions still use the existing authorization checks.\n' "$owner"
+    prepare_storage_management || return 1
+    finish_stage
+
+    begin_stage '4. Connecting your server'
     install_netbird || return 1
     authenticate_netbird || return 1
-    if [[ $install_action == install ]] && confirm 'Configure optional NetBird Cloud peer settings?'; then
-        configure_management || printf 'Cloud peer settings were skipped or could not be verified.\n' >&2
-    fi
     if ! read_status || ! is_connected; then
         error 'The NetBird connection could not be verified. Finish sign-in and retry.'
         return 1
     fi
     finish_stage
 
-    begin_stage '4. Creating your administrator account'
+    begin_stage '5. Setting up your account'
     select_server_name || return 1
-    printf 'The backend setup prompts for the first administrator only when the existing database has none.\n'
+    printf '  Nexora will ask for an administrator password only when creating the first app account.\n'
     finish_stage
 
-    begin_stage '5. Installing Nexora'
+    begin_stage '6. Installing Nexora'
     setup_tls defer-qr || return 1
-    if [[ $install_action == install ]]; then
-        if confirm 'Set up optional server features now?'; then
-            configure_ssh_terminal || printf 'SSH setup was unavailable.\n' >&2
-            configure_files_management || printf 'Files setup was unavailable.\n' >&2
-            configure_storage_management || printf 'Storage management setup was unavailable.\n' >&2
-            if [[ $root_is_btrfs == true ]]; then
-                configure_backup
-                configure_backup_infrastructure
-                enroll_backup_ssh || printf 'Backup SSH enrollment was unavailable.\n' >&2
-            fi
-            configure_system_updates || printf 'System Updates setup was unavailable.\n' >&2
-            optional_setup=true
-        fi
-    fi
+    configure_system_updates --wizard || return 1
     deploy_backend || return 1
-    if [[ $install_action != install ]] && ! refresh_discover; then
-        error 'The backend was updated, but the installed Apps helper needs repair. Existing application data was preserved.'
-        return 1
+    configure_wizard_ssh || return 1
+    install_wizard_components || return 1
+    finish_stage
+
+    begin_stage '7. Verifying everything'
+    verify_wizard_components || return 1
+    if [[ $backup_capability != available ]]; then
+        printf '  System snapshots are unavailable because %s.\n' "$backup_capability"
     fi
-    if [[ $optional_setup == true ]]; then
-        if [[ $root_is_btrfs == true ]]; then configure_backup_infrastructure --initial; fi
-        configure_podman || printf 'Optional Podman setup did not complete.\n' >&2
-        configure_discover || printf 'Optional rootless Compose setup did not complete.\n' >&2
-        configure_certificates || printf 'Optional application HTTPS setup did not complete.\n' >&2
+    if [[ $arch_advisories != true ]]; then
+        printf '  Arch security advisories are unavailable from the configured package repositories.\n'
     fi
     finish_stage
 
-    begin_stage '6. Verifying installation'
-    for unit in nexora.service nexora-monitor.service nexora-firewall.service; do
-        systemctl is-active --quiet "$unit" || { error 'The API, firewall or monitoring service did not start.'; return 1; }
-    done
-    for unit in nexora.service nexora-monitor.service; do
-        systemctl is-enabled --quiet "$unit" || { error 'Nexora could not be enabled at boot.'; return 1; }
-    done
-    if ! read_status || ! is_connected; then
-        error 'NetBird disconnected before verification completed.'
-        return 1
-    fi
-    log_step 'Backend worker verified TLS, API binding, firewall, administrator record and fresh monitoring'
-    finish_stage
-
-    begin_stage '7. Connecting your phone'
+    begin_stage '8. Connecting your phone'
     show_ready || return 1
-    log_step 'Setup complete; verify phone access by pairing from an authorized NetBird peer'
+    log_step 'Setup complete; phone pairing requires an authorized NetBird peer'
     installer_stage=''
 }
 

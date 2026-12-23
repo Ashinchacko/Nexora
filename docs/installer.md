@@ -1,45 +1,40 @@
 # Nexora installer operations
 
-Run the wizard from a trusted complete checkout on a booted Arch Linux host. The core needs an x86-64 or AArch64 Linux kernel, systemd, sudo or a root console, space for a local Go build, and a native NetBird session with a kernel interface. The wizard detects the system filesystem, mounted Btrfs subvolumes, free space, CPU, memory and available interfaces. Btrfs enables optional storage and backup integrations. Their own verification may reject particular subvolume layouts. The main wizard never provisions a pool or changes existing RAID, partitioning or fstab.
+Run `bash install.sh` from a trusted complete checkout on a booted Arch Linux x86-64 or AArch64 server. Use an existing local Linux administrator with sudo access, a local home directory and subordinate UID/GID ranges for rootless Podman. Keep a local console or LAN SSH session available during setup.
 
-## Packages and optional features
+The wizard installs one complete server. It checks hardware, available space, network interfaces, root filesystem and mounted Btrfs layouts. It installs the current checkout, enrolls its supporting services and verifies them before showing a pairing QR code. The installer leaves existing disks, partitions, arrays and mount configuration in place.
 
-The core installer checks Bash, coreutils, util-linux, iproute2, curl, jq, OpenSSL, qrencode, nftables, systemd and the Go version required by `server/go.mod`. It builds under an ordinary account and starts the API and monitoring collector as the locked `nexora` service account. Missing packages are requested from the existing Arch database. If the cached transaction fails, updating package lists requires approval for a full Arch upgrade. Verify package prompts and resolve failed full upgrades before retrying. [Arch maintenance guidance](https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported)
+## Connecting your phone
 
-| Feature | Additional requirements |
-| --- | --- |
-| NetBird connection | Existing native daemon or the official NetBird Linux installer and browser sign-in |
-| Drive health and temperature | smartmontools, device support, Python and optional Btrfs tools for Drive Protection |
-| SSH and Files | OpenSSH, Python, ACL tools, an enrolled ordinary Linux account and device key |
-| Storage management | Btrfs tools, Python, systemd and the explicitly paired account |
-| System Backup | Supported mounted Btrfs root, Snapper, Python and separate enrollment for SSH operations |
-| System Updates | pacman-contrib, fakeroot, optional arch-audit, Python and the existing SSH worker dependencies |
-| Discover apps | Rootless Podman, podman-compose, YAML, time-zone data and a persistent user manager |
-| Application HTTPS | Caddy, OpenSSL, Python and private NetBird access |
+1. Sign in to NetBird if prompted. Allow only your administrator devices to reach Nexora HTTPS and SSH on the server. Existing NetBird policies stay in force.
+2. For the first SSH enrollment, generate a device key in the Android app's **SSH key setup**. Enter your phone's NetBird address and paste its **public** key into the wizard. A fresh server gets a key-only OpenSSH listener on the NetBird address. If OpenSSH already runs, the wizard checks its existing key and SFTP settings.
+3. Scan Nexora's final QR code and sign in with the administrator account created by setup. The QR includes the public CA and SSH host fingerprints. You can also display the manual pairing values.
 
-Separate enrollment and runtime dependencies remain in the existing helper installers. Enable optional features during initial setup or later using their feature guides. [Storage](storage-provisioning.md) · [System Backup](system-backup.md) · [System Updates](system-updates.md) · [Immich](immich.md) · [Certificates](certificates.md)
+The Linux account runs the rootless containers and SSH helpers. It is separate from the Nexora administrator account. The Go API and monitoring collector run under the locked Nexora service account. The wizard retains a root-only SSH enrollment record so Update and Repair can verify the saved device and SSH host key without asking for the key again. Existing installations without that record enroll the phone once. The record and QR contain no private keys, passwords or API tokens.
 
-## NetBird and pairing
+## Packages and hardware
 
-Allow administrator phone peers to reach TCP 8443 on the server in NetBird. Review any broader rule such as NetBird's default full-mesh policy before relying on a restricted policy. The wizard reuses existing groups and policies. Its optional Cloud API step can update login expiry only on the verified server peer with consent. No NetBird API token is needed for ordinary pairing. [NetBird access policies](https://docs.netbird.io/manage/access-control/manage-network-access)
+The wizard checks Arch packages for Go, OpenSSH, rootless Podman and Compose, Caddy, Btrfs, Snapper, SMART, ACLs, System Updates and supporting tools. A transaction using the existing package database must add missing packages without upgrading installed dependencies. If that transaction needs upgrades or cannot complete from the current package database, refreshing it requires approval for a full Arch upgrade. [Arch maintenance guidance](https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported)
 
-The QR contains the verified NetBird HTTPS URL, public CA fingerprint and optional SSH connection metadata. The final screen can show the same values for manual pairing. No administrator password, setup key, API token or private key is included.
+Storage and drive-health services remain installed when there are no eligible drives. System snapshots require a writable, dedicated Btrfs root subvolume with a compatible Snapper layout. An unsupported root still gets the backup tools and status service. Nexora preserves existing snapshot retention and replication destinations. Choose a destination explicitly before enabling replication to another filesystem. Automatic drive-protection shutdown stays governed by the saved Drive Protection policy. If the configured repositories lack `arch-audit`, System Updates reports security advisory data as unavailable.
 
 ## Update, repair and remove
 
-Update installs the version in the current checkout. Repair runs the same checked deployment against that checkout and works after a partially completed install. The wizard preserves the configuration, valid TLS identity, administrator, monitoring history and workloads. Go and applicable units are staged and the backend attempts rollback if local verification fails. Repair requires the existing NetBird address and interface. If they changed, restore the expected connectivity or have an administrator review the saved settings and firewall before publishing a new endpoint.
+- **Update Nexora** installs the version in the current checkout, including helper scripts and catalogs.
+- **Repair installation** runs the same checked deployment and resumes setup if it stopped before a required component was ready. Keep the same NetBird address, trust identity and Linux account.
+- **View installation status** lists the main service and helper states.
+- **Uninstall Nexora** removes the core API, monitoring services and their dedicated firewall rules. It keeps applications, user data, certificates, administrator accounts, history, NetBird and SSH.
 
-Uninstall removes the core API and monitoring services and the dedicated Nexora API firewall table. It leaves the administrator database, history, certificates, configuration, optional helpers, NetBird, installed applications and user files. To restore the core, rerun the wizard and choose Repair. Application removal and data deletion require their existing separate tools.
+An incompatible account, actively locked worker, changed key or conflicting existing layout stops the affected stage with a diagnostic. Correct the condition and rerun setup. The core worker validates and rolls back its staged service files on failure. Supporting components completed before a later failure remain available for the next run.
 
-## Diagnose a failed run
+## Verification and diagnostics
 
-The wizard prints a private log path. The log contains stage, compatibility and fixed failure information. Browser sign-in, credential-bearing commands and raw output that may include credentials are kept out of that file. For service startup, review the local journals from the server console.
+Setup checks verified HTTPS, the administrator access boundary, a fresh monitoring sample, the SSH host and device authorization, rootless Compose, storage inventory, drive monitoring, backup reports, application certificates and service boot settings. Fresh installations also validate an administrator login and authenticated storage response. Test an existing administrator login from the phone after pairing.
+
+The wizard prints a private log path. Package diagnostics and service setup details go there. NetBird browser sign-in and account credentials stay out of the log. If a service fails, use its local systemd journal for more detail.
 
 ```sh
 systemctl status nexora.service nexora-monitor.service nexora-firewall.service
 journalctl -u nexora.service -u nexora-monitor.service -b
 sudo netbird status
-sudo nft list table inet nexora_api
 ```
-
-Local success requires the API and monitor to run and be enabled for boot, the trusted HTTPS endpoint and expected listener, the firewall restriction and a fresh monitoring sample. For a newly provisioned administrator it also checks a real login and authenticated storage inventory and revokes the verification session. Existing credentials remain in place and can be tested by signing in from the phone. NetBird connectivity from the phone, optional hardware or application availability and reboot behavior require testing on the actual installation.
