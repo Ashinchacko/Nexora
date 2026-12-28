@@ -181,9 +181,14 @@ as_owner /usr/bin/systemctl --user is-active --quiet nexora-app-cleanup-recovery
 
 repair_saved_ports() {
     # The worker acquires admission and deployment locks in that order.
-    flock -u 9
+    flock -u 9 || return 1
     # A control-group stop also kills Podman's detached host-port forwarder.
-    as_owner /usr/bin/systemd-run --user --wait --collect --quiet +        --unit=nexora-immich-port-repair.service --property=KillMode=process +        --property=RuntimeMaxSec=8min "$bin" repair-ports
+    local -a repair_command=(
+        /usr/bin/systemd-run --user --wait --collect --quiet
+        --unit=nexora-immich-port-repair.service --property=KillMode=process
+        --property=RuntimeMaxSec=8min "$bin" repair-ports
+    )
+    as_owner "${repair_command[@]}"
 }
 
 if [[ -n $refresh_only ]]; then

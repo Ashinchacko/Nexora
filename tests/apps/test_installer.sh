@@ -35,3 +35,25 @@ as_owner() {
 }
 retire_legacy_database_timer </dev/null
 printf '%s\n' 'Discover leaves an already-disabled Nexora timer alone.'
+
+# shellcheck source=/dev/null
+source <(sed -n '/^repair_saved_ports() {$/,/^}$/p' "$root/deploy/apps/install.sh")
+bin=/usr/local/bin/nexora-apps
+flock() {
+    [[ $# == 2 && $1 == -u && $2 == 9 ]]
+}
+as_owner() {
+    local -a expected=(
+        /usr/bin/systemd-run --user --wait --collect --quiet
+        --unit=nexora-immich-port-repair.service --property=KillMode=process
+        --property=RuntimeMaxSec=8min /usr/local/bin/nexora-apps repair-ports
+    )
+    [[ $# == "${#expected[@]}" ]] || return 1
+    local argument
+    for argument in "${expected[@]}"; do
+        [[ $1 == "$argument" ]] || return 1
+        shift
+    done
+}
+repair_saved_ports
+printf '%s\n' 'Discover invokes the recovery worker with the verified rootless systemd arguments.'

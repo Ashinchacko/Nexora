@@ -30,7 +30,8 @@
 - [x] Verify real Immich on two-device Btrfs RAID 1, including web readiness after detached worker exit, first-run registration, photo round trip, stop/start, restart and removal/restoration.
 - [x] Reconnect over SSH and cancel separate, disposable worker jobs during download and after a real container starts. Verify the process, network and port are cleaned up and another operation is admitted.
 - [x] Verify the authorized replacement NetBird HTTPS route for Immich's current application port using the Nexora application CA.
-- [ ] Exercise a complete Immich reinstall after cancellation, full native Update or Repair, boot recovery, Android reconnect during an active install, phone browser trust and live release upgrades.
+- [x] Activate the updated worker on Home-server, correct the Discover installer recovery arguments, and verify a production restart and HTTPS after worker exit.
+- [ ] Exercise a complete Immich reinstall after cancellation, the complete native Update or Repair wizard, boot recovery, Android reconnect during an active install, phone browser trust and live release upgrades.
 
 ## Administrators and notifications
 
