@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/immich-progress | Resolve live next-operation worker name collision (2026-12-28 16:38 UTC) | deploy/apps/ and tests/apps/ including descendants, docs/immich.md, NEXORA_CONTEXT.md, workplan.md | rinto | Active | 2026-12-28 16:38 UTC |
 
 ## Handle conflicts
 
