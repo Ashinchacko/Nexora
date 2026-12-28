@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/immich-progress | Record verified Immich NetBird link (2026-12-28 16:11 UTC) | NEXORA_CONTEXT.md, workplan.md | rinto | Active | 2026-12-28 16:11 UTC |
 
 ## Handle conflicts
 
