@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/immich-progress | Promote verified Immich fixes to the default branch (2026-12-28 16:57 UTC) | NEXORA_COLLABORATION.md, master publication only | master | Active | 2026-12-28 16:57 UTC |
 
 ## Handle conflicts
 
