@@ -272,7 +272,8 @@ def wait_stopped(job_id, current, port):
 
 
 DEPENDENCY_CHECKS = {
-    "database": ("PostgreSQL", ("pg_isready", "-h", "127.0.0.1", "-p", "5432", "-q"), ""),
+    "database": ("PostgreSQL", ("pg_isready", "-h", "127.0.0.1", "-p", "5432",
+                                "-U", "postgres", "-d", "postgres", "-q"), ""),
     "redis": ("Valkey", ("redis-cli", "ping"), "PONG"),
     "immich-machine-learning": ("Machine learning", ("python3", "-c",
         "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:3003/ping', timeout=2).read().decode())"), "pong"),

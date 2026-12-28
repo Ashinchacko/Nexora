@@ -26,6 +26,7 @@
 - [x] Reproduce host-port loss after rootless worker exit, preserve detached Podman helpers and retain actual command outcomes by operation.
 - [x] Show measured installation progress and cancellable activity on the app details page. Preserve existing data when cancelling before startup, restore or update changes begin.
 - [x] Restore the verified Home-server loopback endpoint and confirm the original PostgreSQL container continued running.
+- [x] Confirm that the prior worker reproduces the host port loss on another Start and that the database readiness probe succeeds with the reviewed PostgreSQL role.
 - [x] Verify real Immich on two-device Btrfs RAID 1, including web readiness after detached worker exit, first-run registration, photo round trip, stop/start, restart and removal/restoration.
 - [x] Reconnect over SSH and cancel separate, disposable worker jobs during download and after a real container starts. Verify the process, network and port are cleaned up and another operation is admitted.
 - [ ] Exercise a complete Immich reinstall after cancellation, full native Update or Repair, boot recovery, Android reconnect during an active install, private HTTPS and live release upgrades.
