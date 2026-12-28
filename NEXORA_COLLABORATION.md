@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/immich-progress | Promote verified Immich fixes to the default branch (2026-12-28 16:57 UTC) | NEXORA_COLLABORATION.md, master publication only | master | Active | 2026-12-28 16:57 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-28 16:58 UTC Codex/immich-progress fast-forwarded GitHub master from ae04060 to 08ec969a4caa213d128094ae16d0a9a905a1941a and verified both remote tips. The seven Immich commits retained all prior master history and deleted no files. Android debug assembly and JVM verification were up to date with 279 passing tests. All 88 Apps tests, Discover installer fixtures and Bash syntax checks passed. Reservation released.
 - 2026-12-28 16:53 UTC Codex/immich-progress fixed the transient worker name collision and verified the installed 3ee1a42 worker on Home-server in the handoff at 08ec969 on rinto. The refresh archived the unlaunched legacy Remove without replaying it, two real health-only jobs used distinct units, and Immich HTTPS returned 200. All 88 Apps tests and the Discover installer fixture passed. Reservation released.
 - 2026-12-28 16:29 UTC Codex/immich-progress corrected the Discover installer recovery argv and confirmed the operator-authorized Home-server worker at 84cb5cfd7c6c4b80899d4cefbf3f9f70bd34edd8 on rinto. A production restart took 24 seconds with 15 seconds in health verification. The database container ID was preserved and NetBird HTTPS returned HTTP 200 after the worker exited. Reservation released.
 - 2026-12-28 16:15 UTC Codex/immich-progress verified the authorized Immich NetBird route at application port 2284 with trusted HTTP 200 for the API and web root. Updated the handoff and workplan in 4481d57f5d85a099c65a7a029f1fae58c9394695 on rinto. Permanent worker activation still requires interactive sudo. Reservation released.
