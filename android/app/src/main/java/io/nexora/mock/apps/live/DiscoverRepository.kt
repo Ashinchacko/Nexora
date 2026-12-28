@@ -118,6 +118,12 @@ internal data class DiscoverSnapshot(
     val canDelete: Boolean = false,
     val canPurge: Boolean = false,
     val canCancel: Boolean = false,
+    val operationId: String? = null,
+    val progress: Int? = null,
+    val downloadedBytes: Long? = null,
+    val totalBytes: Long? = null,
+    val diagnostics: List<String> = emptyList(),
+    val operationCancelled: Boolean = false,
 ) {
     val lifecycleLabel: String get() {
         if (!state.installing || state == DiscoverState.Cancelling) return state.label
@@ -135,6 +141,11 @@ internal data class DiscoverSnapshot(
         fun decode(value: JSONObject): DiscoverSnapshot {
             val state = DiscoverState.decode(value.optString("state"))
             val ok = value.optBoolean("ok", false)
+            val progress = value.optJSONObject("progress")
+            val total = progress?.optLong("totalBytes", -1)?.takeIf { it > 0 }
+            val downloaded = progress?.optLong("downloadedBytes", -1)
+                ?.takeIf { total != null && it in 0..total }
+            val diagnostics = value.optJSONArray("diagnostics")
             return DiscoverSnapshot(
                 ok,
                 state,
@@ -176,6 +187,15 @@ internal data class DiscoverSnapshot(
                 value.optBoolean("canDelete"),
                 value.optBoolean("canPurge"),
                 value.optBoolean("canCancel"),
+                value.optString("operationId").takeIf(cancelJobId::matches),
+                progress?.optInt("percent", -1)?.takeIf { it in 0..100 }?.let {
+                    if (ok && state in setOf(DiscoverState.Ready, DiscoverState.AccessRequired)) it else it.coerceAtMost(99)
+                },
+                downloaded,
+                total?.takeIf { downloaded != null },
+                List(minOf(diagnostics?.length() ?: 0, 8)) { diagnostics?.optString(it).orEmpty().take(400) }
+                    .filter(String::isNotBlank),
+                value.optBoolean("operationCancelled"),
             )
         }
     }
@@ -221,7 +241,7 @@ internal class DiscoverRepository(
         require(snapshot.ok && snapshot.canCancel && cancelJobId.matches(snapshot.jobId))
         cancellationAwaitingStatus = snapshot.jobId
         val response = DiscoverSnapshot.decode(request(JSONObject()
-            .put("action", "cancel").put("jobId", snapshot.jobId)))
+            .put("action", "cancel").put("jobId", snapshot.jobId).put("operationId", snapshot.operationId)))
         if (response.ok) {
             require(response.jobId == snapshot.jobId && response.state in setOf(
                 DiscoverState.Cancelling, DiscoverState.Cancelled, DiscoverState.CleanupFailed))

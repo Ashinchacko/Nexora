@@ -13,7 +13,7 @@ import app_cancel
 import app_runtime
 import app_storage
 import worker
-from app_common import Blocked, save
+from app_common import Blocked, CommandFailure, run, save
 
 JOB = "0123456789abcdef" * 2
 ROOT = "b" * 64
@@ -69,9 +69,33 @@ class InstallCancellationTest(unittest.TestCase):
         for change in ({"action": "restore"}, {"action": "update"}, {"registered": True}):
             with self.subTest(change=change):
                 save(self.worker.job_file, self.job | change)
-                with self.assertRaisesRegex(Blocked, "unfinished"):
+                with self.assertRaisesRegex(Blocked, "safely"):
                     self.worker.request({"action": "cancel", "jobId": JOB})
                 self.assertFalse(self.worker.cancel_file.exists())
+
+    def test_cancel_update_preflight_preserves_registered_deployment(self):
+        operation = "e" * 32
+        job = self.job | dict(action="update", registered=True, cancelReturnState="ready", operationId=operation)
+        save(self.worker.job_file, job)
+        native_lock = worker.lock
+        with (patch.object(worker, "lock", side_effect=lambda path, **opts:
+                           nullcontext() if opts.get("system") else native_lock(path, **opts)),
+              patch.object(worker, "run"), patch.object(app_runtime, "stop_install_worker"),
+              patch.object(app_runtime, "remove_cancelled") as remove):
+            with self.assertRaisesRegex(Blocked, "verified"):
+                self.worker.cancel({"jobId": JOB, "operationId": "f" * 32})
+            self.worker.cancel({"jobId": JOB, "operationId": operation})
+            self.worker.resume_cleanup()
+        saved = self.worker.load()
+        self.assertEqual((saved["state"], saved["registered"], saved["operationCancelled"]), ("ready", True, True))
+        remove.assert_not_called()
+
+    def test_command_failure_preserves_exit_status_and_hides_arbitrary_output(self):
+        with self.assertRaises(CommandFailure) as error:
+            run(sys.executable, "-c", "import sys; print('Permission denied private-token', file=sys.stderr); sys.exit(125)")
+        self.assertEqual(error.exception.status, 125)
+        self.assertIn("permission denied", error.exception.diagnostic)
+        self.assertNotIn("private-token", error.exception.diagnostic)
 
     def test_each_fresh_stage_accepts_cancel_and_the_worker_will_not_start(self):
         for stage in ("queued", "requirements", "storage", "directories", "release",
@@ -85,7 +109,7 @@ class InstallCancellationTest(unittest.TestCase):
 
     def test_readiness_commit_and_foreign_worker_protection(self):
         save(self.worker.job_file, self.job | {"state": "ready", "registered": True})
-        with self.assertRaisesRegex(Blocked, "unfinished"):
+        with self.assertRaisesRegex(Blocked, "safely"):
             self.worker.cancel({"jobId": JOB})
         self.assertFalse(self.worker.cancel_file.exists())
         with patch.object(app_runtime, "run", side_effect=["active",
@@ -206,6 +230,7 @@ class InstallCancellationTest(unittest.TestCase):
 
         with (patch.object(app_runtime, "containers", side_effect=lambda _: current.copy()),
               patch.object(app_runtime, "cancelled_probes", return_value=[]),
+              patch.object(app_runtime, "cancelled_pod", return_value=None),
               patch.object(app_runtime, "labelled_resources", return_value=[]),
               patch.object(app_runtime, "run", side_effect=run)):
             app_runtime.remove_cancelled(JOB)

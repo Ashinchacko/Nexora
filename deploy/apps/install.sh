@@ -182,11 +182,12 @@ as_owner /usr/bin/systemctl --user is-active --quiet nexora-app-cleanup-recovery
 repair_saved_ports() {
     # The worker acquires admission and deployment locks in that order.
     flock -u 9
-    as_owner "$bin" repair-ports
+    # A control-group stop also kills Podman's detached host-port forwarder.
+    as_owner /usr/bin/systemd-run --user --wait --collect --quiet +        --unit=nexora-immich-port-repair.service --property=KillMode=process +        --property=RuntimeMaxSec=8min "$bin" repair-ports
 }
 
 if [[ -n $refresh_only ]]; then
-    repair_saved_ports || fail 'The saved Discover deployment could not be reconciled.'
+    repair_saved_ports || fail 'Discover recovery failed. Check the nexora-immich-port-repair user journal.'
     printf '%s\n' 'Updated the Discover worker while keeping the existing app and HTTPS configuration.'
     exit 0
 fi
@@ -271,7 +272,7 @@ elif $wizard; then
     fail 'The installed Podman inventory policy could not be verified.'
 fi
 if $wizard; then
-    repair_saved_ports || fail 'The saved Discover deployment could not be reconciled.'
+    repair_saved_ports || fail 'Discover recovery failed. Check the nexora-immich-port-repair user journal.'
 fi
 printf '%s\n' 'Discover is enabled for the paired rootless account.' \
     'Immich binds to loopback. See docs/immich.md to configure an existing private trusted HTTPS proxy.'

@@ -13,7 +13,7 @@ import time
 import sys
 from urllib.parse import urlsplit
 
-from app_common import Blocked, atomic_write, require, run
+from app_common import Blocked, CommandFailure, atomic_write, require, run, safe_diagnostic
 import app_ports
 import immich
 
@@ -135,7 +135,26 @@ def cancelled_probes(job_id):
     return probes
 
 
-def remove_cancelled(job_id):
+def cancelled_pod(current, witness=None):
+    if not current and witness is None:
+        return None
+    name = f"pod_{immich.PROJECT_NAME}"
+    pods = json.loads(run(PODMAN, "pod", "ps", "--no-trunc", "--filter", f"name=^{name}$", "--format", "json"))
+    matches = [row for row in pods or [] if row.get("Name") == name]
+    if not matches:
+        return None
+    require(len(matches) == 1, "The cancelled installation's Compose pod is ambiguous.")
+    pod = matches[0]
+    identifier = pod.get("Id") or pod.get("ID", "")
+    require(re.fullmatch("[a-f0-9]{64}", identifier) and (witness is None or witness == identifier),
+            "The cancelled installation's Compose pod changed.")
+    members = json.loads(run(PODMAN, "pod", "inspect", "--format", "{{json .Containers}}", identifier))
+    require({member["Id"] for member in members or []} == set(current.values()),
+            "The Compose pod contains unrelated containers. It was preserved.")
+    return identifier
+
+
+def remove_cancelled(job_id, pod_witness=None, remember_pod=lambda _: None):
     probes = cancelled_probes(job_id)
     if probes:
         # These specifically labelled, disposable probes have no shared or
@@ -143,6 +162,9 @@ def remove_cancelled(job_id):
         run(PODMAN, "container", "rm", "--ignore", "--force", "--time", "2", *probes, timeout=25)
     require(not cancelled_probes(job_id), "Some cancelled storage probes remain.")
     current = containers(job_id)
+    pod = cancelled_pod(current, pod_witness)
+    if pod and pod != pod_witness:
+        remember_pod(pod)
     if current:
         # Compose records the web container as a dependent of its backing
         # services. Remove it first, then remove each verified dependency by ID.
@@ -160,6 +182,8 @@ def remove_cancelled(job_id):
             run(PODMAN, "container", "rm", "--volumes", identifier, timeout=35)
             del current[name]
     require(not containers(job_id), "Some cancelled installation containers remain.")
+    if pod and cancelled_pod({}, pod):
+        run(PODMAN, "pod", "rm", pod, timeout=35)
     for resource in ("volume", "network"):
         resources = labelled_resources(resource, job_id)
         if resources:
@@ -171,7 +195,7 @@ def compose(project, *args):
     try:
         run(PODMAN, "compose", "-p", immich.PROJECT_NAME, "-f", "compose.yaml", *args,
             timeout=3600 if args[0] == "pull" else 180 if args[0] == "up" else 90, cwd=project, output=subprocess.DEVNULL)
-    except Blocked:
+    except CommandFailure as exc:
         messages = {
             "config": "The installed Podman Compose provider rejected the reviewed configuration.",
             "pull": "The required images could not be downloaded. Check registry access and free image storage.",
@@ -179,7 +203,8 @@ def compose(project, *args):
             "stop": "Podman could not stop the recorded Immich stack.",
             "down": "Podman could not remove the recorded Immich stack.",
         }
-        raise Blocked(messages.get(args[0], "Podman Compose did not complete the requested stage.")) from None
+        raise CommandFailure(f"Podman Compose {args[0]}", status=exc.status, timeout=exc.timeout,
+                             detail=exc.detail, message=messages.get(args[0])) from None
 
 
 def ping(conn):
@@ -302,19 +327,63 @@ def start_stack(project, job):
             identifier = current.get(immich.CONTAINERS[service])
             require(identifier, f"{label} container is missing after startup.")
             state = run(PODMAN, "inspect", "--type", "container", "--format", "{{.State.Status}}", identifier)
-            require(state == "running", f"{label} stopped during startup. Check the container and its storage access.")
+            if state != "running":
+                raise service_failure(label, identifier, "stopped during startup")
             if dependency_ready(service, identifier):
                 pending.remove(service)
         if pending:
-            require(time.monotonic() < deadline,
-                    f"{', '.join(DEPENDENCY_CHECKS[service][0] for service in sorted(pending))} did not become ready. "
-                    "Review the service status in Podman and retry.")
+            if time.monotonic() >= deadline:
+                service = min(pending)
+                raise service_failure(DEPENDENCY_CHECKS[service][0], current[immich.CONTAINERS[service]],
+                                      "did not become ready")
             time.sleep(1)
     compose(project, "up", "-d", "--no-recreate")
 
 
-def wait_healthy(job):
+def service_failure(label, identifier, reason):
+    status = run(PODMAN, "inspect", "--type", "container", "--format",
+                 "{{.State.Status}} (exit {{.State.ExitCode}})", identifier)
+    try:
+        logs = safe_diagnostic(run(PODMAN, "logs", "--tail", "40", identifier, include_stderr=True))
+    except CommandFailure as exc:
+        logs = exc.diagnostic
+    problem = " Check the verified storage ownership and UID mappings." if "permission denied" in logs else ""
+    detail = f" Recent log signals: {logs}." if logs else ""
+    return Blocked(f"{label} {reason}. Container: {status}.{problem}{detail}")
+
+
+def internal_web_healthy(identifier):
+    try:
+        return run(PODMAN, "exec", identifier, "node", "-e",
+                   "fetch('http://127.0.0.1:2283/api/server/ping',{signal:AbortSignal.timeout(3000)})"
+                   ".then(async r=>{if(!r.ok||(await r.json()).res!=='pong')process.exitCode=1;else console.log('pong')})"
+                   ".catch(()=>{process.exitCode=1})", timeout=7) == "pong"
+    except CommandFailure:
+        return False
+
+
+def restore_loopback(job, current, verify_storage=None):
+    web = current.get(immich.CONTAINERS["immich-server"])
+    port = job["config"]["port"]
+    if not web or not app_ports.available(port) or not internal_web_healthy(web):
+        return False
+    require(run(PODMAN, "port", web, "2283/tcp") == f"127.0.0.1:{port}",
+            "Immich is serving internally, but its Podman port mapping differs from the reserved loopback address.")
+    if verify_storage:
+        verify_storage(current)
+    require(containers(job["jobId"]) == current, "The Immich containers changed during network verification.")
+    # Restart only the verified web container to rebuild its rootless port
+    # forward. The database and all bind mounts stay in place.
+    run(PODMAN, "container", "stop", "--time", "10", web, timeout=35)
+    run(PODMAN, "container", "cleanup", web, timeout=25)
+    require(app_ports.available(port), app_ports.busy_message(port))
+    run(PODMAN, "container", "start", web, timeout=45)
+    return True
+
+
+def wait_healthy(job, verify_storage=None):
     end = time.monotonic() + 300
+    repaired = False
     while time.monotonic() < end:
         current = containers(job["jobId"])
         if healthy(job, current):
@@ -328,16 +397,30 @@ def wait_healthy(job):
                 for name, state in zip(current, states):
                     if state not in {"stopped", "exited", "dead"}:
                         continue
-                    if name == immich.CONTAINERS["database"]:
-                        raise Blocked("PostgreSQL stopped during startup. Check the database service and its storage access.")
-                    raise Blocked("An Immich service stopped during startup. Review its status in Podman.")
+                    label = "PostgreSQL" if name == immich.CONTAINERS["database"] else name
+                    raise service_failure(label, current[name], "stopped during startup")
+            if not repaired and restore_loopback(job, current, verify_storage):
+                repaired = True
+                continue
         time.sleep(3)
     current = containers(job["jobId"])
-    database = current.get(immich.CONTAINERS["database"])
-    if database and run(PODMAN, "inspect", "--type", "container", "--format",
-                        "{{.State.Health.Status}}", database) != "healthy":
-        raise Blocked("PostgreSQL did not become healthy. Check database directory access and the Podman account's UID mappings.")
-    raise Blocked("Immich did not pass the container health and loopback checks. Review the server and cache containers in Podman.")
+    for service in immich.services(job["config"]["ml"]):
+        name = immich.CONTAINERS[service]
+        identifier = current.get(name)
+        require(identifier, f"{name} is missing from the verified Compose project.")
+        health = run(PODMAN, "inspect", "--type", "container", "--format",
+                     "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", identifier)
+        label = DEPENDENCY_CHECKS.get(service, ("Immich web service",))[0]
+        if health not in {"healthy", "none", ""} or (
+            health != "healthy" and service in DEPENDENCY_CHECKS and not dependency_ready(service, identifier)
+        ):
+            raise service_failure(label, identifier, "did not pass its readiness check")
+    web = current[immich.CONTAINERS["immich-server"]]
+    port = job["config"]["port"]
+    if internal_web_healthy(web):
+        raise Blocked(f"Immich responded inside its container, but the reserved host endpoint 127.0.0.1:{port} "
+                      "did not return a valid API response. Check the rootless port forward.")
+    raise service_failure("Immich web service", web, "did not return a valid API response")
 
 
 def verify_binds(config, current, paths):

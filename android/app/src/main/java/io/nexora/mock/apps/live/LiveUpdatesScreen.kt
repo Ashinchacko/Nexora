@@ -293,8 +293,14 @@ private fun UpdateCheckError(detail: String, checking: Boolean, retry: () -> Uni
 @Composable
 private fun AppUpdateProgress(app: DiscoverSnapshot, connected: Boolean) {
     Text(app.message.ifBlank { "Updating Immich…" }, style = MaterialTheme.typography.bodyMedium)
-    if (connected) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 5.dp))
-    else DiscoverSecondary("Showing the last known stage.")
+    val progress = app.progress
+    if (progress != null) {
+        Text("$progress%", style = MaterialTheme.typography.titleLarge)
+        io.nexora.mock.design.MotionProgress(progress / 100f, Modifier.fillMaxWidth().padding(top = 5.dp))
+    } else if (connected) {
+        LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 5.dp))
+    }
+    if (!connected) DiscoverSecondary("Showing the last known stage.")
 }
 
 internal fun manualUpdate(item: JSONObject): Boolean = when (item.string("state")) {

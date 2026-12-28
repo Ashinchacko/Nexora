@@ -10,13 +10,21 @@ import app_storage as storage
 CLEANUP = "nexora-immich-cancel.service"
 JOB_ID = re.compile(r"[a-f0-9]{32}")
 OPERATION = {"install"}
-LIMIT = "Only an unfinished, dedicated Immich installation can be cancelled."
+LIMIT = "The operation can no longer be cancelled safely."
 
 
 def install_in_progress(job):
     return bool(job and job.get("action") in OPERATION and not job.get("registered")
                 and job["config"].get("layout") == 2
                 and job["state"] in {"queued", "running", "failed", "cancelling", "cleanup_failed"})
+
+
+def can_cancel(job):
+    return install_in_progress(job) or bool(
+        job and job.get("action") in {"start", "restore", "update"}
+        and job.get("cancelReturnState") in {"ready", "access_required", "stopped", "deleted"}
+        and job["state"] in {"queued", "running", "cancelling", "cleanup_failed"}
+    )
 
 
 def intent(path):

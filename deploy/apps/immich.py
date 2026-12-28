@@ -283,7 +283,7 @@ def validate_options(media_path: Path, database_path: Path, port: int, timezone:
 def prepare_release(
     catalog_dir: Path, project_dir: Path, media_path: Path, database_path: Path,
     port: int, machine_learning: bool, timezone: str, installation: str, progress=None,
-    *, model_cache: Path | None = None,
+    *, model_cache: Path | None = None, download_progress=None,
 ) -> None:
     """Prepare immutable project inputs inside the worker's locked project directory."""
     validate_options(media_path, database_path, port, timezone, installation)
@@ -297,7 +297,16 @@ def prepare_release(
             or stat.S_IMODE(info.st_mode) != 0o700):
         raise ValueError("Immich project directory must be private")
     catalog = load_catalog(catalog_dir)
-    upstream_compose, upstream_env = (download_asset(catalog["assets"][name]) for name in ASSETS)
+    assets = [catalog["assets"][name] for name in ASSETS]
+    total = sum(asset["bytes"] for asset in assets)
+    downloaded = 0
+    verified = []
+    for asset in assets:
+        verified.append(download_asset(asset))
+        downloaded += asset["bytes"]
+        if download_progress is not None:
+            download_progress(downloaded, total)
+    upstream_compose, upstream_env = verified
     compose = render_compose(upstream_compose, catalog["images"], port, machine_learning, installation,
                              model_cache=model_cache, owned_network=True)
 

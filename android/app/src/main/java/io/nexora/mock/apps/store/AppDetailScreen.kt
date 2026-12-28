@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import io.nexora.mock.apps.data.StoreState
 import io.nexora.mock.design.MotionIconButton
 import io.nexora.mock.design.MotionOutlinedButton
+import io.nexora.mock.design.PrimaryButton
 
 @Composable
 fun AppDetailScreen(
@@ -35,12 +36,15 @@ fun AppDetailScreen(
     onManage: () -> Unit,
     onWishlist: () -> Unit,
     onOpenWebsite: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCancel: (() -> Unit)? = null,
 ) {
     val installed = when (app.state) {
         StoreState.Installed, StoreState.UpdateAvailable, StoreState.Updating -> true
         else -> false
     }
+    val operating = app.state in setOf(StoreState.Preparing, StoreState.Downloading, StoreState.Installing,
+        StoreState.FinishingSetup, StoreState.Updating)
 
     Column(modifier = modifier.fillMaxSize()) {
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
@@ -72,10 +76,27 @@ fun AppDetailScreen(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                if (operating || app.state == StoreState.Failed) {
+                    val failed = app.state == StoreState.Failed
+                    AppOperationProgress(
+                        operation = when {
+                            failed -> "Installation failed"
+                            app.state == StoreState.Updating -> "Updating"
+                            else -> "Installing"
+                        },
+                        stage = demoInstallStage(app.state),
+                        percent = app.progress.coerceIn(0, 99),
+                        active = operating,
+                    )
+                    if (failed) PrimaryButton(onInstall, Modifier.fillMaxWidth()) { Text("Retry") }
+                    if (onCancel != null) {
+                        DetailSecondaryButton(if (failed) "Cancel and clean up" else "Cancel", onCancel)
+                    }
+                }
                 AppDescription(if (app.catalogId == "immich") immichDescription else app.summary, app.description)
                 ApplicationInformationCard(app, onOpenWebsite = onOpenWebsite)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    InstallButton(
+                    if (!operating && app.state != StoreState.Failed) InstallButton(
                         state = app.state,
                         progress = app.progress,
                         onClick = if (app.state == StoreState.Installed || app.state == StoreState.UpdateAvailable) onOpen else onInstall,
@@ -88,6 +109,14 @@ fun AppDetailScreen(
             }
         }
     }
+}
+
+private fun demoInstallStage(state: StoreState): String? = when (state) {
+    StoreState.Preparing -> "Preparing storage"
+    StoreState.Downloading -> "Downloading images"
+    StoreState.Installing -> "Configuring application"
+    StoreState.FinishingSetup -> "Verifying application health"
+    else -> null
 }
 
 @Composable

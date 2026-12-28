@@ -38,6 +38,8 @@ class RuntimeIdentityTest(unittest.TestCase):
 
 
 class FlowTest(Fixture):
+    pulls = [("pull", service) for service in runtime.immich.services(True)]
+
     def setUp(self):
         super().setUp()
         self.worker.folder.parent.chmod(0o700)
@@ -86,7 +88,7 @@ class FlowTest(Fixture):
 
     def test_release_to_access_gate_and_lifecycle_without_recreating(self):
         response = self.execute()
-        self.assertEqual(self.calls, [("config",), ("pull",), ("up", "-d", "--no-recreate")])
+        self.assertEqual(self.calls, [("config",), *self.pulls, ("up", "-d", "--no-recreate")])
         self.permission_probe.assert_called_once()
         self.assertEqual(response["state"], "access_required")
         self.assertFalse(response["url"])
@@ -94,9 +96,21 @@ class FlowTest(Fixture):
         self.assertEqual(self.execute("stop")["state"], "stopped")
         self.assertEqual(self.execute("start")["state"], "access_required")
         self.assertEqual(self.execute("restart")["state"], "access_required")
-        self.assertEqual(self.calls.count(("pull",)), 1)
+        self.assertEqual([call for call in self.calls if call[0] == "pull"], self.pulls)
         self.is_stopped = True
         self.assertEqual(self.worker.status(self.worker.load())["state"], "stopped")
+
+    def test_retry_progress_and_logs_belong_to_a_new_operation(self):
+        self.worker.record(self.job, "queued", "queued", "First attempt")
+        first = self.worker.load()
+        self.worker.record(first, "failed", "release", "Example failure")
+        second = self.worker.request(dict(action="retry", jobId=first["jobId"]))
+        self.assertEqual(second["jobId"], first["jobId"])
+        self.assertNotEqual(second["operationId"], first["operationId"])
+        self.assertEqual(second["progress"], {"percent": 0})
+        self.assertEqual([entry["stage"] for entry in second["logs"]], ["queued"])
+        archive = self.worker.folder / "operations" / (first["operationId"] + ".json")
+        self.assertEqual(json.loads(archive.read_text())["state"], "failed")
 
     def test_existing_backup_fields_do_not_change_deployment_or_touch_archives(self):
         dump = self.home / "private-record.sql.gz"
@@ -148,7 +162,7 @@ class FlowTest(Fixture):
             runtime.port_released.side_effect = [False, True]
             self.assertEqual(self.execute("restart")["url"], url)
             runtime.port_released.side_effect = None
-        self.assertEqual(self.calls.count(("pull",)), 1)
+        self.assertEqual([call for call in self.calls if call[0] == "pull"], self.pulls)
         self.assertEqual(self.worker.load()["config"], original["config"])
         self.assertEqual(self.worker.load()["files"], original["files"])
         self.assertTrue(all(call.args[2] == 2284 for call in port_check.call_args_list))
@@ -188,7 +202,7 @@ class FlowTest(Fixture):
         self.assertEqual(restored["state"], "access_required")
         self.assertEqual(self.worker.load()["files"], original["files"])
         self.assertEqual(self.worker.load()["config"], original["config"])
-        self.assertEqual(self.calls.count(("pull",)), 1)
+        self.assertEqual([call for call in self.calls if call[0] == "pull"], self.pulls)
 
     def test_installer_repairs_saved_assignment_without_restarting_running_app(self):
         self.job["config"] = worker.options(dict(media=self.root["id"], database=self.root["id"],
@@ -279,11 +293,11 @@ class FlowTest(Fixture):
         runtime.compose.side_effect = change
         with self.assertRaises(Blocked):
             self.execute()
-        self.assertEqual(self.calls, [("config",), ("pull",)])
+        self.assertEqual(self.calls, [("config",), *self.pulls])
         self.assertEqual(self.worker.load()["state"], "failed")
         with self.assertRaises(Blocked):
             self.execute("retry")
-        self.assertEqual(self.calls, [("config",), ("pull",)])
+        self.assertEqual(self.calls, [("config",), *self.pulls])
 
     def test_autostart_rejects_modified_project(self):
         self.execute()
@@ -291,7 +305,7 @@ class FlowTest(Fixture):
             file.write("# edited")
         with self.assertRaises(Blocked):
             self.worker.execute(["autostart"])
-        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len(self.calls), len(self.pulls) + 2)
         self.assertEqual(self.worker.load()["state"], "failed")
 
     def test_failed_maintenance_lock_is_recorded(self):

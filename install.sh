@@ -1048,6 +1048,7 @@ main() {
     deploy_backend || return 1
     configure_wizard_ssh || return 1
     install_wizard_components || return 1
+    log_step 'Discover worker refreshed with rootless port recovery and persistent installation activity'
     finish_stage
 
     begin_stage '7. Verifying everything'

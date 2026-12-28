@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -47,6 +46,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import io.nexora.mock.R
 import io.nexora.mock.apps.store.AppDescription
 import io.nexora.mock.apps.store.AppEmptyState
+import io.nexora.mock.apps.store.AppOperationProgress
 import io.nexora.mock.apps.store.immichDescription
 import io.nexora.mock.backup.BackupAdministratorDialog
 import io.nexora.mock.design.MotionDestination
@@ -102,9 +102,9 @@ private fun stageName(stage: String): String = when (stage) {
     "requirements" -> "Checking system requirements"
     "storage", "directories" -> "Preparing storage"
     "release" -> "Downloading configuration"
-    "credentials", "validate" -> "Configuring application"
+    "credentials", "validate", "configure" -> "Configuring application"
     "pull" -> "Downloading images"
-    "start" -> "Starting services"
+    "start" -> "Starting containers"
     "stop" -> "Stopping containers"
     "restart" -> "Restarting containers"
     "health" -> "Checking application health"
@@ -122,15 +122,6 @@ private fun stageName(stage: String): String = when (stage) {
     "cleanup_failed" -> "Cleanup needs attention"
     "failed" -> "Failed"
     else -> stage
-}
-
-internal fun installStageLabel(stage: String): String? = when (stage) {
-    "queued", "requirements", "storage", "directories", "permissions" -> "Preparing storage"
-    "release", "pull" -> "Downloading app"
-    "credentials", "validate" -> "Configuring app"
-    "start", "health", "autostart", "access", "cleanup" -> "Starting services"
-    "ready" -> "Ready"
-    else -> null
 }
 
 @Composable
@@ -186,8 +177,8 @@ internal fun DiscoverScreen(
                         verified = result.ok && result.state != DiscoverState.Unknown
                         if (verified) snapshot = result
                         if (verified && awaitingCancellation != null && discover.pendingCancellation() == null) {
-                            val confirmed = result.jobId == awaitingCancellation && result.state in setOf(
-                                DiscoverState.Cancelling, DiscoverState.Cancelled, DiscoverState.CleanupFailed)
+                            val confirmed = result.jobId == awaitingCancellation && (result.operationCancelled ||
+                                result.state in setOf(DiscoverState.Cancelling, DiscoverState.Cancelled, DiscoverState.CleanupFailed))
                             submissionIssue = if (confirmed) null
                                 else "The server did not confirm cancellation. Review the current status before retrying."
                             awaitingCancellation = null
@@ -289,7 +280,7 @@ internal fun DiscoverScreen(
                 val result = active.install(setup)
                 if (result.ok && result.state != DiscoverState.Unknown && result.state != DiscoverState.Idle) {
                     snapshot = result
-                    show("progress")
+                    show("details")
                 } else {
                     submissionIssue = result.message.ifBlank { "The server did not accept the installation." }
                     refresh++
@@ -347,11 +338,11 @@ internal fun DiscoverScreen(
                 val result = active.operate(operation, current, confirmation)
                 if (result.ok && result.state != DiscoverState.Unknown) snapshot = result
                 else submissionIssue = result.message.ifBlank { "The server did not accept the request." }
-                show("progress")
+                show("details")
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                show("progress")
+                show("details")
                 verified = false
                 submissionIssue = "Could not confirm the request. Checking the existing deployment."
             } finally {
@@ -365,11 +356,12 @@ internal fun DiscoverScreen(
         val active = discover ?: return
         val current = snapshot ?: return
         if (!verified || busy || !current.canCancel || current.jobId != expected.jobId ||
+            current.operationId != expected.operationId ||
             awaitingCancellation != null) return
 
         busy = true
         submissionIssue = null
-        show("progress")
+        show("details")
         scope.launch {
             try {
                 val result = active.cancel(current)
@@ -399,7 +391,7 @@ internal fun DiscoverScreen(
         show("setup")
     }
 
-    fun back() = show(if (destination in setOf("setup", "progress")) "details" else "catalog", forward = false)
+    fun back() = show(if (destination == "setup") "details" else "catalog", forward = false)
 
     BackHandler(destination != "catalog") { back() }
     val statusHint = when {
@@ -417,19 +409,23 @@ internal fun DiscoverScreen(
     }
     confirmCancel?.let { current ->
         val retry = current.state == DiscoverState.CleanupFailed
+        val fresh = current.operation == DiscoverActivity.Install
         NexoraDialog(
             onDismissRequest = { confirmCancel = null },
-            title = { Text(if (retry) "Retry cleanup?" else "Cancel installation?") },
+            title = { Text(if (retry) "Retry cleanup?" else if (fresh) "Cancel installation?" else "Cancel operation?") },
             text = {
-                Text(if (retry) "Nexora will retry removing the remaining installation resources."
-                    else "All files and resources created during this installation will be removed.")
+                Text(when {
+                    retry -> "Nexora will retry the pending cancellation."
+                    fresh -> "Nexora will remove the files and resources owned by this installation."
+                    else -> "Nexora will stop this operation and keep the existing application data."
+                })
             },
             confirmButton = {
                 MotionTextButton(onClick = {
                     confirmCancel = null
                     cancelInstallation(current)
                 }, enabled = verified && !busy && awaitingCancellation == null) {
-                    Text(if (retry) "Retry cleanup" else "Cancel installation")
+                    Text(if (retry) "Retry cleanup" else if (fresh) "Cancel installation" else "Cancel operation")
                 }
             },
             dismissButton = { MotionTextButton({ confirmCancel = null }) { Text(if (current.state.installing) "Keep installing" else "Back") } },
@@ -479,13 +475,10 @@ internal fun DiscoverScreen(
                             requireNotNull(discover).preflight(setup)
                         }, back = ::back, install = ::install)
                 } else {
-                    DiscoverProgress(current, verified, busy, statusHint, submissionIssue, ::back,
-                        ::recheckOrRetry, ::open, onPodman, awaitingCancellation != null, { confirmCancel = it }, ::installAgain, refreshing, ::refreshStatus)
+                    LaunchedEffect(Unit) { show("details") }
                 }
             }
-            "progress" -> DiscoverProgress(snapshot, verified, busy, statusHint, submissionIssue, ::back,
-                ::recheckOrRetry, ::open, onPodman, awaitingCancellation != null, { confirmCancel = it }, ::installAgain, refreshing, ::refreshStatus)
-            "details" -> DiscoverPage("Discover", ::back, refreshing, ::refreshStatus, discover != null && !busy) {
+            "details", "progress" -> DiscoverPage("Discover", ::back, refreshing, ::refreshStatus, discover != null && !busy) {
                 val current = snapshot
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     DiscoverArtwork(immich, large = true)
@@ -498,6 +491,14 @@ internal fun DiscoverScreen(
                 }
                 statusHint?.let { DiscoverSecondary(it) }
                 current?.startBlocked?.let { DiscoverSecondary(it) }
+                submissionIssue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+
+                if (current != null && (current.operationCancelled || current.state.installing ||
+                    current.state == DiscoverState.Ready && current.progress != null ||
+                    current.state in setOf(DiscoverState.Failed, DiscoverState.AccessRequired, DiscoverState.CleanupFailed))) {
+                    DiscoverOperationStatus(current, verified, busy, awaitingCancellation != null,
+                        ::recheckOrRetry, { confirmCancel = current })
+                }
                 if (current?.state == DiscoverState.Ready && verified && current.url != null) {
                     VerifiedAccess(current.url, ::open, onMessage)
                 } else if (current?.state == DiscoverState.Deleted) {
@@ -505,17 +506,12 @@ internal fun DiscoverScreen(
                         enabled = verified && !busy && DiscoverOperation.Start.applicable(current)) { Text("Restore app") }
                     DiscoverSecondary("Your data is preserved.")
                 } else if (current?.state?.installable == true) {
-                    PrimaryButton(onClick = ::installAgain, enabled = verified && awaitingCancellation == null) { Text("Install") }
-                } else if (current?.state?.installing == true ||
-                    current?.state in setOf(DiscoverState.Failed, DiscoverState.AccessRequired, DiscoverState.CleanupFailed)
-                ) {
-                    PrimaryButton({ show("progress") }) { Text("View status") }
-                    if (current?.canCancel == true) {
-                        MotionOutlinedButton({ confirmCancel = current }, Modifier.fillMaxWidth(),
-                            enabled = verified && !busy && awaitingCancellation == null) {
-                            Text(if (current.state == DiscoverState.CleanupFailed) "Retry cleanup" else "Cancel installation")
-                        }
+                    PrimaryButton(onClick = ::installAgain, enabled = verified && awaitingCancellation == null) {
+                        Text(if (current.state == DiscoverState.Cancelled) "Install again" else "Install")
                     }
+                }
+                if (current?.state in setOf(DiscoverState.Ready, DiscoverState.Stopped, DiscoverState.AccessRequired)) {
+                    MotionTextButton(onPodman) { Text("View containers in Podman") }
                 }
 
                 AppDescription(immichDescription, immich.description, immich.features)
@@ -641,79 +637,65 @@ internal fun DiscoverSecondary(value: String) {
 }
 
 @Composable
-private fun DiscoverProgress(
-    snapshot: DiscoverSnapshot?,
+private fun DiscoverOperationStatus(
+    snapshot: DiscoverSnapshot,
     verified: Boolean,
     busy: Boolean,
-    statusHint: String?,
-    issue: String?,
-    back: () -> Unit,
-    recheckOrRetry: () -> Unit,
-    open: () -> Unit,
-    onPodman: () -> Unit,
     awaitingCancellation: Boolean,
-    onCancel: (DiscoverSnapshot) -> Unit,
-    installAgain: () -> Unit,
-    refreshing: Boolean,
-    refreshStatus: () -> Unit,
+    onRetry: () -> Unit,
+    onCancel: () -> Unit,
 ) {
-    var logExpanded by rememberSaveable { mutableStateOf(false) }
-    val state = snapshot?.state
-    val active = state?.installing == true
-    val install = snapshot?.operation == DiscoverActivity.Install
-    val operationTitle = snapshot?.operation?.title
-    DiscoverPage(if ((active || state == DiscoverState.Failed) && operationTitle != null &&
-        state != DiscoverState.Cancelling) "$operationTitle Immich" else "Immich status", back, refreshing, refreshStatus, !busy) {
-        statusHint?.let { DiscoverSecondary(it) }
-        Text(if (install && state == DiscoverState.Ready) "Ready" else snapshot?.lifecycleLabel ?: "Checking status",
-            style = MaterialTheme.typography.titleMedium)
-        if (verified && (active || busy)) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (awaitingCancellation) DiscoverSecondary("Waiting for the server to confirm cancellation.")
-        snapshot?.stage?.takeIf { it.isNotBlank() && (active || state == DiscoverState.Failed) &&
-            state != DiscoverState.Cancelling }?.let {
-            val stage = if (install) installStageLabel(it) else stageName(it)
-            stage?.let { label -> Text(label, style = MaterialTheme.typography.bodyMedium) }
+    val state = snapshot.state
+    val cancelling = awaitingCancellation || state == DiscoverState.Cancelling
+    val failed = state == DiscoverState.Failed || state == DiscoverState.CleanupFailed
+    val operation = when {
+        cancelling -> "Cancelling…"
+        snapshot.operationCancelled -> "Operation cancelled"
+        failed -> if (state == DiscoverState.CleanupFailed) "Cleanup needs attention" else "Operation failed"
+        snapshot.progress == 100 -> "Application verified"
+        else -> snapshot.lifecycleLabel
+    }
+    AppOperationProgress(
+        operation = operation,
+        stage = snapshot.stage.takeUnless { it.isBlank() || cancelling || snapshot.progress == 100 }?.let(::stageName),
+        percent = snapshot.progress,
+        active = state.installing || cancelling,
+        downloadedBytes = snapshot.downloadedBytes.takeIf { snapshot.stage == "release" },
+        totalBytes = snapshot.totalBytes.takeIf { snapshot.stage == "release" },
+    )
+    if (snapshot.message.isNotBlank() && (failed || state == DiscoverState.AccessRequired || cancelling)) {
+        Text(snapshot.message, style = MaterialTheme.typography.bodyMedium,
+            color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+
+    if (state == DiscoverState.Failed && snapshot.jobId.isNotBlank()) {
+        PrimaryButton(onRetry, Modifier.fillMaxWidth(), enabled = verified && !busy) { Text("Retry") }
+    }
+    if (snapshot.canCancel && !cancelling) {
+        MotionOutlinedButton(onCancel, Modifier.fillMaxWidth(), enabled = verified && !busy) {
+            Text(when (state) {
+                DiscoverState.CleanupFailed -> "Retry cleanup"
+                DiscoverState.Failed -> "Cancel and clean up"
+                else -> "Cancel"
+            })
         }
-        snapshot?.message?.takeIf { it.isNotBlank() && (!active || !install) }?.let { DiscoverSecondary(it) }
-        snapshot?.startBlocked?.let { DiscoverSecondary(it) }
-        issue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        if (active) DiscoverSecondary("This operation continues on the server when you leave this screen.")
-        if (snapshot?.canCancel == true && state != DiscoverState.Cancelling) {
-            MotionOutlinedButton({ onCancel(snapshot) }, Modifier.fillMaxWidth(),
-                enabled = verified && !busy && !awaitingCancellation) {
-                Text(if (state == DiscoverState.CleanupFailed) "Retry cleanup" else "Cancel installation")
-            }
+    }
+
+    if (snapshot.log.isNotEmpty() || snapshot.diagnostics.isNotEmpty()) {
+        var expanded by rememberSaveable(snapshot.operationId ?: snapshot.jobId) { mutableStateOf(false) }
+        MotionTextButton({ expanded = !expanded }) {
+            Text(if (expanded) "Hide activity log" else "View activity log")
         }
-        if (state == DiscoverState.Cancelled) {
-            PrimaryButton(installAgain, Modifier.fillMaxWidth(), enabled = verified && !busy) { Text("Install again") }
-        }
-        if (snapshot != null && (snapshot.log.isNotEmpty() || snapshot.stage.isNotBlank())) {
-            MotionTextButton({ logExpanded = !logExpanded }) {
-                Text(if (logExpanded) "Hide activity log" else "Show activity log")
-            }
-            if (logExpanded) {
-                Column(Modifier.fillMaxWidth().shadedSurface().padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    snapshot.log.ifEmpty { listOf(DiscoverLog(snapshot.stage, snapshot.message, null)) }.forEach { entry ->
-                        val label = stageName(entry.stage)
-                        val line = listOfNotNull(entry.updatedAt?.let(::discoverTime), label, entry.message)
-                            .filter { it.isNotBlank() }.distinct().joinToString(" · ")
-                        DiscoverSecondary(line)
-                    }
+        if (expanded) {
+            Column(Modifier.fillMaxWidth().shadedSurface().padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                snapshot.operationId?.let { DiscoverSecondary("Operation ID $it") }
+                snapshot.log.forEach { entry ->
+                    val parts = listOfNotNull(entry.updatedAt?.let(::discoverTime), stageName(entry.stage), entry.message)
+                    DiscoverSecondary(parts.filter(String::isNotBlank).distinct().joinToString(" · "))
                 }
+                snapshot.diagnostics.forEach { DiscoverSecondary(it) }
             }
-        }
-        if (state == DiscoverState.Ready && verified && snapshot.url != null) {
-            VerifiedAccess(snapshot.url, open)
-            DiscoverSecondary("Use Immich’s first-run page to create its administrator account.")
-        }
-        if (state in setOf(DiscoverState.Ready, DiscoverState.Stopped, DiscoverState.AccessRequired)) {
-            MotionTextButton(onPodman) { Text("View containers in Podman") }
-        }
-        if (verified && state == DiscoverState.Failed && snapshot?.jobId?.isNotBlank() == true) {
-            MotionOutlinedButton(recheckOrRetry, enabled = !busy) { Text("Retry operation") }
-        } else if (!verified && statusHint != null) {
-            MotionOutlinedButton(refreshStatus, enabled = !busy && !refreshing) { Text("Retry connection") }
         }
     }
 }

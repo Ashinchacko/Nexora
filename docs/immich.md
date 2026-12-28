@@ -26,6 +26,10 @@ Enter the existing trusted origin in the installer and type the private-access c
 
 The SSH command submits a typed request to the worker running under the existing rootless Podman account. Deployment continues in the systemd user manager when the phone or SSH disconnects. The installer worker records the latest job and its stage in private server-side state under `~/.local/state/nexora-apps/immich`. The app checks that record before submitting another installation. It never starts a second job after an uncertain acknowledgement.
 
+Installation progress appears on the Immich details page. The worker reports completed stages, verified configuration bytes and completed image pulls. Only verified application health reaches 100%. Use **View activity log** to see the current operation ID, stage receipts and available exit or timeout details.
+
+Use **Cancel** to stop an unfinished fresh install and **Cancel and clean up** after a failure. Cleanup continues on the server and the app remains unavailable for reinstallation until the worker verifies release of its dedicated resources. Shared image cache entries and independently managed HTTPS routes are retained. Cancelling an update, restoration or start is available before the operation begins changing the installed application.
+
 Use **Cancel installation** to stop a fresh installation and clean up resources belonging to that job. Server-side cleanup continues after leaving Discover. Discover blocks reinstallation while cleanup is pending and shows the recorded error if cleanup needs another attempt. Shared Podman images, independent proxy configuration and pre-existing application data are preserved.
 
 If a job fails, open Discover to see the last recorded stage. Correct the underlying problem before retrying. The worker stops when an unrelated deployment is detected and leaves the Podman image store in place. Use the rootless account's user manager for troubleshooting.

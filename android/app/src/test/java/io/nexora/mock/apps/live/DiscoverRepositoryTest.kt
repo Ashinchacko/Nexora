@@ -200,12 +200,17 @@ class DiscoverRepositoryTest {
         assertEquals(listOf(drive), prepared)
     }
 
-    @Test fun installationStageLabelsKeepStorageAndHealthChecksInTheExpectedPhases() {
-        assertEquals("Preparing storage", installStageLabel("permissions"))
-        assertEquals("Downloading app", installStageLabel("pull"))
-        assertEquals("Configuring app", installStageLabel("validate"))
-        assertEquals("Starting services", installStageLabel("health"))
-        assertEquals("Ready", installStageLabel("ready"))
+    @Test fun installationProgressRequiresVerifiedReadinessForCompletion() {
+        val id = "ab".repeat(16)
+        val response = JSONObject().put("ok", true).put("state", "running").put("operationId", id)
+            .put("progress", JSONObject().put("percent", 100).put("downloadedBytes", 15).put("totalBytes", 20))
+        val active = DiscoverSnapshot.decode(response)
+        assertEquals(99, active.progress)
+        assertEquals(id, active.operationId)
+        assertEquals(15L, active.downloadedBytes)
+        assertEquals(20L, active.totalBytes)
+        assertEquals(100, DiscoverSnapshot.decode(response.put("state", "access_required")).progress)
+        assertEquals(null, DiscoverSnapshot.decode(JSONObject().put("state", "running")).progress)
     }
 
     @Test fun storageAuthorizationAcceptsOnlyTheFixedHelperAndVerifiedDriveId() {
