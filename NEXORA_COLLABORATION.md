@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/immich-progress | Fix the live installer recovery invocation (2026-12-28 16:22 UTC) | deploy/apps/install.sh, tests/apps/test_installer.sh, NEXORA_CONTEXT.md, workplan.md | rinto | Active | 2026-12-28 16:22 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-28 16:29 UTC Codex/immich-progress corrected the Discover installer recovery argv and confirmed the operator-authorized Home-server worker at 84cb5cfd7c6c4b80899d4cefbf3f9f70bd34edd8 on rinto. A production restart took 24 seconds with 15 seconds in health verification. The database container ID was preserved and NetBird HTTPS returned HTTP 200 after the worker exited. Reservation released.
 - 2026-12-28 16:15 UTC Codex/immich-progress verified the authorized Immich NetBird route at application port 2284 with trusted HTTP 200 for the API and web root. Updated the handoff and workplan in 4481d57f5d85a099c65a7a029f1fae58c9394695 on rinto. Permanent worker activation still requires interactive sudo. Reservation released.
 - 2026-12-28 16:02 UTC Codex/immich-progress published rootless Immich port persistence, scoped recovery, operation progress and cancellation at 56f6a4ac9cc4c4036de090b640f0ab26ba2120b2 on rinto. Verified disposable Immich on two-device Btrfs RAID 1, web and API after worker exit, photo round trips across lifecycle operations, and SSH reconnect and cancellation with real process and resource cleanup. Home-server’s endpoint was recovered while PostgreSQL continued running. Android assembly, 279 JVM cases, 85 Apps cases and installer fixtures passed. Permanent sudo activation, reboot by operator choice, phone HTTPS and paired installation walkthrough remain pending. Reservation released.
 - 2026-12-23 15:26 UTC Codex fast-forwarded GitHub master from cc5c973 to rinto at ae04060560696f112d759f6adb25a2a57ddfcf3e and verified both remote tips. The released tree matches the previously verified rinto tip.
