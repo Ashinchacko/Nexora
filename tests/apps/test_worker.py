@@ -126,8 +126,10 @@ class AdmissionTest(Fixture):
         calls = []
 
         def dispatch(*args):
-            self.assertEqual(self.worker.load()["state"], "queued")
-            self.assertEqual(args[-1], self.worker.load()["jobId"])
+            job = self.worker.load()
+            self.assertEqual(job["state"], "queued")
+            self.assertIn("--unit=" + job["unit"], args)
+            self.assertEqual(args[-3:], ("work", job["jobId"], job["operationId"]))
             calls.append(args)
         self.stub(worker, "run", side_effect=dispatch)
         response = self.worker.request(dict(action="install", drive=self.root["id"]))
@@ -157,6 +159,14 @@ class AdmissionTest(Fixture):
         response = self.worker.status(self.job)
         self.assertEqual(response["state"], "failed")
         self.assertEqual(response["url"], "")
+
+    def test_status_checks_the_persisted_operation_unit(self):
+        operation = "a" * 32
+        unit = runtime.operation_unit(operation)
+        self.job.update(updatedAt=1, operationId=operation, unit=unit)
+        run = self.stub(worker, "run", return_value="active")
+        self.assertEqual(self.worker.status(self.job)["state"], "queued")
+        run.assert_called_once_with(*runtime.SYSTEMCTL, "show", "--property=ActiveState", "--value", unit)
 
     def test_changed_identity_hides_open(self):
         self.job.update(state="ready", ids=self.ids, registered=True)

@@ -36,8 +36,10 @@ If a job fails, open Discover to see the last recorded stage. Correct the underl
 
 ```sh
 systemctl --user status nexora-immich.service
-systemctl --user status nexora-immich-install.service
+systemctl --user list-units --all 'nexora-immich-operation-*.service'
 ```
+
+Each deployment operation has its own transient user unit. Use the operation ID from Discover to identify its unit in the user journal. Podman's rootless port forwarder can remain with an exited worker, and the next operation uses a fresh unit. Older deployments used the fixed `nexora-immich-install.service` name.
 
 The Compose service verifies the recorded storage and deployment before boot startup. When data mounts are unavailable, restore them first and then start the service. Apps Updates checks the official GitHub release for the managed installation and offers an update for the next compatible patch release. It stores GitHub's cache validator when present and observes rate-limit retry windows. Check failures have a retry action and details. When a server is running an older helper, those details identify the required Update or Repair. Review the official notes and confirm that both media and database are backed up. The worker downloads releases on the server, verifies the Compose and environment checksums published by GitHub, compares the generated configuration, pins the official new application image digests, and recreates the stack together. Supporting database and cache images stay at their verified versions. The running version, container health, bind mounts and private access are checked afterward. [Immich upgrade guidance](https://docs.immich.app/install/upgrading/)
 

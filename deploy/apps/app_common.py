@@ -40,6 +40,7 @@ def safe_diagnostic(data):
         "no such file or directory", "operation not permitted", "context deadline exceeded",
         "unable to start container", "container is not running", "cannot assign requested address",
         "network is unreachable", "manifest unknown", "unauthorized", "too many requests",
+        "was already loaded or has a fragment file",
     )
     lines = data.decode("utf-8", errors="replace").lower() if isinstance(data, bytes) else data.lower()
     lines = re.sub(r"\x1b\[[0-9;]*m", "", lines)

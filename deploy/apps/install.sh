@@ -184,15 +184,15 @@ repair_saved_ports() {
     flock -u 9 || return 1
     # A control-group stop also kills Podman's detached host-port forwarder.
     local -a repair_command=(
-        /usr/bin/systemd-run --user --wait --collect --quiet
-        --unit=nexora-immich-port-repair.service --property=KillMode=process
+        /usr/bin/systemd-run --user --wait --collect
+        "--description=Nexora Immich port repair" --property=KillMode=process
         --property=RuntimeMaxSec=8min "$bin" repair-ports
     )
     as_owner "${repair_command[@]}"
 }
 
 if [[ -n $refresh_only ]]; then
-    repair_saved_ports || fail 'Discover recovery failed. Check the nexora-immich-port-repair user journal.'
+    repair_saved_ports || fail 'Discover recovery failed. Check the reported user unit in the journal.'
     printf '%s\n' 'Updated the Discover worker while keeping the existing app and HTTPS configuration.'
     exit 0
 fi
@@ -277,7 +277,7 @@ elif $wizard; then
     fail 'The installed Podman inventory policy could not be verified.'
 fi
 if $wizard; then
-    repair_saved_ports || fail 'Discover recovery failed. Check the nexora-immich-port-repair user journal.'
+    repair_saved_ports || fail 'Discover recovery failed. Check the reported user unit in the journal.'
 fi
 printf '%s\n' 'Discover is enabled for the paired rootless account.' \
     'Immich binds to loopback. See docs/immich.md to configure an existing private trusted HTTPS proxy.'

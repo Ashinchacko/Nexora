@@ -60,7 +60,7 @@ class InstallCancellationTest(unittest.TestCase):
             release.assert_not_called()
             self.worker.resume_cleanup()
             self.worker.resume_cleanup()
-            stopped.assert_called_with(JOB)
+            self.assertEqual(stopped.call_args.args[0]["jobId"], JOB)
             release.assert_called_once_with(self.home, JOB, 2283, strict=True)
         self.assertEqual(self.worker.load()["state"], "cancelled")
         self.assertIsNone(app_cancel.intent(self.worker.cancel_file))
@@ -115,8 +115,20 @@ class InstallCancellationTest(unittest.TestCase):
         with patch.object(app_runtime, "run", side_effect=["active",
                 "{ path=/usr/local/bin/nexora-apps ; argv[]=/usr/local/bin/nexora-apps work another ; }"]) as call:
             with self.assertRaisesRegex(Blocked, "does not match"):
-                app_runtime.stop_install_worker(JOB)
+                app_runtime.stop_install_worker({"jobId": JOB})
             self.assertFalse(any(c.args[2] == "stop" for c in call.call_args_list))
+
+    def test_stop_matches_operation_identity_and_targets_only_its_unit(self):
+        operation = "a" * 32
+        unit = app_runtime.operation_unit(operation)
+        job = {"jobId": JOB, "operationId": operation, "unit": unit}
+        entry = app_runtime.ENTRY
+        with patch.object(app_runtime, "run", side_effect=[
+            "active", f"{{ path={entry} ; argv[]={entry} work {JOB} {operation} ; }}", "", "inactive",
+        ]) as run:
+            app_runtime.stop_install_worker(job)
+        self.assertTrue(all(call.args[-1] == unit for call in run.call_args_list))
+        self.assertIn((*app_runtime.SYSTEMCTL, "stop", unit), [call.args for call in run.call_args_list])
 
     def test_only_the_exact_tagged_startup_unit_is_removed(self):
         path = self.home / ".config/systemd/user" / app_runtime.SERVICE

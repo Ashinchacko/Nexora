@@ -91,15 +91,39 @@ def containers(job_id=""):
     return found
 
 
-def stop_install_worker(job_id):
-    state = run(*SYSTEMCTL, "show", "--property=ActiveState", "--value", INSTALL)
+def operation_unit(operation_id):
+    require(isinstance(operation_id, str) and re.fullmatch("[a-f0-9]{32}", operation_id),
+            "The deployment operation ID is invalid.")
+    return f"nexora-immich-operation-{operation_id}.service"
+
+
+def deployment_unit(job):
+    unit = job.get("unit", INSTALL)
+    require(unit in {INSTALL, SERVICE} or unit == operation_unit(job.get("operationId")),
+            "The saved deployment worker does not match its operation ID.")
+    return unit
+
+
+def work_arguments(job):
+    unit = deployment_unit(job)
+    require(unit != SERVICE, "Automatic startup uses a different worker command.")
+    arguments = ["work", job["jobId"]]
+    if unit != INSTALL:
+        arguments.append(job["operationId"])
+    return arguments
+
+
+def stop_install_worker(job):
+    unit = deployment_unit(job)
+    arguments = " ".join(work_arguments(job))
+    state = run(*SYSTEMCTL, "show", "--property=ActiveState", "--value", unit)
     if state in {"inactive", "failed"}:
         return
-    command = run(*SYSTEMCTL, "show", "--property=ExecStart", "--value", INSTALL)
-    require(f"path={ENTRY} ;" in command and f"argv[]={ENTRY} work {job_id} ;" in command,
+    command = run(*SYSTEMCTL, "show", "--property=ExecStart", "--value", unit)
+    require(f"path={ENTRY} ;" in command and f"argv[]={ENTRY} {arguments} ;" in command,
             "The active installation worker does not match the cancelled job.")
-    run(*SYSTEMCTL, "stop", INSTALL, timeout=45)
-    require(run(*SYSTEMCTL, "show", "--property=ActiveState", "--value", INSTALL) in {"inactive", "failed"},
+    run(*SYSTEMCTL, "stop", unit, timeout=45)
+    require(run(*SYSTEMCTL, "show", "--property=ActiveState", "--value", unit) in {"inactive", "failed"},
             "The cancelled installation worker has not stopped.")
 
 

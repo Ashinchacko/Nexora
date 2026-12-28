@@ -44,8 +44,8 @@ flock() {
 }
 as_owner() {
     local -a expected=(
-        /usr/bin/systemd-run --user --wait --collect --quiet
-        --unit=nexora-immich-port-repair.service --property=KillMode=process
+        /usr/bin/systemd-run --user --wait --collect
+        "--description=Nexora Immich port repair" --property=KillMode=process
         --property=RuntimeMaxSec=8min /usr/local/bin/nexora-apps repair-ports
     )
     [[ $# == "${#expected[@]}" ]] || return 1

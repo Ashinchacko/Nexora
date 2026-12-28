@@ -83,7 +83,7 @@ class FlowTest(Fixture):
     def execute(self, action=None):
         if action:
             self.worker.request(dict(action=action, jobId=self.job["jobId"]))
-        self.worker.execute(["work", self.job["jobId"]])
+        self.worker.execute(runtime.work_arguments(self.worker.load()))
         return self.worker.request(dict(action="status"))
 
     def test_release_to_access_gate_and_lifecycle_without_recreating(self):
@@ -105,10 +105,17 @@ class FlowTest(Fixture):
         first = self.worker.load()
         self.worker.record(first, "failed", "release", "Example failure")
         second = self.worker.request(dict(action="retry", jobId=first["jobId"]))
+        saved = self.worker.load()
         self.assertEqual(second["jobId"], first["jobId"])
         self.assertNotEqual(second["operationId"], first["operationId"])
         self.assertEqual(second["progress"], {"percent": 0})
         self.assertEqual([entry["stage"] for entry in second["logs"]], ["queued"])
+        self.assertNotEqual(saved["unit"], first["unit"])
+        command = worker.run.call_args.args
+        self.assertIn("--unit=" + runtime.operation_unit(second["operationId"]), command)
+        self.assertEqual(command[-3:], ("work", first["jobId"], second["operationId"]))
+        with self.assertRaisesRegex(Blocked, "Unexpected job"):
+            self.worker.execute(runtime.work_arguments(first))
         archive = self.worker.folder / "operations" / (first["operationId"] + ".json")
         self.assertEqual(json.loads(archive.read_text())["state"], "failed")
 
@@ -219,6 +226,27 @@ class FlowTest(Fixture):
         self.assertEqual(self.calls, original_calls)
         runtime.cleanup_stopped.assert_not_called()
 
+    def test_installer_recovers_healthy_stack_after_legacy_dispatch_failure_without_replaying_remove(self):
+        self.job["config"] = worker.options(dict(media=self.root["id"], database=self.root["id"],
+            timezone="Etc/UTC", ml=True, port=2284, layout=2))
+        save(self.worker.job_file, self.job)
+        self.stub(worker.app_ports, "check")
+        self.stub(worker.app_ports, "available", return_value=False)
+        self.stub(runtime, "verify_binds")
+        self.stub(runtime, "internal_web_healthy", return_value=True)
+        self.execute()
+        receipt = self.worker.load() | dict(action="delete", state="failed", stage="queued", unit=runtime.INSTALL,
+                                            operationId="e" * 32)
+        save(self.worker.job_file, receipt)
+        original_calls = list(self.calls)
+        self.worker.repair_ports()
+        repaired = self.worker.load()
+        self.assertEqual((repaired["state"], repaired["registered"], repaired["ids"]),
+                         ("access_required", True, receipt["ids"]))
+        self.assertEqual(self.calls, original_calls)
+        archive = self.worker.folder / "operations" / (receipt["operationId"] + ".json")
+        self.assertEqual(json.loads(archive.read_text())["state"], "failed")
+
     def test_verified_update_recreates_stack_and_preserves_data(self):
         self.job["config"] = worker.options(dict(media=self.root["id"], database=self.root["id"],
             timezone="Etc/UTC", ml=True, port=2284, layout=2))
@@ -281,7 +309,7 @@ class FlowTest(Fixture):
         self.stub(worker.app_ports, "reserve", return_value=2284)
         accepted = self.worker.request(dict(action="install", drive=self.root["id"]))
         self.assertNotEqual(accepted["jobId"], self.job["jobId"])
-        self.worker.execute(["work", accepted["jobId"]])
+        self.worker.execute(runtime.work_arguments(self.worker.load()))
         self.assertEqual(self.worker.load()["state"], "access_required")
         self.assertEqual((unrelated / "data").read_text(), "keep")
 

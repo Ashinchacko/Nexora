@@ -31,6 +31,7 @@
 - [x] Reconnect over SSH and cancel separate, disposable worker jobs during download and after a real container starts. Verify the process, network and port are cleaned up and another operation is admitted.
 - [x] Verify the authorized replacement NetBird HTTPS route for Immich's current application port using the Nexora application CA.
 - [x] Activate the updated worker on Home-server, correct the Discover installer recovery arguments, and verify a production restart and HTTPS after worker exit.
+- [x] Reproduce the fixed-name deployment worker collision and verify that a new operation unit can start while the previous service still owns a rootless forwarding process.
 - [ ] Exercise a complete Immich reinstall after cancellation, the complete native Update or Repair wizard, boot recovery, Android reconnect during an active install, phone browser trust and live release upgrades.
 
 ## Administrators and notifications

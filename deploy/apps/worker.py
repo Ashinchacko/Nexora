@@ -125,6 +125,7 @@ class Worker:
         now = int(time.time())
         if state == "queued":
             self.begin_operation(job)
+            job["unit"] = runtime.SERVICE if job["action"] == "autostart" else runtime.operation_unit(job["operationId"])
             job["operationStartedAt"] = now
             job.pop("operationFinishedAt", None)
         elif state in AVAILABLE | {"stopped", "failed", "deleted", "purged", "cancelled", "cleanup_failed"}:
@@ -231,7 +232,7 @@ class Worker:
             return self.response(job)
         url = ""
         if job["state"] in ACTIVE and time.time() - job["updatedAt"] > 15:
-            unit = job.get("unit", runtime.INSTALL)
+            unit = runtime.deployment_unit(job)
             state = run(*runtime.SYSTEMCTL, "show", "--property=ActiveState", "--value", unit)
             if state in ("failed", "inactive"):
                 job = job | dict(state="failed", message="The worker was interrupted. Check the server before retrying.")
@@ -348,17 +349,19 @@ class Worker:
             job.pop("operationCancelled", None)
             if action in {"start", "restore", "update"} and job["state"] in AVAILABLE | {"stopped", "deleted"}:
                 job["cancelReturnState"] = job["state"]
-            job.update(action=action, unit=runtime.INSTALL)
+            job["action"] = action
             self.record(job, "queued", "queued", "Waiting for the persistent user worker.")
             try:
                 # Podman's detached rootless port helper can remain in this
-                # cgroup after a successful install. The worker explicitly
-                # drains its active command on SIGTERM before cleanup.
+                # cgroup after a successful install. A unique unit avoids
+                # reusing a name that remains loaded while those helpers live.
                 run("/usr/bin/systemd-run", "--user", "--quiet", "--collect",
-                    "--unit=" + runtime.INSTALL, "--property=UMask=0077",
+                    "--unit=" + job["unit"], "--property=UMask=0077",
                     "--property=KillMode=process", "--property=TimeoutStopSec=15s",
-                    runtime.ENTRY, "work", job["jobId"])
+                    runtime.ENTRY, *runtime.work_arguments(job))
             except Blocked as exc:
+                if isinstance(exc, CommandFailure):
+                    job["diagnostics"] = [exc.diagnostic]
                 self.record(job, "failed", "queued", failure(exc))
             return self.response(job)
 
@@ -403,7 +406,7 @@ class Worker:
                 return
             require(cancellation.can_cancel(job), cancellation.LIMIT)
             try:
-                runtime.stop_install_worker(pending)
+                runtime.stop_install_worker(job)
                 with lock(self.folder / "admission.lock", wait=True), lock(DEPLOY_LOCK, system=True):
                     job = self.load()
                     require(job and job["jobId"] == pending and cancellation.can_cancel(job),
@@ -705,15 +708,24 @@ class Worker:
                 app_ports.reconcile(self.home, job["jobId"], job["config"]["port"])
                 if current and job.get("registered") and not stopped:
                     web = current.get(immich.CONTAINERS["immich-server"])
+                    recovered = False
                     if web and runtime.internal_web_healthy(web) and app_ports.available(job["config"]["port"]):
                         runtime.verify_binds(job["config"], current, paths)
                         if runtime.restore_loopback(job, current):
                             runtime.wait_healthy(job)
-                            url = runtime.access(self.policy)
-                            job["action"] = "verify"
-                            self.begin_operation(job)
-                            self.record(job, "ready" if url else "access_required", "ready",
-                                        "Immich is ready." if url else ACCESS_REQUIRED)
+                            recovered = True
+                    elif (job["state"] == "failed" and job["stage"] == "queued"
+                          and runtime.deployment_unit(job) == runtime.INSTALL and runtime.healthy(job, current)):
+                        # A verified stack can outlive a failed legacy dispatch.
+                        # Archive that receipt without repeating its requested action.
+                        runtime.verify_binds(job["config"], current, paths)
+                        recovered = True
+                    if recovered:
+                        url = runtime.access(self.policy)
+                        job["action"] = "verify"
+                        self.begin_operation(job)
+                        self.record(job, "ready" if url else "access_required", "ready",
+                                    "Immich is ready." if url else ACCESS_REQUIRED)
 
     def execute(self, args):
         # systemd-run may start us while its SSH parent still holds the admission lock.
@@ -726,10 +738,10 @@ class Worker:
                 require(job.get("registered") and job["state"] not in ACTIVE,
                         "Review the unfinished deployment before automatic startup.")
                 require(not job.get("upgradeUnconfirmed"), "An earlier Immich upgrade still needs verification.")
-                job.update(action="autostart", unit=runtime.SERVICE)
+                job["action"] = "autostart"
                 self.record(job, "queued", "queued", "Starting the registered app after boot.")
             else:
-                require(args == ["work", job["jobId"]] and job["state"] == "queued", "Unexpected job.")
+                require(job["state"] == "queued" and args == runtime.work_arguments(job), "Unexpected job.")
             try:
                 with lock(DEPLOY_LOCK, system=True):
                     maintenance()
