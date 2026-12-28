@@ -24,6 +24,7 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
+| Codex/immich-progress | Fix the live installer recovery invocation (2026-12-28 16:22 UTC) | deploy/apps/install.sh, tests/apps/test_installer.sh, NEXORA_CONTEXT.md, workplan.md | rinto | Active | 2026-12-28 16:22 UTC |
 
 ## Handle conflicts
 
