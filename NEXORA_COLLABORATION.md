@@ -24,7 +24,6 @@ Use a stable agent or developer identifier. Put the owner-assigned task and its 
 
 | Agent | Task | Reserved files/directories | Branch | Status | Last update |
 |---|---|---|---|---|---|
-| Codex/immich-progress | Immich failure diagnosis, installation progress, cancellation, recovery and verification (2026-12-28 14:50 UTC) | deploy/apps/ and tests/apps/ including descendants, deploy/podman/install.sh, catalog/immich/ including descendants, install.sh, docs/immich.md, NEXORA_CONTEXT.md, workplan.md, Android apps/ and matching tests including descendants, NexoraApp.kt, ssh/DiscoverSsh.kt, ssh/SshTransport.kt | rinto | Active. Owner cleared the prior overlapping archived reservation and directed this work to rinto. | 2026-12-28 14:50 UTC |
 
 ## Handle conflicts
 
@@ -52,6 +51,7 @@ For each meaningful change, update [NEXORA_CONTEXT.md](NEXORA_CONTEXT.md) in the
 4. For failed or interrupted work, document the status, blockers, changed files, and last published commit if one exists. Coordinate the handoff with the project owner.
 
 ## Work log
+- 2026-12-28 16:02 UTC Codex/immich-progress published rootless Immich port persistence, scoped recovery, operation progress and cancellation at 56f6a4ac9cc4c4036de090b640f0ab26ba2120b2 on rinto. Verified disposable Immich on two-device Btrfs RAID 1, web and API after worker exit, photo round trips across lifecycle operations, and SSH reconnect and cancellation with real process and resource cleanup. Home-server’s endpoint was recovered while PostgreSQL continued running. Android assembly, 279 JVM cases, 85 Apps cases and installer fixtures passed. Permanent sudo activation, reboot by operator choice, phone HTTPS and paired installation walkthrough remain pending. Reservation released.
 - 2026-12-23 15:26 UTC Codex fast-forwarded GitHub master from cc5c973 to rinto at ae04060560696f112d759f6adb25a2a57ddfcf3e and verified both remote tips. The released tree matches the previously verified rinto tip.
 - 2026-12-23 14:54 UTC Codex/rinto-refresh-terminal published `62b048f` on `rinto`. Android debug assembly, 274 JVM tests, offline API 37 pull-to-refresh and contextual selection checks, and installation of the final fixture-free APK passed. Paired live screens, active jobs and the interactive SSH device matrix remain pending. Reservation released.
 - 2026-12-23 Codex/ship-immich-repair published rootless Immich storage repair, dependency readiness and persistent fresh-install cancellation at ae04060560696f112d759f6adb25a2a57ddfcf3e on rinto. Android debug assembly, 279 JVM tests, 82 Apps fixtures, 11 storage mount fixtures, and installer checks passed. A disposable rootless Compose deployment passed startup, registration, file upload and original download. Real Podman removed the fixture containers and network. Production Immich was inspected read-only. Physical storage initialization, phone flows, live Update and Restore and host-restart cancellation remain unverified. Reservation released.
