@@ -32,6 +32,7 @@
 - [x] Verify the authorized replacement NetBird HTTPS route for Immich's current application port using the Nexora application CA.
 - [x] Activate the updated worker on Home-server, correct the Discover installer recovery arguments, and verify a production restart and HTTPS after worker exit.
 - [x] Reproduce the fixed-name deployment worker collision and verify that a new operation unit can start while the previous service still owns a rootless forwarding process.
+- [x] Deploy the unique-unit worker on Home-server and verify two consecutive live health-only jobs and the existing HTTPS endpoint.
 - [ ] Exercise a complete Immich reinstall after cancellation, the complete native Update or Repair wizard, boot recovery, Android reconnect during an active install, phone browser trust and live release upgrades.
 
 ## Administrators and notifications
