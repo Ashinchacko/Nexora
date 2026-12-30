@@ -100,7 +100,13 @@ def validated_key(line):
 def effective_lines(user, peer, server, port, config_path=None):
     match = f"user={user},host={peer},addr={peer},laddr={server},lport={port}"
     options = ("-f", str(config_path)) if config_path else ()
-    return command(SSHD, *options, "-T", "-C", match).splitlines()
+    # OpenSSH versions differ in directive casing. Preserve values and repeated directives.
+    lines = []
+    for line in command(SSHD, *options, "-T", "-C", match).splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            lines.append(f"{parts[0].lower()} {parts[1]}")
+    return lines
 
 
 def settings(lines):
@@ -122,7 +128,11 @@ def sftp_configured(lines):
 
 
 def key_path(user, config):
-    if config.get("authorizedkeyscommand", "none") != "none":
+    # Arch's systemd user database supplements the ordinary per-user key file.
+    provider = config.get("authorizedkeyscommand", "none")
+    systemd_provider = (provider == "/usr/bin/userdbctl ssh-authorized-keys %u" and
+                        config.get("authorizedkeyscommanduser") == "root")
+    if provider != "none" and not systemd_provider:
         raise ValueError("An AuthorizedKeysCommand is configured. Have its administrator register the key.")
     home = Path(user.pw_dir)
     for candidate in shlex.split(config.get("authorizedkeysfile", "")):
@@ -149,15 +159,20 @@ def check_config(user, peer, server, port, config_path=None):
     required = {"pubkeyauthentication": "yes", "permittty": "yes", "forcecommand": "none",
                 "chrootdirectory": "none", "strictmodes": "yes"}
     root = settings(effective_lines("root", peer, server, port, config_path))
+    # A pre-existing system listener may allow root keys. Nexora only enrolls
+    # interactive non-root users. Its dedicated listener always denies root.
+    root_modes = {"no"} if config_path else {"no", "prohibit-password", "without-password"}
+    if root.get("permitrootlogin") not in root_modes:
+        raise ValueError("The effective root SSH policy must disable password login on an existing listener "
+                         "and disable root login entirely on Nexora's dedicated listener.")
     if (any(config.get(name, "no") != "no" for name in disabled) or
             any(config.get(name) != value for name, value in required.items()) or
             config.get("authenticationmethods") not in ("any", "publickey") or
-            root.get("permitrootlogin") != "no" or
             KEY_TYPE not in config.get("hostkeyalgorithms", "").split(",") or
             KEY_TYPE not in config.get("pubkeyacceptedalgorithms", "").split(",") or
             config.get("refuseconnection", "no") != "no"):
         raise ValueError("Effective sshd policy for this NetBird peer must permit key-only interactive access, "
-                         "disable root login and accept Ed25519. Have the SSH administrator review it from a separate console.")
+                         "accept Ed25519 and allow a regular shell.")
     if config.get("usedns", "no") != "no":
         raise ValueError("Hostname-based SSH matching needs administrator review. Use address-based policy for Nexora.")
     # sshd -T lists repeated keys on separate lines. Reject ambiguous configured Ed25519 identities.
@@ -417,6 +432,7 @@ def main():
     args.add_argument("--peer-address", help=argparse.SUPPRESS)
     args.add_argument("--port", type=int, help=argparse.SUPPRESS)
     args.add_argument("--device-fingerprint", help=argparse.SUPPRESS)
+    args.add_argument("--expected-host", help=argparse.SUPPRESS)
     options = args.parse_args()
     if os.geteuid() != 0:
         raise ValueError("Run this local setup command with sudo.")
@@ -443,9 +459,11 @@ def main():
         bootstrap = options.fresh_openssh and config is None
         if not bootstrap:
             path, host, has_sftp = check_config(user, peer, server, port, config)
+            if options.expected_host and options.expected_host != host:
+                raise ValueError("The SSH host key differs from the saved Nexora enrollment.")
             check_listener(server, port, host)
         key, fingerprint = validated_key(prompt("Paste your Nexora Android SSH public key: "))
-        say(f"Linux user: {user.pw_name}\nKey type: Ed25519\nFingerprint: {fingerprint}")
+        say(f"Linux user: {user.pw_name}\nPhone NetBird address: {peer}\nKey type: Ed25519\nFingerprint: {fingerprint}")
         if not confirm("Authorize this Android device? [y/N]: "):
             return
         if bootstrap:

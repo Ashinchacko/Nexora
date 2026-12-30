@@ -11,7 +11,15 @@ The Android Terminal connects to OpenSSH on the paired server’s NetBird IPv4 a
 
 The installer accepts a verified, key-only OpenSSH listener with an Ed25519 host key. On a fresh OpenSSH installation it can, with separate confirmation, enable a dedicated listener bound to the NetBird IPv4 address. An existing conflicting OpenSSH setup requires review from a console or existing administrative session. Configure the NetBird policy for the intended administrator peers and review overlapping rules before approving access. The public key is registered for the phone’s exact NetBird address with PTY enabled and forwarding restricted. If the phone’s NetBird address changes, an administrator must update its authorization.
 
-## Register, inspect or revoke later
+## Register another phone through the installer
+
+On the server, run `bash install.sh --ssh-add-key` from an updated checkout or select **Add phone SSH key** from the maintenance menu. The wizard refreshes the installed SSH helper, checks the registered NetBird address and pins the saved Linux account, port and host fingerprint when enrollment metadata exists. On earlier installations, enter the Linux username and SSH port when prompted. Supply the phone’s NetBird address and the public key copied from Nexora. Compare the displayed fingerprint with the phone and confirm.
+
+This action adds a restricted entry alongside existing keys. It leaves the original installer enrollment record in place. The phone generates the private key in Nexora. The installer never needs the private key.
+
+On existing system OpenSSH listeners the installer accepts a key-only non-root account with root password login disabled. It supports the standard Arch `/usr/bin/userdbctl ssh-authorized-keys %u` provider running as root alongside a per-user authorized keys file. A dedicated Nexora listener still requires `PermitRootLogin no`.
+
+## Inspect or revoke later
 
 ```sh
 sudo nexora-setup ssh-add-key

@@ -47,3 +47,9 @@
 - [x] Route read-only swipe refresh through a shared indicator and refresh only the visible feature. Keep retries and managed actions distinct.
 - [x] Replace ConnectBot's built-in selection controls in the SSH Terminal with a rendered-grid overlay and contextual clipboard actions.
 - [ ] Verify every paired screen on Arch and the terminal with real SSH history, keyboard changes, both orientations, and interactive workloads.
+
+## SSH phone enrollment
+
+- [x] Add an installer maintenance action for another phone, including mixed-case OpenSSH output and the Arch userdbctl provider.
+- [x] Confirm phone key enrollment on Home-server through the installer.
+- [ ] Verify a new Android Terminal session using the enrolled key.

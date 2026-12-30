@@ -16,6 +16,54 @@ loader.exec_module(setup)
 
 
 class SshSetupTest(unittest.TestCase):
+    def test_arch_listener_with_mixed_case_and_systemd_key_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            host = home / "HostKey"
+            subprocess.run([setup.SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-f", host], check=True)
+            user = SimpleNamespace(pw_dir=str(home), pw_name="local", pw_uid=1000)
+            lines = f"""Port 22
+ListenAddress 100.64.0.1:22
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitTTY yes
+StrictModes yes
+ForceCommand none
+ChrootDirectory none
+AuthenticationMethods any
+HostKeyAlgorithms ssh-ed25519
+PubkeyAcceptedAlgorithms ssh-ed25519
+AuthorizedKeysCommand /usr/bin/userdbctl ssh-authorized-keys %u
+AuthorizedKeysCommandUser root
+AuthorizedKeysFile .ssh/PhoneKeys
+HostKey {host}
+Subsystem sftp internal-sftp
+"""
+            original = setup.command
+            def read_config(program, *args, **options):
+                if program == setup.SSHD:
+                    return lines if "-T" in args else ""
+                return original(program, *args, **options)
+
+            with patch.object(setup, "command", side_effect=read_config):
+                args = (user, "100.64.0.2", "100.64.0.1", 22)
+                path, fingerprint, sftp = setup.check_config(*args)
+                self.assertEqual(path, home / ".ssh/PhoneKeys")
+                self.assertTrue(fingerprint.startswith("SHA256:"))
+                self.assertTrue(sftp)
+                with self.assertRaises(ValueError):
+                    setup.check_config(*args, setup.MANAGED_CONFIG)
+                for value in ("PermitRootLogin yes", "PasswordAuthentication yes",
+                              "AuthorizedKeysCommand /custom/provider", "AuthorizedKeysFile none",
+                              "AuthorizedKeysCommandUser local", "PermitTTY no"):
+                    previous = lines
+                    lines += value + "\n"
+                    with self.subTest(value=value), self.assertRaises(ValueError):
+                        setup.check_config(*args)
+                    lines = previous
+
     def test_sftp_config_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             external = Path(directory) / "sftp-server"

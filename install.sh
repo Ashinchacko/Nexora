@@ -968,9 +968,11 @@ configure_system_updates() {
 }
 
 main() {
+    local ssh_only=false
     case "${1:-}" in
+        --ssh-add-key) ssh_only=true; shift ;;
         -h|--help)
-            printf 'Usage: bash install.sh\nInstall, update, repair, inspect or remove Nexora on Arch Linux.\n'
+            printf 'Usage: bash install.sh [--ssh-add-key]\nInstall, update, repair, inspect or remove Nexora on Arch Linux.\nUse --ssh-add-key to authorize a phone on an existing server.\n'
             return 0
             ;;
         '') ;;
@@ -989,8 +991,13 @@ main() {
         return 1
     fi
     heading 'NEXORA'
-    choose_install_action || return 1
+    if [[ $ssh_only == true ]]; then
+        install_action=ssh_add_key
+    else
+        choose_install_action || return 1
+    fi
     case "$install_action" in
+        ssh_add_key) add_phone_ssh_key; return ;;
         invite_admin) invite_administrator; return ;;
         manage_admins) manage_administrators; return ;;
         status) show_install_status; return ;;

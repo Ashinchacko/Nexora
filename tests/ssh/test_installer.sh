@@ -51,3 +51,36 @@ configure_wizard_ssh 3</dev/null >/dev/null
 mismatched=true
 if configure_wizard_ssh 3</dev/null >/dev/null 2>&1; then exit 1; fi
 printf '%s\n' 'Fresh pairing, credential-free repair and changed SSH host-key rejection passed.'
+
+# The maintenance path installs only the key utility and pins the existing server.
+(
+    open_installer_terminal() { exec 3</dev/null; }
+    sudo() { [[ $1 == -v ]]; }
+    read_status() { nb_status=$(jq -nc --arg ip "$current_address" '{ip:$ip}'); }
+    is_connected() { return 0; }
+    as_root() {
+        case "$1" in
+            jq) printf '%s\n' "$pairing_ip" ;;
+            test) [[ $2 == -e && $enrolled == true ]] ;;
+            cat) printf '%s\n' "$retained" ;;
+            install) [[ ${*: -1} == /usr/local/bin/nexora-setup ]] ;;
+            /usr/local/bin/nexora-setup)
+                [[ $2 == ssh-add-key && $3 == --netbird-address && $4 == "$pairing_ip" ]] || return 1
+                if $enrolled; then
+                    [[ ${*:5} == "--account $owner --port 22 --expected-host $fingerprint" ]]
+                else
+                    [[ $# == 4 ]]
+                fi ;;
+            *) return 1 ;;
+        esac
+    }
+    protected_metadata() { [[ $1 == "$SSH_ENROLLMENT" && $2 == 600 ]]; }
+    current_address=$pairing_ip
+    enrolled=false
+    main --ssh-add-key >/dev/null
+    enrolled=true
+    main --ssh-add-key >/dev/null
+    current_address=100.72.13.8
+    if main --ssh-add-key >/dev/null 2>&1; then exit 1; fi
+)
+printf '%s\n' 'Phone key maintenance and address mismatch checks passed.'

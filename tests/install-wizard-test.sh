@@ -17,7 +17,7 @@ installed_nexora() { [[ -e $fixture/installed ]]; }
 choose_install_action
 assert_equal "$install_action" install
 touch "$fixture/installed"
-for pair in 1:update 2:repair 3:invite_admin 4:manage_admins 5:status 6:uninstall 7:exit; do
+for pair in 1:update 2:repair 3:invite_admin 4:manage_admins 5:status 6:uninstall 7:ssh_add_key 8:exit; do
     choose_install_action 3<<<"${pair%:*}" >/dev/null
     assert_equal "$install_action" "${pair#*:}"
 done

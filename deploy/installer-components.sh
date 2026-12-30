@@ -164,6 +164,34 @@ verify_enrolled_ssh() {
                .host_key_fingerprint == $saved.host_key_fingerprint)' <<<"$observed") || return 1
 }
 
+add_phone_ssh_key() {
+    local address record account port fingerprint
+    local -a options=()
+    address=$(as_root jq -er '.address | select(type == "string")' /etc/nexora/config.json) ||
+        { error 'Could not read the installed Nexora server address.'; return 1; }
+    clear_netbird_overrides
+    if ! read_status || ! is_connected || [[ $(jq -er '.ip' <<<"$nb_status") != "$address" ]]; then
+        error 'Connect NetBird using the address registered with this Nexora server.'
+        return 1
+    fi
+    if as_root test -e "$SSH_ENROLLMENT" || as_root test -L "$SSH_ENROLLMENT"; then
+        protected_metadata "$SSH_ENROLLMENT" 600 ||
+            { error 'The saved SSH enrollment requires review.'; return 1; }
+        record=$(as_root cat -- "$SSH_ENROLLMENT") || return 1
+        account=$(jq -er --arg address "$address" '
+            select(.address == $address and .host_key_algorithm == "ssh-ed25519") |
+            .username | select(type == "string" and length > 0)' <<<"$record") ||
+            { error 'The saved SSH enrollment differs from this server.'; return 1; }
+        port=$(jq -er '.port | select(type == "number" and floor == .)' <<<"$record") || return 1
+        fingerprint=$(jq -er '.host_key_fingerprint | select(type == "string" and startswith("SHA256:"))' <<<"$record") || return 1
+        options=(--account "$account" --port "$port" --expected-host "$fingerprint")
+    fi
+    as_root install -o root -g root -m 0755 -T -- "$installer_source/deploy/ssh/nexora-setup" \
+        /usr/local/bin/nexora-setup || return 1
+    printf '%s\n' 'In Nexora, open SSH key setup and copy the phone’s Ed25519 public key.'
+    as_root /usr/local/bin/nexora-setup ssh-add-key --netbird-address "$address" "${options[@]}" <&3
+}
+
 configure_wizard_ssh() {
     local record unit
     local -a bootstrap=()

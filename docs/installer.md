@@ -22,6 +22,7 @@ Storage and drive-health services remain installed when there are no eligible dr
 
 - **Update Nexora** installs the version in the current checkout, including helper scripts and catalogs.
 - **Repair installation** runs the same checked deployment and resumes setup if it stopped before a required component was ready. Keep the same NetBird address, trust identity and Linux account.
+- **Add phone SSH key** refreshes the SSH utility and authorizes a phone with a NetBird-address-restricted key. Run `bash install.sh --ssh-add-key` to open this action directly. [Phone key registration](ssh-setup.md#register-another-phone-through-the-installer)
 - **View installation status** lists the main service and helper states.
 - **Uninstall Nexora** removes the core API, monitoring services and their dedicated firewall rules. It keeps applications, user data, certificates, administrator accounts, history, NetBird and SSH.
 

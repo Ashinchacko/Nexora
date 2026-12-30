@@ -125,19 +125,20 @@ choose_install_action() {
     local answer
     if ! installed_nexora; then install_action=install; return 0; fi
     printf '\nExisting Nexora installation found.\n\n'
-    printf '%s\n' '1. Update Nexora' '2. Repair installation' '3. Add administrator' '4. Manage administrators' '5. View server status' '6. Uninstall Nexora' '7. Exit'
+    printf '%s\n' '1. Update Nexora' '2. Repair installation' '3. Add administrator' '4. Manage administrators' '5. View server status' '6. Uninstall Nexora' '7. Add phone SSH key' '8. Exit'
     while true; do
-        printf 'Choose an option [7]: '
+        printf 'Choose an option [8]: '
         IFS= read -r -u 3 answer || return 1
-        case "${answer:-7}" in
+        case "${answer:-8}" in
             1) install_action=update; return ;;
             2) install_action=repair; return ;;
             3) install_action=invite_admin; return ;;
             4) install_action=manage_admins; return ;;
             5) install_action=status; return ;;
             6) install_action=uninstall; return ;;
-            7) install_action='exit'; return ;;
-            *) printf 'Enter a number from 1 to 7.\n' ;;
+            7) install_action=ssh_add_key; return ;;
+            8) install_action='exit'; return ;;
+            *) printf 'Enter a number from 1 to 8.\n' ;;
         esac
     done
 }
